@@ -57,15 +57,9 @@
  function createImageBlock(mimeType: string, data: string) {
 --- a/packages/ai/src/api/google-shared.ts
 +++ b/packages/ai/src/api/google-shared.ts
-@@ -34,7 +34,7 @@
-  * Mirrors Google's ThinkingLevel enum values.
-  */
- export type GoogleApiThinkingLevel = "THINKING_LEVEL_UNSPECIFIED" | "MINIMAL" | "LOW" | "MEDIUM" | "HIGH";
--export type ResolvedGoogleThinkingLevel = Exclude<ThinkingLevel, "xhigh" | "max">;
-+export type ResolvedGoogleThinkingLevel = Exclude<ThinkingLevel, "xhigh" | "max" | "ultra">;
- 
- const GOOGLE_SDK_THINKING_LEVEL_MAP: Record<GoogleApiThinkingLevel, GoogleSdkThinkingLevel> = {
- 	THINKING_LEVEL_UNSPECIFIED: GoogleSdkThinkingLevel.THINKING_LEVEL_UNSPECIFIED,
+@@ -40,1 +40,1 @@
+-export type ResolvedGoogleThinkingLevel = Exclude<ThinkingLevel, "max">;
++export type ResolvedGoogleThinkingLevel = Exclude<ThinkingLevel, "max" | "ultra">;
 --- a/packages/ai/src/api/openai-codex-responses.ts
 +++ b/packages/ai/src/api/openai-codex-responses.ts
 @@ -77,7 +77,7 @@
@@ -134,14 +128,11 @@
  }
 --- a/packages/ai/src/providers/model-schema.ts
 +++ b/packages/ai/src/providers/model-schema.ts
-@@ -1,6 +1,6 @@
- import { type Static, type TSchemaOptions, Type } from "typebox";
- 
+@@ -16,1 +16,1 @@
 -export const THINKING_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
 +export const THINKING_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"] as const;
- export const MODEL_THINKING_LEVELS = ["off", ...THINKING_LEVELS] as const;
- export const MODEL_INPUT_MODALITIES = ["text", "image"] as const;
- export const CACHE_RETENTIONS = ["none", "short", "long"] as const;
+@@ -36,0 +37 @@
++		ultra: opt(ThinkingLevelMapValueSchema),
 --- a/packages/ai/test/ultra-thinking.test.ts
 +++ b/packages/ai/test/ultra-thinking.test.ts
 @@ -0,0 +1,52 @@
@@ -197,51 +188,6 @@
 +		expect(fetch).not.toHaveBeenCalled();
 +	});
 +});
---- a/packages/coding-agent/schemas/models.schema.json
-+++ b/packages/coding-agent/schemas/models.schema.json
-@@ -154,6 +154,12 @@
-                         }
-                       },
-                       "max": {
-+                        "type": "object",
-+                        "patternProperties": {
-+                          "^.*$": {}
-+                        }
-+                      },
-+                      "ultra": {
-                         "type": "object",
-                         "patternProperties": {
-                           "^.*$": {}
-@@ -323,6 +329,12 @@
-                           "patternProperties": {
-                             "^.*$": {}
-                           }
-+                        },
-+                        "ultra": {
-+                          "type": "object",
-+                          "patternProperties": {
-+                            "^.*$": {}
-+                          }
-                         }
-                       }
-                     },
-@@ -1150,6 +1162,16 @@
-               "type": "null"
-             }
-           ]
-+        },
-+        "ultra": {
-+          "anyOf": [
-+            {
-+              "type": "string"
-+            },
-+            {
-+              "type": "null"
-+            }
-+          ]
-         }
-       }
-     }
 --- a/packages/coding-agent/schemas/settings.schema.json
 +++ b/packages/coding-agent/schemas/settings.schema.json
 @@ -758,7 +758,8 @@
@@ -284,14 +230,10 @@
  ];
 --- a/packages/coding-agent/src/core/model-config.ts
 +++ b/packages/coding-agent/src/core/model-config.ts
-@@ -25,6 +25,7 @@
- 	high: Type.Optional(SamplingParamsSchema),
- 	xhigh: Type.Optional(SamplingParamsSchema),
- 	max: Type.Optional(SamplingParamsSchema),
-+	ultra: Type.Optional(SamplingParamsSchema),
- });
- 
- const PositiveTokenCountSchema = Type.Number({ exclusiveMinimum: 0 });
+@@ -29,1 +29,2 @@
+-		max: Type.Optional(SamplingParamsSchema),
++		max: Type.Optional(SamplingParamsSchema),
++		ultra: Type.Optional(SamplingParamsSchema),
 --- a/packages/coding-agent/src/core/provider-composer.ts
 +++ b/packages/coding-agent/src/core/provider-composer.ts
 @@ -167,7 +167,7 @@
@@ -314,16 +256,6 @@
  
  /**
   * Why a request is being routed.
---- a/packages/coding-agent/src/experimental/services/slash-commands-provider.ts
-+++ b/packages/coding-agent/src/experimental/services/slash-commands-provider.ts
-@@ -14,6 +14,7 @@
- 	high: "Deep reasoning",
- 	xhigh: "Extra-high reasoning",
- 	max: "Maximum reasoning",
-+	ultra: "Ultra reasoning",
- };
- 
- interface RegisteredSlashCommand {
 --- a/packages/coding-agent/src/modes/interactive/components/settings-selector.ts
 +++ b/packages/coding-agent/src/modes/interactive/components/settings-selector.ts
 @@ -45,6 +45,7 @@

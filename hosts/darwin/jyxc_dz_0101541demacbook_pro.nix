@@ -187,6 +187,10 @@
       model = "gpt-6.1-sol-working";
     }
     {
+      profile = "stepfun-openai-new";
+      model = "gpt-6.2-sol-working";
+    }
+    {
       profile = "stepfun-anthropic";
       model = "claude-opus-5-5-working";
     }
@@ -198,7 +202,11 @@
     }
     {
       profile = "xikai-magpie";
-      model = "gpt-6-astra";
+      model = "gpt-6.2-astra";
+    }
+    {
+      profile = "xikai-magpie";
+      model = "gpt-6.2-sol";
     }
   ];
   envy.agents.pi.additionalSettings = builtins.fromJSON "{\"compaction\": {\"keepRecentTokens\": 27200, \"reserveTokens\": 40960}, \"defaultTools\": [\"+codemode\"]}";

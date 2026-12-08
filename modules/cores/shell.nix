@@ -81,6 +81,12 @@ in
 
 
     initContent = lib.mkMerge [
+      # Re-source safety for shells that survived a Home Manager generation update.
+      (lib.mkOrder 100 ''
+        ZSH=${lib.escapeShellArg "${pkgs.oh-my-zsh}/share/oh-my-zsh"}
+        fpath=(''${fpath:#/nix/store/*/share/zsh/*/functions})
+        fpath+=("${pkgs.zsh}/share/zsh/$ZSH_VERSION/functions")
+      '')
       (lib.mkIf (machinePlatform == "linux") (lib.mkOrder 550 ''
         fpath=(${systemdCompletions}/share/zsh/site-functions $fpath)
       ''))

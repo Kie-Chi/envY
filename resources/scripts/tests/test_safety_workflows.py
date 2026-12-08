@@ -422,6 +422,27 @@ sops:
                 utils.run_darwin_switch()
         success.assert_not_called()
 
+    def test_darwin_activation_reuses_prebuilt_toplevel(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            toplevel = Path(temporary)
+            (toplevel / "activate").write_text("#!/bin/sh\n")
+            (toplevel / "activate").chmod(0o755)
+            with patch.object(utils, "esudo") as sudo:
+                utils.run_darwin_switch(built_toplevel=toplevel)
+
+        self.assertEqual(sudo.call_count, 3)
+        self.assertEqual(sudo.call_args_list[0].args, (
+            "--preserve-env=ENVY_NIX_DARWIN_ETC_ROOT",
+            str(utils.ENVY_ROOT / "resources/scripts/nix-darwin-etc.sh"),
+        ))
+        self.assertEqual(sudo.call_args_list[1].args, (
+            "-H", "nix-env", "-p", str(utils.SYSTEM_PROFILE), "--set", str(toplevel),
+        ))
+        self.assertEqual(sudo.call_args_list[2].args, (
+            "--preserve-env=HOME,NIX_CONFIG", str(toplevel / "activate"),
+        ))
+        self.assertEqual(sudo.call_args_list[2].kwargs["activity"], "activating prebuilt nix-darwin system")
+
     def test_darwin_bootstrap_prepares_etc_before_switch(self):
         with patch.object(utils.shutil, "which", return_value=None), patch.object(
             utils, "esudo"

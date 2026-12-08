@@ -449,9 +449,11 @@ def run_hm(*args: str) -> None:
         ], capture=False, activity="Home Manager activation")
 
 
-def run_darwin_switch(*, source: Path | None = None, machine: str | None = None) -> None:
-    """Run nix-darwin switch with sudo, optionally from a frozen source."""
-    target = f"path:{source}#{machine or current_machine_id()}" if source is not None else flake_target()
+def run_darwin_switch(
+    *, source: Path | None = None, machine: str | None = None, built_toplevel: Path | None = None,
+) -> None:
+    """Activate nix-darwin, reusing a prebuilt toplevel when available."""
+    flake_target_spec = f"path:{source}#{machine or current_machine_id()}" if source is not None else flake_target()
     inputs_from = f"path:{source}" if source is not None else "path:."
     etc_migration = (source if source is not None else ENVY_ROOT) / "resources" / "scripts" / "nix-darwin-etc.sh"
     if not etc_migration.is_file():
@@ -462,11 +464,40 @@ def run_darwin_switch(*, source: Path | None = None, machine: str | None = None)
         capture=False, activity="preparing nix-darwin /etc files",
     )
 
+    if built_toplevel is not None:
+        if not built_toplevel.is_dir() or not (built_toplevel / "activate").is_file():
+            raise RuntimeError(f"built nix-darwin toplevel is unavailable: {built_toplevel}")
+        log.step("darwin", "activating prebuilt nix-darwin system")
+        esudo(
+            "-H", "nix-env", "-p", str(SYSTEM_PROFILE), "--set", str(built_toplevel),
+            capture=False, activity="selecting prebuilt nix-darwin system",
+        )
+        activate_user = built_toplevel / "activate-user"
+        if activate_user.is_file() and os.access(activate_user, os.X_OK):
+            try:
+                legacy_activate_user = "^# nix-darwin: deprecated$" in activate_user.read_text(errors="replace").splitlines()
+            except OSError:
+                legacy_activate_user = False
+            if not legacy_activate_user:
+                user = os.environ.get("USER") or os.environ.get("LOGNAME")
+                if not user:
+                    raise RuntimeError("cannot determine the user for nix-darwin activate-user")
+                esudo(
+                    f"--user={user}", "--set-home", str(activate_user), capture=False,
+                    activity="activating nix-darwin user configuration",
+                )
+        esudo(
+            "--preserve-env=HOME,NIX_CONFIG", str(built_toplevel / "activate"),
+            capture=False, activity="activating prebuilt nix-darwin system",
+        )
+        log.ok("darwin", "system successfully updated")
+        return
+
     log.step("darwin", "running nix-darwin switch")
     runner = shutil.which("darwin-rebuild")
     if runner:
         log.info("darwin", "using installed runner", path=runner)
-        command = [runner, "switch", "--flake", target, "--impure"]
+        command = [runner, "switch", "--flake", flake_target_spec, "--impure"]
     else:
         log.warn("darwin", "darwin-rebuild not found, using repository-locked fallback")
         command = [
@@ -474,7 +505,7 @@ def run_darwin_switch(*, source: Path | None = None, machine: str | None = None)
             # configuration, so enable flake support on this invocation too.
             "nix", "--extra-experimental-features", "nix-command flakes",
             "run", "--inputs-from", inputs_from, "darwin", "--", "switch",
-            "--flake", target, "--impure",
+            "--flake", flake_target_spec, "--impure",
         ]
     esudo(
         "--preserve-env=HOME,NIX_CONFIG", *command, capture=False,

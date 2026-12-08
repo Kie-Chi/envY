@@ -5,8 +5,10 @@ let
     (import ../../mirrors/catalog.nix).${config.envy.mirrors.mode}
     config.envy.mirrors.overrides;
   prompts = import ../prompts.nix { inherit lib pkgs; };
+  agentVersions = (import ../providers/versions.nix { inherit lib pkgs; }).lock;
   home = config.envy.user.home;
   python = "${pkgs.python3}/bin/python3";
+  runtimeTools = [ pkgs.bash pkgs.coreutils ];
 
   # Containers run Linux on the host CPU (OrbStack or Docker Desktop on Darwin).
   linuxSystem = "${pkgs.stdenv.hostPlatform.parsed.cpu.name}-linux";
@@ -94,6 +96,7 @@ let
     etc = "${etc}";
     env = import ../../mirrors/env.nix mirrors;
     npmRegistry = mirrors.npm.registry;
+    inherit agentVersions;
     skipPermissions = config.envy.amux.skipPermissions;
     nix = {
       system = linuxSystem;
@@ -137,10 +140,11 @@ let
 
   launcher = pkgs.writeShellScript "amux" ''
     export AMUX_CONFIG=${settings}
+    export PATH=${lib.makeBinPath runtimeTools}:"$PATH"
     exec ${python} -I ${./amux.py} "$@"
   '';
   amux = pkgs.runCommand "amux" {
-    nativeBuildInputs = [ pkgs.git pkgs.zsh ];
+    nativeBuildInputs = runtimeTools ++ [ pkgs.git pkgs.zsh ];
     meta.mainProgram = "amux";
   } ''
     AMUX_PATH=${./amux.py} AMUX_COMPLETION=${./_amux} FETCH_AGENTS_PATH=${./image/fetch-agents.py} \

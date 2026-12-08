@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import codecs
+import errno
 import hashlib
 import os
+import pty
 import re
 import select
 import shlex
@@ -21,6 +23,12 @@ from envy import log
 
 
 _FLAKE_SOURCE_MIRROR_PRIMED: set[tuple[str, str]] = set()
+_ANSI_TERMINAL_CONTROL = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+
+
+def _clean_terminal_diagnostics(value: str) -> str:
+    """Remove terminal control sequences before diagnostics are parsed."""
+    return _ANSI_TERMINAL_CONTROL.sub("", value)
 
 
 def prime_flake_sources(
@@ -171,10 +179,11 @@ class _ActivityReporter:
         self.announced = False
         self.thread: threading.Thread | None = None
 
-    def start(self) -> None:
+    def start(self, *, suppress: bool = False) -> None:
         enabled = os.environ.get("ENVY_ACTIVITY", "1").strip().casefold()
         if (
-            enabled in {"0", "false", "no", "off"}
+            suppress
+            or enabled in {"0", "false", "no", "off"}
             or log.is_completion_invocation()
             or not sys.stderr.isatty()
             or threading.current_thread() is not threading.main_thread()
@@ -260,11 +269,11 @@ def _fire_completion_notification(label: str, duration: float, exit_code: int) -
 
 def _run_with_streamed_stderr(
     command: list[str], *, cwd: Path | str | None, env: Mapping[str, str] | None,
-    stdin_data: str | None, timeout: int | float | None,
+    stdin_data: str | None, timeout: int | float | None, terminal_stderr: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     chunks: list[str] = []
     destination = sys.stderr
-    read_fd, write_fd = os.pipe()
+    read_fd, write_fd = pty.openpty() if terminal_stderr else os.pipe()
     with os.fdopen(read_fd, "rb") as reader, os.fdopen(write_fd, "wb") as writer:
         with subprocess.Popen(
             command, cwd=str(cwd) if cwd is not None else None,
@@ -289,7 +298,13 @@ def _run_with_streamed_stderr(
                         if drain_deadline is not None and time.monotonic() >= drain_deadline:
                             data = b""
                         elif select.select([reader], [], [], 0.05)[0]:
-                            data = os.read(reader.fileno(), 8192)
+                            try:
+                                data = os.read(reader.fileno(), 8192)
+                            except OSError as exc:
+                                # A PTY reports EOF as EIO after its slave closes.
+                                if not terminal_stderr or exc.errno != errno.EIO:
+                                    raise
+                                data = b""
                         elif stop_relay.is_set():
                             data = b""
                         else:
@@ -326,7 +341,10 @@ def _run_with_streamed_stderr(
                 finally:
                     stop_relay.set()
                     relay_done.wait()
-                raise subprocess.TimeoutExpired(command, timeout, output=output, stderr="".join(chunks)) from None
+                diagnostics = "".join(chunks)
+                if terminal_stderr:
+                    diagnostics = _clean_terminal_diagnostics(diagnostics)
+                raise subprocess.TimeoutExpired(command, timeout, output=output, stderr=diagnostics) from None
             except BaseException:
                 stop_relay.set()
                 child.kill()
@@ -340,7 +358,10 @@ def _run_with_streamed_stderr(
                     # Wait for the target itself, even if a previous join was interrupted.
                     relay_done.wait()
                     thread.join()
-    return subprocess.CompletedProcess(command, child.returncode, output, "".join(chunks))
+    diagnostics = "".join(chunks)
+    if terminal_stderr:
+        diagnostics = _clean_terminal_diagnostics(diagnostics)
+    return subprocess.CompletedProcess(command, child.returncode, output, diagnostics)
 
 
 def run_process(
@@ -365,16 +386,18 @@ def run_process(
     _maybe_prime_flake_sources(argv, cwd, env)
     displayed = command_display(argv)
     reporter = _ActivityReporter(activity or _activity_label(argv))
+    terminal_stderr = stream_stderr and os.name == "posix" and sys.stderr.isatty()
     log.debug(
         "cmd", "start", command=displayed, cwd=str(cwd or Path.cwd()),
         capture=str(capture).lower(), timeout=timeout if timeout is not None else "none",
     )
-    reporter.start()
+    reporter.start(suppress=terminal_stderr)
     try:
         try:
             if stream_stderr:
                 result = _run_with_streamed_stderr(
                     argv, cwd=cwd, env=env, stdin_data=stdin_data, timeout=timeout,
+                    terminal_stderr=terminal_stderr,
                 )
             else:
                 result = subprocess.run(

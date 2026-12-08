@@ -87,6 +87,33 @@ class StreamedStderrTests(unittest.TestCase):
             self.assertEqual(diagnostics.getvalue(), "进度 50%\r")
             self.assertEqual(result.stderr, diagnostics.getvalue())
 
+    def test_interactive_streaming_gives_nix_a_terminal_and_suppresses_heartbeat(self):
+        if os.name != "posix":
+            self.skipTest("PTY progress rendering is only supported on POSIX")
+
+        class TerminalSink(io.StringIO):
+            def isatty(self):
+                return True
+
+        diagnostics = TerminalSink()
+        fixture = (
+            "import json, os; "
+            "os.write(2, b'\\x1b[32mnative progress\\x1b[0m\\x1b[K\\r'); "
+            "print(json.dumps({'stderrIsTTY': os.isatty(2)}))"
+        )
+        with patch.object(process.sys, "stderr", diagnostics), \
+                patch.object(process._ActivityReporter, "start") as start:
+            result = process.run_process(
+                [sys.executable, "-c", fixture], capture=True, stream_stderr=True,
+            )
+        self.assertEqual(json.loads(result.stdout), {"stderrIsTTY": True})
+        self.assertIn("native progress", diagnostics.getvalue())
+        self.assertIn("\x1b[32m", diagnostics.getvalue())
+        self.assertIn("native progress", result.stderr)
+        self.assertNotIn("\x1b", result.stderr)
+        self.assertNotEqual(result.stderr, diagnostics.getvalue())
+        start.assert_called_once_with(suppress=True)
+
     def test_large_outputs_are_drained_and_failure_diagnostics_are_retained(self):
         fixture = (
             "import os, sys; "

@@ -299,7 +299,8 @@ in
       enable = true;
       enableZshIntegration = true;
       # Render trusted entries once, via the public Brewfile extension point.
-      brews = lib.subtractLists trustedBrews brews;
+      brews = map (name: { inherit name; trusted = false; })
+        (lib.subtractLists trustedBrews brews);
       extraConfig = lib.concatMapStrings (name: "brew ${builtins.toJSON name}, trusted: true\n") trustedBrews;
       inherit casks;
       taps = map (name:

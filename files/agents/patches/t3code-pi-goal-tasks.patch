@@ -52,8 +52,8 @@ diff --git a/apps/web/src/components/chat/ThreadActivityBanners.tsx b/apps/web/s
  import { BackgroundWorkDetails } from "./BackgroundWorkDetails";
 +import { GoalTaskList } from "./GoalTaskList";
  import { Button, InlineButton } from "../ui/button";
- import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
  import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
+ import type { ComposerBannerStackItem } from "./ComposerBannerStack";
 @@ -40,10 +41,12 @@
    statuses: NonNullable<OrchestrationV2ProviderSession["extensionStatuses"]>,
  ): ComposerBannerStackItem | null {

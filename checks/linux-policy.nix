@@ -31,6 +31,7 @@ let
           inherit (pkgs) lib;
           inherit pkgs;
           package = inputs.nix-t3code.packages.${system}.t3code-nightly;
+          electron = inputs.nix-t3code.inputs.nixpkgs.legacyPackages.${system}.electron_44;
         };
         softwareSourceBindings = import ../modules/software/nix-sources.nix;
         nixGLDefault = null;
@@ -167,7 +168,7 @@ assert !(inputs.nixpkgs.lib.hasInfix
   server.config.home.file.".config/nix/nix.conf".text);
 assert server.config.home.sessionVariables.UV_DEFAULT_INDEX ==
   "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple";
-assert builtins.attrNames server.config.systemd.user.services == [ "sops-nix" ];
+assert builtins.attrNames server.config.systemd.user.services == [ "sops-nix" "t3code" ];
 assert !hasGnome server && !hasNiri server;
 assert !hasGnome none && !hasNiri none;
 assert !none.config.programs.gnome-shell.enable;

@@ -100,14 +100,14 @@ class SourceFreezeTests(FixtureCase):
             result = provenance.freeze_source(self.root)
         return result, run
 
-    def test_metadata_checks_ignored_content_without_archiving_inputs(self):
+    def test_archive_checks_ignored_content_without_archiving_inputs(self):
         result, run = self.freeze()
         self.assertTrue(result["verified"])
         self.assertEqual(result["frozenPath"], "/nix/store/frozen")
         self.assertIn("ignored", result["coverage"])
         self.assertEqual(run.call_count, 2)
         for call in run.call_args_list:
-            self.assertEqual(call.args, (["nix", "flake", "metadata", "--json",
+            self.assertEqual(call.args, (["nix", "flake", "archive", "--json",
                                           "--no-update-lock-file", f"path:{self.root}"], self.root))
 
     def test_ignored_content_race_rejects_even_when_git_is_unchanged(self):
@@ -147,6 +147,8 @@ class SourceFreezeTests(FixtureCase):
         self.assertEqual(evaluated, manifest())
         self.assertTrue(evidence["verified"])
         self.assertEqual(streaming, [True, False, True])
+        self.assertIn("--log-format", calls[0])
+        self.assertIn("bar-with-logs", calls[0])
         self.assertIn("path:/nix/store/fixture-source#homeConfigurations.fixture.activationPackage", calls[0])
         self.assertIn("path:/nix/store/fixture-source#homeConfigurations.fixture.config.envy.machine.manifest", calls[2])
         self.assertFalse(any("path:.#" in arg for args in calls for arg in args))

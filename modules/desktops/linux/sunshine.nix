@@ -43,9 +43,9 @@ in
 
   programs.gnome-shell = lib.mkIf gnomeIntegration {
     enable = true;
-    extensions = [
-      { package = pkgs.gnomeExtensions.sunshinestatus; }
-    ];
+    extensions = lib.optional (pkgs.gnomeExtensions ? sunshinestatus) {
+      package = pkgs.gnomeExtensions.sunshinestatus;
+    };
   };
 
   xdg.autostart.entries = [

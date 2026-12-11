@@ -158,14 +158,15 @@ class SourceFreezeTests(FixtureCase):
             return manifest()
         with patch.object(provenance, "freeze_source", return_value=source()), \
              patch.object(provenance, "_json_command", side_effect=command), \
+             patch.object(provenance.sys.stderr, "isatty", return_value=True), \
              patch("envy.utils.platform_name", return_value="linux"):
             evidence, evaluated, output = provenance.build_snapshot("fixture", root=self.root)
         self.assertEqual(output, Path("/nix/store/fixture-output"))
         self.assertEqual(evaluated, manifest())
         self.assertTrue(evidence["verified"])
         self.assertEqual(streaming, [True, False, True])
-        self.assertIn("--log-format", calls[0])
-        self.assertIn("bar-with-logs", calls[0])
+        format_index = calls[0].index("--log-format")
+        self.assertEqual(calls[0][format_index + 1], "bar")
         self.assertIn("path:/nix/store/fixture-source#homeConfigurations.fixture.activationPackage", calls[0])
         self.assertIn("path:/nix/store/fixture-source#homeConfigurations.fixture.config.envy.machine.manifest", calls[2])
         self.assertFalse(any("path:.#" in arg for args in calls for arg in args))
@@ -173,6 +174,12 @@ class SourceFreezeTests(FixtureCase):
         for index in (0, 2):
             with self.subTest(command=calls[index][1]):
                 self.assertEqual(working_directories[index], self.root)
+
+    def test_build_log_format_avoids_dynamic_output_without_a_tty(self):
+        with patch.object(provenance.sys.stderr, "isatty", return_value=True):
+            self.assertEqual(provenance._build_log_format(), "bar")
+        with patch.object(provenance.sys.stderr, "isatty", return_value=False):
+            self.assertEqual(provenance._build_log_format(), "raw")
 
     def test_derivation_json_shapes_and_missing_output(self):
         for value in ({"/nix/store/fixture.drv": {"outputs": {"out": {"path": "/nix/store/output"}}}},

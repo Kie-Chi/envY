@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,11 @@ def _json_command(command: list[str], root: Path, *, stream_stderr: bool = False
         return json.loads(result.stdout)
     except (ValueError, TypeError):
         raise SnapshotError("Nix returned invalid JSON") from None
+
+
+def _build_log_format() -> str:
+    """Keep interactive builds on one terminal line and captured builds stable."""
+    return "bar" if sys.stderr.isatty() else "raw"
 
 
 def _git_evidence(root: Path) -> dict[str, Any]:
@@ -142,7 +148,12 @@ def build_snapshot(machine: str, *, root: Path = ENVY_ROOT) -> tuple[dict, dict 
     log.activity("snapshot", "building selected machine", machine=machine)
     # Keep flake commands outside the store cwd so Nix resolves the full target.
     try:
-        rows = _json_command(["nix", "build", "--no-link", "--json", "--log-format", "bar-with-logs", "--impure", "--no-update-lock-file", attr], root, stream_stderr=True)
+        rows = _json_command(
+            ["nix", "build", "--no-link", "--json", "--log-format", _build_log_format(),
+             "--impure", "--no-update-lock-file", attr],
+            root,
+            stream_stderr=True,
+        )
         if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
             raise SnapshotError("Nix build did not return one machine result")
         row = rows[0]

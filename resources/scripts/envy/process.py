@@ -53,18 +53,20 @@ def prime_flake_sources(
     state_key = (key, lock_signature)
     if state_key in _FLAKE_SOURCE_MIRROR_PRIMED:
         return
+    interactive = sys.stderr.isatty() and not log.is_completion_invocation()
+    log.activity("mirror", "prefetching locked Flake sources")
     result = subprocess.run(
         ["bash", str(helper), str(checkout), "prime"],
         cwd=str(checkout),
         env=effective_env,
-        capture_output=True,
+        capture_output=not interactive,
         text=True,
         check=False,
     )
     if result.returncode != 0:
-        log.debug(
-            "mirror", "flake source prefetch helper failed; using locked URLs",
-            checkout=key, exit_code=result.returncode,
+        log.activity(
+            "mirror", "source prefetch incomplete; using locked URLs",
+            exit_code=result.returncode,
         )
     elif result.stderr and log.is_debug():
         log.debug("mirror", "flake source prefetch completed", checkout=key)

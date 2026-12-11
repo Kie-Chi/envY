@@ -170,6 +170,7 @@
     { profile = "xikai-magpie"; model = "gpt-6.2-astra"; }
     { profile = "nisl"; model = "deepseek-v4.1-flash"; }
     { profile = "deepseek"; model = "deepseek-flash"; }
+    { profile = "xikai-magpie"; model = "qoder-cn/mmodel_latest"; }
   ];
   envy.agents.pi.additionalSettings = builtins.fromJSON "{\"compaction\": {\"keepRecentTokens\": 27200, \"reserveTokens\": 40960}, \"defaultTools\": [\"+codemode\"]}";
   envy.agents.pi.api = "openai-responses";

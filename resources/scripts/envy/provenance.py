@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from envy import log
 from envy.evaluation import informative_nix_error
 from envy.process import run_process
 from envy.utils import ENVY_ROOT, machine_build_attr, machine_manifest_attr
@@ -122,9 +123,11 @@ def freeze_source(root: Path = ENVY_ROOT) -> dict[str, Any]:
 
 
 def build_snapshot(machine: str, *, root: Path = ENVY_ROOT) -> tuple[dict, dict | None, Path]:
+    log.activity("snapshot", "freezing source", machine=machine)
     source = freeze_source(root)
     frozen = Path(source["frozenPath"])
     attr = machine_build_attr(machine, source=frozen)
+    log.activity("snapshot", "building selected machine", machine=machine)
     # Keep flake commands outside the store cwd so Nix resolves the full target.
     try:
         rows = _json_command(["nix", "build", "--no-link", "--json", "--log-format", "bar-with-logs", "--impure", "--no-update-lock-file", attr], root, stream_stderr=True)
@@ -152,6 +155,7 @@ def build_snapshot(machine: str, *, root: Path = ENVY_ROOT) -> tuple[dict, dict 
         raise
     manifest = None
     try:
+        log.activity("snapshot", "evaluating frozen machine", machine=machine)
         value = _json_command(["nix", "eval", "--impure", "--no-update-lock-file", machine_manifest_attr(machine, source=frozen), "--json"], root, stream_stderr=True)
         if not isinstance(value, dict) or value.get("id") != machine:
             raise SnapshotError("Frozen manifest identity is invalid")

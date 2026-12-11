@@ -505,6 +505,7 @@ test("completions carry usage hints and live row IDs through Pi's actual provide
 test("RPC publishes follow-up contents separately from steer and keeps native input unchanged", async t => {
   const h = await harness(t, "rpc");
   assert.equal(h.editor, undefined);
+  assert.equal(h.queueMessages(), undefined);
   assert.deepEqual(await h.input("Native input"), { action: "continue" });
   h.setIdle(true);
   await h.command("add First task\nKeep indentation");
@@ -535,6 +536,7 @@ test("RPC publishes follow-up contents separately from steer and keeps native in
   h.setConfirmation(true);
   await h.command("clear");
   assert.equal(h.statuses.has("queue"), false);
+  assert.equal(h.queueMessages(), undefined);
   assert.equal(h.aborts, 0);
 });
 
@@ -550,17 +552,20 @@ test("RPC delivery preserves lanes and removes consumed or shutdown status", asy
   assert.match(h.statuses.get("queue"), /^Queue: 1 pending; active.*Future B/);
   await h.emit("agent_end", { messages: [assistant] });
   assert.equal(h.statuses.has("queue"), false);
+  assert.equal(h.queueMessages(), undefined);
   assert.deepEqual(h.sent.map(row => row.options.deliverAs), ["steer", "followUp", "followUp"]);
   h.setIdle(true);
   await h.command("add Parked task");
   await h.command("resume");
   assert.equal(h.sent.at(-1).content, "Parked task");
   assert.equal(h.statuses.has("queue"), false);
+  assert.equal(h.queueMessages(), undefined);
   await h.command("add Outgoing task");
   await h.emit("session_shutdown", { reason: "new" });
   assert.equal(h.queueMessages(), undefined);
   assert.equal(h.statuses.has("queue"), false);
   await h.emit("session_start", { reason: "new" });
+  assert.equal(h.queueMessages(), undefined);
   assert.equal(h.statuses.has("queue"), false);
 });
 
@@ -629,13 +634,35 @@ test("RPC snapshots bound large queues and expose image counts without image dat
 
 const queueControl = async (h, action, extra = {}) => {
   const requestId = "test-control-" + action;
-  await h.command(Buffer.from(JSON.stringify({
-    action, requestId, revision: h.queueMessages()?.plan?.revision ?? "stale", ...extra,
-  })).toString("base64url"), "queue-control");
+  const payload = { action, requestId, ...extra };
+  if (payload.revision === undefined && h.queueMessages()?.plan?.revision !== undefined) {
+    payload.revision = h.queueMessages().plan.revision;
+  }
+  await h.command(Buffer.from(JSON.stringify(payload)).toString("base64url"), "queue-control");
   const result = h.controlResult();
   assert.equal(result.requestId, requestId);
   if (result.error) throw new Error(result.error);
 };
+
+test("RPC queue controls mutate the queue without native dispatch", async t => {
+  const h = await harness(t, "rpc");
+  assert.equal(h.queueMessages(), undefined);
+  await queueControl(h, "add", { text: "Seed row" });
+  h.setIdle(false);
+  await queueControl(h, "add", { text: "First task\nKeep indentation" });
+  await queueControl(h, "steer", { text: "Current task" });
+  assert.deepEqual(h.snapshot().rows.map(row => [row.lane, row.text]), [
+    ["steer", "Current task"],
+    ["followUp", "Seed row"],
+    ["followUp", "First task\nKeep indentation"],
+  ]);
+  assert.deepEqual(h.sent, []);
+  await queueControl(h, "remove", { id: "follow-up-2" });
+  assert.deepEqual(h.snapshot().rows.map(row => row.id), ["steer-3", "follow-up-1"]);
+  await queueControl(h, "clear");
+  assert.equal(h.snapshot().rows.length, 0);
+  assert.deepEqual(h.sent, []);
+});
 
 test("RPC delivery plan follows the real head and preserves row holds", async t => {
   const h = await harness(t, "rpc");

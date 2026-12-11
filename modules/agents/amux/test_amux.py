@@ -8,6 +8,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -250,6 +251,22 @@ class CommandTests(unittest.TestCase):
             env = amux.load_env([str(first), str(second), str(Path(tmp, "missing"))], ["A", "B", "C"])
         self.assertEqual(env, {"A": "override", "B": "two words"})
 
+    def test_load_env_uses_path_without_inheriting_credentials(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tools = Path(tmp, "bin")
+            tools.mkdir()
+            for name in ("bash", "env"):
+                Path(tools, name).symlink_to(os.path.realpath(shutil.which(name)))
+            source = Path(tmp, "agent.env")
+            source.write_text('export TOOL_PATH="$PATH"\nexport INHERITED="${INHERITED-unset}"\n')
+            startup = Path(tmp, "startup.sh")
+            startup.write_text("export INHERITED=startup\n")
+            with mock.patch.dict(os.environ, {
+                "PATH": str(tools), "INHERITED": "parent", "BASH_ENV": str(startup),
+            }):
+                env = amux.load_env([str(source)], ["TOOL_PATH", "INHERITED"])
+        self.assertEqual(env, {"TOOL_PATH": str(tools), "INHERITED": "unset"})
+
     def test_default_names(self):
         self.assertEqual(amux.default_name("/x/.envy", []), "envy")
         self.assertEqual(amux.default_name("/x/my repo", ["my-repo"]), "my-repo-2")
@@ -286,6 +303,8 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(amux.parse(["kill-session", "-t", "x"]).func, amux.cmd_kill)
         self.assertEqual(amux.parse(["ls", "-F", "#{session_name}"]).F, "#{session_name}")
         self.assertEqual(amux.parse(["update"]).func, amux.cmd_update)
+        self.assertEqual(amux.parse(["update", "claude"]).agent, "claude")
+        self.assertEqual(amux.parse(["update", "codex"]).agent, "codex")
         self.assertEqual(amux.parse(["gc"]).func, amux.cmd_gc)
 
     def test_format_session(self):
@@ -356,6 +375,13 @@ class AgentVersionTests(unittest.TestCase):
         packages = {k.replace("arm64", "x64"): v for k, v in self.PACKAGES.items()}
         amux.latest_agents(self.REGISTRY, "amd64", lambda r, p: self.calls.append(p) or packages[p])
         self.assertIn("@openai/codex/0.9.0-linux-x64", self.calls)
+
+    def test_latest_agents_can_update_one_package(self):
+        packages = {"@anthropic-ai/claude-code-linux-arm64/latest": self.PACKAGES["@anthropic-ai/claude-code-linux-arm64/latest"]}
+        result = amux.latest_agents(self.REGISTRY, "arm64",
+                                    lambda r, p: packages[p], selected="claude", base=self.AGENTS)
+        self.assertEqual(result["claude"], self.AGENTS["claude"])
+        self.assertEqual(result["codex"], self.AGENTS["codex"])
 
     def test_cache_is_fresh_for_a_day(self):
         self.assertEqual(self.resolve(self.get), self.AGENTS)

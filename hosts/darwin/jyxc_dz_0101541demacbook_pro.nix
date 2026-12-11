@@ -39,9 +39,9 @@
   envy.storage.archive.mountSource = "";
 
   # --- VSCODE CONFIG ---
-  envy.t3code.service.host = "127.0.0.1";
+  envy.t3code.service.host = "::";
   envy.t3code.service.port = 3773;
-  envy.t3code.service.lan = false;
+  envy.t3code.service.lan = true;
   envy.vscode.mode = "remote";
   # END ENVY MANAGED CONFIG
 
@@ -171,11 +171,6 @@
       profile = "mpo";
       credential = "mp-go";
       model = "stepcode-gpt-6.1-sol-eastus2";
-    }
-    {
-      profile = "mpo";
-      credential = "mp-go";
-      model = "gpt-6.1-sol-coding";
     }
     {
       profile = "mpo";

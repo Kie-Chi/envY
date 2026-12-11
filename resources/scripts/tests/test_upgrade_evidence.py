@@ -164,6 +164,8 @@ class SourceFreezeTests(FixtureCase):
         self.assertEqual(evaluated, manifest())
         self.assertTrue(evidence["verified"])
         self.assertEqual(streaming, [True, False, True])
+        self.assertIn("--log-format", calls[0])
+        self.assertIn("bar-with-logs", calls[0])
         self.assertIn("path:/nix/store/fixture-source#homeConfigurations.fixture.activationPackage", calls[0])
         self.assertIn("path:/nix/store/fixture-source#homeConfigurations.fixture.config.envy.machine.manifest", calls[2])
         self.assertFalse(any("path:.#" in arg for args in calls for arg in args))

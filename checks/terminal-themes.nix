@@ -180,7 +180,9 @@ let
         )
       ) (profiles home)
       && (home.envy.vscode.mode != "remote"
-        || !(builtins.hasAttr "default" home.programs.vscode.profiles))
+        || (!(builtins.hasAttr "default" home.programs.vscode.profiles)
+          && builtins.hasAttr "mergeVscodeSettings" home.home.activation
+          && builtins.any (action: action.id == "vscode-user-settings") home.envy.machine.activationActions))
       && (!local.programs.vscode.enable || (
         localProfile.userSettings."workbench.colorTheme" == "Tokyo Night"
         && builtins.elem "vscode-extension-enkia-tokyo-night" (map lib.getName localProfile.extensions)));

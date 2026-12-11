@@ -102,7 +102,9 @@ def apply_frozen_configuration() -> None:
     operation_stage("activate", "started", followUp="Verify generation identity; external manager effects require separate checks")
     try:
         if PLATFORM == "darwin":
-            run_darwin_switch(source=Path(source["frozenPath"]), machine=machine)
+            run_darwin_switch(
+                source=Path(source["frozenPath"]), machine=machine, built_toplevel=target,
+            )
         else:
             run_process([str(target / "activate")], check=True, activity="activate frozen Home Manager generation")
     except BaseException:

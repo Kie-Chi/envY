@@ -74,7 +74,7 @@
  		if (ctx.mode !== "tui" || queue.length === 0 || editSession) {
  			ctx.ui.setWidget(WIDGET_ID, undefined);
  			return;
-@@ -1420,6 +1472,53 @@
+@@ -1420,6 +1472,62 @@
  		"Tab completes subcommands and row IDs; Enter saves row edits; Escape cancels.",
  	].join("\n");
  
@@ -84,15 +84,24 @@
 +			const control = parseQueueRpcControl(args);
 +			renderQueue(ctx);
 +			const editorAction = ["save-edit", "cancel-edit", "renew-edit"].includes(control.action);
++			const queueWideAction = ["pause", "clear", "add", "steer"].includes(control.action);
 +			if (editorAction && (!rpcEditor || rpcEditor.id !== control.id || rpcEditor.owner !== control.owner)) {
 +				throw new Error("This queue edit has ended; reopen the message to edit it");
 +			}
-+			if (!editorAction && control.revision !== rpcRevision) throw new Error("The delivery plan changed; try again");
++			const hasFollowUpRows = queue.snapshot().some(row => row.lane === "followUp");
++			const initializesQueue = (control.action === "add" || control.action === "steer") && !hasFollowUpRows && control.revision === undefined;
++			if (!editorAction && !initializesQueue && control.revision !== rpcRevision) throw new Error("The delivery plan changed; try again");
 +			if (rpcEditor && !editorAction) throw new Error("Finish the current queue edit first");
 +			const row = control.id ? queue.get(control.id) : undefined;
-+			if (control.action !== "pause" && row?.lane !== "followUp") throw new Error("The follow-up message is no longer queued");
++			if (!queueWideAction && row?.lane !== "followUp") throw new Error("The follow-up message is no longer queued");
 +			switch (control.action) {
 +				case "pause": control.paused ? pauseQueue() : resumeQueue(); break;
++				case "clear": queue.clear(); break;
++				case "add":
++				case "steer":
++					control.action === "steer" ? queue.enqueueSteer(control.text!) : queue.enqueue("followUp", control.text!);
++					if (ctx.isIdle()) pauseQueue();
++					break;
 +				case "row-pause": queue.setPaused(row!.id, control.paused!); break;
 +				case "remove": queue.remove(row!.id); break;
 +				case "move": queue.moveInLane(row!.id, control.direction!); break;

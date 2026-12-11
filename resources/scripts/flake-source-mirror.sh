@@ -127,16 +127,53 @@ if [ -z "$source_records" ]; then
     exit 0
 fi
 
+prefetch_timeout="${ENVY_FLAKE_SOURCE_PREFETCH_TIMEOUT_SECONDS:-120}"
+case "$prefetch_timeout" in
+    ''|*[!0-9]*)
+        printf '[WARN] Invalid Flake source prefetch timeout: %s\n' "$prefetch_timeout" >&2
+        exit 2
+        ;;
+    0)
+        printf '[WARN] Flake source prefetch timeout must be greater than zero.\n' >&2
+        exit 2
+        ;;
+esac
+
+total_inputs=$(printf '%s\n' "$source_records" | awk 'NF { count += 1 } END { print count + 0 }')
 failed=0
+current_input=0
 while IFS="$(printf '\t')" read -r input_name source_url nar_hash; do
     [ -n "$input_name" ] || continue
+    current_input=$((current_input + 1))
     case "$source_url" in
         *\?*) prefetch_url="${source_url}&narHash=${nar_hash}" ;;
         *) prefetch_url="${source_url}?narHash=${nar_hash}" ;;
     esac
-    printf '[INFO] Prefetching Flake input %s through the %s mirror...\n' \
-        "$input_name" "$mirror_mode" >&2
-    if ! nix flake prefetch --json --no-pretty "tarball+$prefetch_url" >/dev/null; then
+    printf '[INFO] Prefetching Flake input %s/%s %s through the %s mirror...\n' \
+        "$current_input" "$total_inputs" "$input_name" "$mirror_mode" >&2
+
+    nix flake prefetch --json --no-pretty --log-format bar-with-logs "tarball+$prefetch_url" >/dev/null &
+    prefetch_pid=$!
+    elapsed=0
+    timed_out=0
+    while kill -0 "$prefetch_pid" 2>/dev/null; do
+        if [ "$elapsed" -ge "$prefetch_timeout" ]; then
+            kill "$prefetch_pid" 2>/dev/null || true
+            timed_out=1
+            break
+        fi
+        sleep 1
+        elapsed=$((elapsed + 1))
+    done
+
+    if [ "$timed_out" -eq 1 ]; then
+        wait "$prefetch_pid" 2>/dev/null || true
+        printf '[WARN] Mirror fetch timed out for Flake input %s after %ss; Nix will try its locked URL.\n' \
+            "$input_name" "$prefetch_timeout" >&2
+        failed=1
+    elif wait "$prefetch_pid"; then
+        :
+    else
         printf '[WARN] Mirror fetch failed for Flake input %s; Nix will try its locked URL.\n' \
             "$input_name" >&2
         failed=1

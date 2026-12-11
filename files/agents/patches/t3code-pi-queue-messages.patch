@@ -40,34 +40,27 @@
            Effect.fnUntraced(
 --- a/apps/web/src/components/ChatView.tsx
 +++ b/apps/web/src/components/ChatView.tsx
-@@ -396,7 +396,9 @@
- import { ChatTerminalDrawers } from "./chat/ChatTerminalDrawers";
- import { ChatRightPanel } from "./chat/ChatRightPanel";
- import { useDraftEnvironmentRouting } from "./chat/useDraftEnvironmentRouting";
+@@ -433,1 +433,3 @@
 -import { branchMismatchBannerItem, extensionStatusBannerItem } from "./chat/ThreadActivityBanners";
 +import { branchMismatchBannerItem, extensionStatusBannerItems } from "./chat/ThreadActivityBanners";
 +import type { PiQueueControlHandle } from "./chat/QueueMessageList";
 +import { QueueMessageControl, QueueMessagePauseAction } from "./chat/QueueMessageControl";
- import { ThreadNow } from "./chat/ThreadNow";
- import { threadRuntimeIsActive, type ThreadStructure } from "@t3tools/client-runtime/state/shell";
- import { useDelayedStatus } from "../hooks/useDelayedStatus";
-@@ -1999,6 +2001,7 @@
+@@ -2197,9 +2198,10 @@
    };
    const sendAppMessageStable = useStableCallback(sendAppMessage);
    const queuedRunsControlRef = useRef<QueuedRunsControlHandle>(null);
 +  const piQueueControlRef = useRef<PiQueueControlHandle>(null);
+   const steerNextQueuedMessage = (repeat = false) =>
+     routeKind !== "draft" && queuedRunsControlRef.current?.steerNext(repeat) === true;
+   const steerNextQueuedMessageStable = useStableCallback(steerNextQueuedMessage);
  
    const {
      activatePanelTerminalStable,
-@@ -2722,7 +2725,7 @@
-       : null,
-     messages,
-   );
+@@ -2933,3 +2933,3 @@
+   const threadHandoffBannerItem = useThreadHandoffBannerItem(activeThreadShell);
 -  const composerBannerItems = (() => {
 +  const unorderedComposerBannerItems = (() => {
-     const fallbackSelection = draftFallback?.selection;
-     const defaultSelection =
-       draftDefaultModelSelection ??
+     const handoffItems = threadHandoffBannerItem === null ? [] : [threadHandoffBannerItem];
 @@ -2772,10 +2775,36 @@
            ]
          : [];
@@ -342,6 +335,7 @@
 +import type { OrchestrationV2QueueMessages, ProviderQueueControl } from "@t3tools/contracts";
 +import { ArrowDownIcon, ArrowRightIcon, ArrowUpIcon, Clock3Icon, EllipsisIcon, PauseIcon, PencilIcon, PlayIcon, Trash2Icon } from "lucide-react";
 +import { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
++import { Button } from "../ui/button";
 +import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
 +import { randomUUID } from "~/lib/utils";
 +
@@ -493,17 +487,16 @@
 +      if (!live.current) void control.current?.({ action: "cancel-edit", id: draft.id, owner: draft.owner, revision: latestRevision.current }).catch(() => {});
 +    }
 +  };
-+  return <div className="mt-2 rounded-md border border-border bg-background/70 p-2">
-+    <label className="mb-1 block text-xs text-muted-foreground" htmlFor={"queue-edit-" + draft.owner}>{enabled ? "Edit queued follow-up · delivery held" : "Edit expired · your draft is preserved"}</label>
-+    <textarea id={"queue-edit-" + draft.owner} aria-label="Edit queued follow-up" autoFocus rows={3} maxLength={65536} value={draft.text} onChange={event => onChange(event.target.value)} onKeyDown={event => {
++  return <div className="mt-2 overflow-hidden rounded-2xl border border-(--chat-composer-outline) bg-(--chat-composer-glass-surface) shadow-composer dark:shadow-none [--chat-composer-glass-surface:var(--card)] [--chat-composer-outline:rgb(0_0_0/8%)] dark:[--chat-composer-glass-surface:var(--surface-raised)] dark:[--chat-composer-outline:color-mix(in_srgb,var(--color-white)_5%,transparent)]">
++    <label className="sr-only" htmlFor={"queue-edit-" + draft.owner}>{enabled ? "Edit queued follow-up" : "Edit expired · your draft is preserved"}</label>
++    <textarea id={"queue-edit-" + draft.owner} aria-label="Edit queued follow-up" autoFocus rows={2} maxLength={65536} value={draft.text} onChange={event => onChange(event.target.value)} onKeyDown={event => {
 +      event.stopPropagation();
 +      if (event.key === "Escape") { event.preventDefault(); if (!busy) void close(false); }
 +      else if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) { event.preventDefault(); if (!busy && enabled) void close(true); }
-+    }} className="max-h-48 min-h-20 w-full resize-y rounded border-0 bg-transparent text-[13px] leading-5 outline-none focus-visible:ring-1 focus-visible:ring-ring" />
-+    <div className="mt-1 flex items-center justify-between gap-2 text-xs">
-+      <span className="text-muted-foreground">Ctrl/⌘ Enter save · Esc cancel</span>
-+      <div className="flex gap-2"><button type="button" disabled={busy} onClick={() => void close(false)} className="min-h-7 rounded px-2 hover:bg-muted disabled:opacity-50">Cancel</button>
-+        <button type="button" disabled={busy} onClick={() => enabled ? void close(true) : onReopen()} className="min-h-7 rounded bg-primary px-2 text-primary-foreground disabled:opacity-50">{busy ? "Working…" : enabled ? "Save message" : "Reopen edit"}</button></div>
++    }} className="h-20 max-h-40 min-h-0 w-full resize-y overflow-y-auto bg-transparent px-4 pb-2 pt-3.5 text-sm leading-6 text-foreground outline-none placeholder:text-placeholder focus-visible:ring-0" />
++    <div className="flex items-center justify-end gap-2 px-2 pb-2 pt-1">
++      <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={() => void close(false)}>Cancel</Button>
++      <Button type="button" size="sm" disabled={busy} onClick={() => enabled ? void close(true) : onReopen()} className="rounded-full bg-message-action text-message-action-foreground shadow-message-action/24 hover:bg-message-action-hover">{busy ? "Working…" : enabled ? "Save" : "Reopen"}</Button>
 +    </div>
 +  </div>;
 +}
@@ -528,10 +521,10 @@
 +import { QueueMessageList, queuePlanLabel } from "./QueueMessageList";
 +import { ComposerBanner } from "./ComposerBanner";
  import { Button, InlineButton } from "../ui/button";
- import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
  import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
  import type { ComposerBannerStackItem } from "./ComposerBannerStack";
  import type { ThreadNowItem } from "./ThreadNow";
+ import { SharedTooltipTrigger } from "../ui/shared-tooltip";
  
 -export function extensionStatusBannerItem(
 +export function extensionStatusBannerItems(
@@ -654,8 +647,8 @@
  export type OrchestrationV2GoalTasks = typeof OrchestrationV2GoalTasks.Type;
  
 +export const ProviderQueueControl = Schema.Struct({
-+  action: Schema.Literals(["pause", "row-pause", "remove", "move", "begin-edit", "save-edit", "cancel-edit", "renew-edit"]),
-+  revision: TrimmedNonEmptyString.check(Schema.isMaxLength(128)),
++  action: Schema.Literals(["pause", "clear", "add", "steer", "row-pause", "remove", "move", "begin-edit", "save-edit", "cancel-edit", "renew-edit"]),
++  revision: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(128))),
 +  id: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(256))),
 +  owner: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(128))),
 +  paused: Schema.optional(Schema.Boolean),
@@ -1070,16 +1063,17 @@
            return;
          }
          if (method === "setWidget" && recordString(event, "widgetKey") === "goal-tasks") {
-@@ -3422,6 +3496,40 @@
-               : selection.model;
-           return slug === undefined ? undefined : modelContextWindows.get(slug);
+@@ -3465,2 +3465,39 @@
          },
 +        controlQueue: Effect.fn("PiAdapter.controlQueue")(function* ({ providerThread, control }) {
 +          if (closed || stopRequested || runtimeRetired || threadState?.providerThread.id !== providerThread.id) {
 +            return yield* protocolError("This Pi session is no longer attached to the thread");
 +          }
 +          const queue = sessionEntity.extensionStatuses?.find(status => status.key === "queue")?.queueMessages;
-+          if (!queue?.plan) return yield* protocolError("This Pi extension does not support delivery controls");
++          const initializesQueue =
++            (control.action === "add" || control.action === "steer") &&
++            control.revision === undefined;
++          if (!queue?.plan && !initializesQueue) return yield* protocolError("This Pi extension does not support delivery controls");
 +          // Never send an unknown slash command to the model, even with a stale client snapshot.
 +          const commands = yield* request({ type: "get_commands" }).pipe(
 +            Effect.mapError(cause => protocolError("Could not read Pi queue commands", cause)),
@@ -1109,5 +1103,174 @@
 +          );
 +        }),
          ensureThread: (threadInput) =>
-           registerThread(threadInput).pipe(
-             Effect.mapError(
+--- a/apps/web/src/components/chat/useComposerSend.ts
++++ b/apps/web/src/components/chat/useComposerSend.ts
+@@ -28,7 +28,10 @@
+   DEFAULT_MODEL,
+   type EnvironmentId,
+   type ModelSelection,
++  type OrchestrationV2QueueMessages,
+   type PreviewAnnotationPayload,
++  type ProviderQueueControl,
++  type ProviderThreadId,
+   type ResponseContextRecord,
+   type ScopedThreadRef,
+   type ThreadContextRecord,
+@@ -210,6 +214,36 @@
+   return draft ? composerDraftHasUserContent({ ...draft, prompt: "" }) : false;
+ }
++
++type PiQueueComposerCommand =
++  | { readonly kind: "control"; readonly control: Omit<ProviderQueueControl, "revision"> }
++  | { readonly kind: "noop" }
++  | { readonly kind: "unsupported"; readonly message: string };
++
++function parsePiQueueComposerCommand(prompt: string): PiQueueComposerCommand | null {
++  if (prompt === "/pause") return { kind: "control", control: { action: "pause", paused: true } };
++  const match = /^\/queue(?:[ \t]+([\s\S]*))?$/.exec(prompt);
++  if (!match) return null;
++  const args = match[1] ?? "";
++  if (args === "" || args === "list") return { kind: "noop" };
++  const textMatch = /^(add|steer)(?:[ \t]+([\s\S]*))?$/.exec(args);
++  if (textMatch) {
++    const queueAction = textMatch[1] === "add" ? "add" : "steer";
++    if (!textMatch[2]) {
++      return { kind: "unsupported", message: "/queue " + queueAction + " requires message text." };
++    }
++    return { kind: "control", control: { action: queueAction, text: textMatch[2] } };
++  }
++  const action = args.trim();
++  if (action === "pause") return { kind: "control", control: { action: "pause", paused: true } };
++  if (action === "resume") return { kind: "control", control: { action: "pause", paused: false } };
++  if (action === "clear") return { kind: "control", control: { action: "clear" } };
++  const removeMatch = /^remove[ \t]+(\S+)$/.exec(args);
++  if (removeMatch) return { kind: "control", control: { action: "remove", id: removeMatch[1] } };
++  if (action === "edit" || action.startsWith("edit ")) {
++    return { kind: "unsupported", message: "Edit queued messages from the Delivery plan controls." };
++  }
++  return { kind: "unsupported", message: "Unknown Pi queue command. Use /queue list for the available delivery plan." };
++}
+-
+ type PendingThreadRequests = ReturnType<typeof usePendingThreadRequests>;
+ type LocalDispatchState = ReturnType<typeof useLocalDispatchState>;
+ type DraftEnvironmentRouting = ReturnType<typeof useDraftEnvironmentRouting>;
+@@ -224,6 +259,9 @@
+   readonly draftId: DraftId | null;
+   readonly draftThread: DraftSessionState | null;
+   readonly activeThread: EnvironmentThreadShell | undefined;
++  readonly piQueueAvailable: boolean;
++  readonly piProviderThreadId: ProviderThreadId | null;
++  readonly piQueueMessages: OrchestrationV2QueueMessages | null;
+   readonly activeThreadKey: string | null;
+   readonly activeThreadBranch: string | null;
+   readonly activeProject: EnvironmentProject | null;
+@@ -329,6 +367,9 @@
+     draftId,
+     draftThread,
+     activeThread,
++    piQueueAvailable,
++    piProviderThreadId,
++    piQueueMessages,
+     activeThreadKey,
+     activeThreadBranch,
+     activeProject,
+@@ -405,6 +446,7 @@
+   const startThreadTurn = useOrchestrationCommand(threadEnvironment.startTurn, {
+     reportFailure: false,
+   });
++  const controlProviderQueue = useAtomCommand(threadEnvironment.controlProviderQueue);
+   const uploadThreadFeedback = useOrchestrationCommand(threadEnvironment.uploadFeedback, {
+     reportFailure: false,
+   });
+@@ -482,6 +524,76 @@
+       ? detachedOverride.sendContext
+       : composerRef.current?.getSendContext();
+     const isCurrentRouteThread = () => currentRouteThreadKeyRef.current === routeThreadKey;
++    const piQueueCommand =
++      sendCtx && !directAnnotation && !queuedRunEdit.isEditing
++        ? parsePiQueueComposerCommand(promptAtSend)
++        : null;
++    if (
++      piQueueCommand !== null &&
++      isServerThread &&
++      activeThread &&
++      piQueueAvailable &&
++      piProviderThreadId !== null
++    ) {
++      const hasExtraContent =
++        sendCtx !== undefined &&
++        (sendCtx.images.length > 0 ||
++          sendCtx.files.length > 0 ||
++          sendCtx.terminalContexts.length > 0 ||
++          sendCtx.previewAnnotations.length > 0 ||
++          sendCtx.reviewComments.length > 0 ||
++          sendCtx.threadContexts.length > 0 ||
++          sendCtx.environmentContexts.length > 0);
++      if (hasExtraContent) {
++        setThreadError(activeThread.id, m(msg("Pi queue controls accept message text without attachments or context.")));
++        return;
++      }
++      if (piQueueCommand.kind === "unsupported") {
++        setThreadError(activeThread.id, piQueueCommand.message);
++        return;
++      }
++      const clearHandledCommand = () => {
++        if (!isCurrentRouteThread() || promptRef.current !== promptAtSend) return;
++        promptRef.current = "";
++        clearComposerDraftContent(composerDraftTarget);
++        composerRef.current?.resetCursorState();
++      };
++      if (piQueueCommand.kind === "noop") {
++        clearHandledCommand();
++        return;
++      }
++      const revision = piQueueMessages?.plan?.revision;
++      const canInitializeQueue =
++        (piQueueCommand.control.action === "add" || piQueueCommand.control.action === "steer") &&
++        revision === undefined;
++      if (!revision && !canInitializeQueue) {
++        setThreadError(activeThread.id, m(msg("Pi delivery controls are unavailable. Add a queued message to create the delivery plan, then try again.")));
++        return;
++      }
++      sendInFlightRef.current = true;
++      try {
++        const result = await controlProviderQueue({
++          environmentId,
++          input: {
++            threadId: activeThread.id,
++            providerThreadId: piProviderThreadId,
++            control: revision === undefined
++              ? piQueueCommand.control
++              : { ...piQueueCommand.control, revision },
++          },
++        });
++        if (result._tag === "Failure") {
++          const error = squashAtomCommandFailure(result);
++          setThreadError(activeThread.id, thrownErrorMessage(error, m) ?? m(msg("Could not change the Pi delivery plan.")));
++          return;
++        }
++        clearHandledCommand();
++      } finally {
++        sendInFlightRef.current = false;
++      }
++      return;
++    }
++    // `/side` beats an open question and a plan follow-up, which would send the text to main.
+     // `/side` beats an open question and a plan follow-up, which would send the text to main.
+     const sideChatCommand =
+       sendCtx && !directAnnotation && !queuedRunEdit.isEditing
+
+--- a/apps/web/src/components/ChatView.tsx
++++ b/apps/web/src/components/ChatView.tsx
+@@ -3303,6 +3303,11 @@
+     draftId,
+     draftThread,
+     activeThread,
++    piQueueAvailable: activeProviderThread?.driver === "pi",
++    piProviderThreadId: activeProviderThread?.id ?? null,
++    piQueueMessages:
++      deriveProviderExtensionStatuses(serverProjection).find((status) => status.key === "queue")
++        ?.queueMessages ?? null,
+     activeThreadKey,
+     activeThreadBranch,
+     activeProject,

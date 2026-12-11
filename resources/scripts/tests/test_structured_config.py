@@ -34,6 +34,21 @@ class StructuredConfigTests(unittest.TestCase):
             self.assertEqual(json.loads(target.read_text()), {"runtime": True, "nested": {"keep": 1, "set": "new"}})
             self.assertEqual(target.stat().st_mode & 0o777, 0o640)
 
+    def test_jsonc_merge_accepts_comments_and_trailing_commas(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "settings.json"
+            target.write_text(
+                '{\n'
+                '  "url": "https://example.test//path",\n'
+                '  "items": [1, 2,], // keep this JSONC comment\n'
+                '}\n'
+            )
+            self.assertTrue(update_file(target, {"managed": True}))
+            self.assertEqual(
+                json.loads(target.read_text()),
+                {"url": "https://example.test//path", "items": [1, 2], "managed": True},
+            )
+
     def test_toml_merge_round_trip(self):
         with tempfile.TemporaryDirectory() as directory:
             target = Path(directory) / "config.toml"

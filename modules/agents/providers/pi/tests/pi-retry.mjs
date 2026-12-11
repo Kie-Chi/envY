@@ -18,6 +18,7 @@ const policy = { enabled: true, maxRetries: 3, baseDelayMs: 0 };
 for (const message of [
   eofError,
   eofEvent,
+  bedrockEvent("api_error", "Unable to complete this request right now. Please try again."),
   bedrockEvent("internalServerException", "An unexpected error has occurred internal to the API."),
   bedrockEvent("InternalServerException", "An unexpected error has occurred internal to the API."),
   bedrockEvent("throttlingException", "Too many tokens."),
@@ -38,7 +39,7 @@ for (const message of [
   'envy-pi API error (403): {"message":"model x is not available for user y","type":"invalid_request_error"}',
   'envy-pi API error (402): {"message":"No budget pool with available quota could be selected.","type":"billing_error"}',
   "This operation was aborted",
-  bedrockEvent("api_error", "Request rejected"),
+  bedrockEvent("invalid_request_error", "Request rejected"),
   bedrockEvent("billing_error", eofError),
   bedrockEvent("insufficient_quota", eofError),
 ]) {

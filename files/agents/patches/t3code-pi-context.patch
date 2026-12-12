@@ -30,7 +30,7 @@ diff --git a/apps/web/src/components/chat/PiContextRow.test.tsx b/apps/web/src/c
 new file mode 100644
 --- /dev/null
 +++ b/apps/web/src/components/chat/PiContextRow.test.tsx
-@@ -0,0 +1,32 @@
+@@ -0,0 +1,43 @@
 +import type { PiContextUsage } from "@t3tools/contracts";
 +import { renderToStaticMarkup } from "react-dom/server";
 +import { expect, it } from "vite-plus/test";
@@ -42,11 +42,22 @@ new file mode 100644
 +  active: 85, history: 473, autoCompact: false,
 +};
 +
-+it.each([[0, 3, "emerald"], [79, 3, "emerald"], [80, 2, "amber"], [90, 1, "red"], [100, 0, "red"], [110, 0, "red"]] as const)(
-+  "renders the signal and meter at %i percent", (used, bars, color) => {
-+    const html = renderToStaticMarkup(<PiContextRow usage={{ ...usage, tokens: used, contextWindow: 100 }} />);
++it.each([
++  [0, 3, "emerald"],
++  [49.9, 3, "emerald"],
++  [50, 3, "amber"],
++  [50.1, 3, "amber"],
++  [79.9, 3, "amber"],
++  [80, 2, "amber"],
++  [80.1, 2, "red"],
++  [90, 1, "red"],
++  [100, 0, "red"],
++  [110, 0, "red"],
++] as const)(
++  "renders the signal and meter at %s percent", (used, bars, color) => {
++    const html = renderToStaticMarkup(<PiContextRow usage={{ ...usage, tokens: used * 10, contextWindow: 1000 }} />);
 +    const summary = html.split("</summary>")[0]!;
-+    expect(summary).toContain("text-" + color);
++    expect(summary.match(new RegExp("text-" + color + "-500", "g"))).toHaveLength(2);
 +    expect(summary.match(/opacity-20/g) ?? []).toHaveLength(3 - bars);
 +    expect(summary).toContain("width:" + Math.min(100, used) + "%");
 +  },
@@ -86,7 +97,7 @@ new file mode 100644
 +  const percent = usage.tokens !== null && capacity !== null && capacity > 0
 +    ? Math.min(100, 100 * usage.tokens / capacity) : null;
 +  const bars = percent === null || percent >= 100 ? 0 : percent >= 90 ? 1 : percent >= 80 ? 2 : 3;
-+  const tone = percent === null ? "text-muted-foreground" : percent >= 90 ? "text-red-500" : percent >= 80 ? "text-amber-500" : "text-emerald-500";
++  const tone = percent === null ? "text-muted-foreground" : percent > 80 ? "text-red-500" : percent >= 50 ? "text-amber-500" : "text-emerald-500";
 +  const free = capacity === null || usage.tokens === null ? null : Math.max(0, capacity - usage.tokens);
 +  return (
 +    <details className="px-2 py-1.5">

@@ -30,7 +30,7 @@ diff --git a/apps/web/src/components/chat/PiContextRow.test.tsx b/apps/web/src/c
 new file mode 100644
 --- /dev/null
 +++ b/apps/web/src/components/chat/PiContextRow.test.tsx
-@@ -0,0 +1,45 @@
+@@ -0,0 +1,50 @@
 +import type { PiContextUsage } from "@t3tools/contracts";
 +import { renderToStaticMarkup } from "react-dom/server";
 +import { expect, it } from "vite-plus/test";
@@ -43,38 +43,43 @@ new file mode 100644
 +};
 +
 +it.each([
-+  [0, 3, "emerald"],
-+  [49.9, 3, "emerald"],
-+  [50, 2, "amber"],
-+  [50.1, 2, "amber"],
-+  [79.9, 2, "amber"],
-+  [80, 2, "amber"],
-+  [80.1, 1, "red"],
-+  [90, 1, "red"],
-+  [99.9, 1, "red"],
-+  [100, 0, "red"],
-+  [110, 0, "red"],
++  [0.1, "emerald"],
++  [49.9, "emerald"],
++  [50, "amber"],
++  [50.1, "amber"],
++  [79.9, "amber"],
++  [80, "amber"],
++  [80.1, "red"],
++  [90, "red"],
++  [99.9, "red"],
++  [100, "red"],
++  [110, "red"],
 +] as const)(
-+  "renders the signal and meter at %s percent", (used, bars, color) => {
++  "renders the Usage icon and colored meter at %s percent", (used, color) => {
 +    const html = renderToStaticMarkup(<PiContextRow usage={{ ...usage, tokens: used * 10, contextWindow: 1000 }} />);
 +    const summary = html.split("</summary>")[0]!;
-+    expect(summary.match(new RegExp("text-" + color + "-500", "g"))).toHaveLength(2);
-+    expect(summary.match(/opacity-20/g) ?? []).toHaveLength(3 - bars);
-+    expect(summary).toContain("width:" + Math.min(100, used) + "%");
++    expect(summary).toContain("lucide-chart-no-axes-column");
++    expect(summary).toContain("bg-" + color + "-500");
++    expect(summary).toContain("width:max(" + Math.min(100, used) + "%, 6px)");
 +  },
 +);
++
++it.each([0, null])("leaves the track empty for %s tokens", (tokens) => {
++  const html = renderToStaticMarkup(<PiContextRow usage={{ ...usage, tokens }} />);
++  const summary = html.split("</summary>")[0]!;
++  expect(summary).toContain("lucide-chart-no-axes-column");
++  expect(summary).toContain("h-[3px]");
++  expect(summary).not.toContain("width:max(");
++});
 +
 +it("uses a collapsed native disclosure with counts in its summary", () => {
 +  const html = renderToStaticMarkup(<PiContextRow usage={usage} />);
 +  expect(html).not.toContain("<details open");
 +  const summary = html.split("</summary>")[0]!;
-+  expect(summary.replace(/<[^>]+>/g, "")).toContain("158k/272k");
++  expect(summary).toMatch(/lucide-chart-no-axes-column.*h-\[3px\].*158k \/ 272k/);
 +  expect(summary.replace(/<[^>]+>/g, "")).not.toContain("%");
 +  expect(html).toContain("System prompt");
 +  expect(html).toContain("114k");
-+  const pending = renderToStaticMarkup(<PiContextRow usage={{ ...usage, tokens: null }} />);
-+  expect(pending.match(/opacity-20/g)).toHaveLength(3);
-+  expect(pending).not.toContain("width:100%");
 +});
 diff --git a/apps/web/src/components/chat/PiContextRow.tsx b/apps/web/src/components/chat/PiContextRow.tsx
 new file mode 100644
@@ -82,8 +87,9 @@ new file mode 100644
 +++ b/apps/web/src/components/chat/PiContextRow.tsx
 @@ -0,0 +1,57 @@
 +import type { PiContextUsage } from "@t3tools/contracts";
++import { ChartNoAxesColumnIcon } from "lucide-react";
 +import { formatContextWindowTokens } from "../../lib/contextWindow";
-+import { THREAD_DETAILS_PANEL_ROW_CLASS } from "./threadDetailsPanelStyles";
++import { THREAD_DETAILS_PANEL_ICON_CLASS, THREAD_DETAILS_PANEL_ROW_CLASS } from "./threadDetailsPanelStyles";
 +
 +const categories = [
 +  ["system", "System prompt"], ["tools", "Tool definitions"], ["history", "Messages"],
@@ -94,32 +100,31 @@ new file mode 100644
 +  return value === null ? "—" : formatContextWindowTokens(value);
 +}
 +
-+function contextSignal(percent: number | null) {
-+  if (percent === null) return { bars: 0, tone: "text-muted-foreground" };
-+  if (percent < 50) return { bars: 3, tone: "text-emerald-500" };
-+  if (percent <= 80) return { bars: 2, tone: "text-amber-500" };
-+  return { bars: percent < 100 ? 1 : 0, tone: "text-red-500" };
++function meterColor(percent: number) {
++  if (percent < 50) return "bg-emerald-500";
++  if (percent <= 80) return "bg-amber-500";
++  return "bg-red-500";
 +}
 +
 +export function PiContextRow({ usage }: { readonly usage: PiContextUsage }) {
 +  const capacity = usage.contextWindow;
 +  const percent = usage.tokens !== null && capacity !== null && capacity > 0
 +    ? Math.min(100, 100 * usage.tokens / capacity) : null;
-+  const { bars, tone } = contextSignal(percent);
 +  const free = capacity === null || usage.tokens === null ? null : Math.max(0, capacity - usage.tokens);
 +  return (
 +    <details className="px-2 py-1.5">
 +      <summary title="Context window" className={THREAD_DETAILS_PANEL_ROW_CLASS + " flex cursor-pointer list-none items-center focus-visible:outline-ring [&::-webkit-details-marker]:hidden"}>
 +        <span className="sr-only">Pi context window, tokens used / capacity </span>
-+        <span aria-hidden className={"inline-flex h-4 w-4 shrink-0 items-end gap-px " + tone}>
-+          {[6, 10, 14].map((height, index) => (
-+            <span key={height} className={"w-1 rounded-sm bg-current " + (index < bars ? "" : "opacity-20")} style={{ height }} />
-+          ))}
++        <ChartNoAxesColumnIcon aria-hidden className={THREAD_DETAILS_PANEL_ICON_CLASS} />
++        <span aria-hidden className="relative h-[3px] min-w-0 flex-1 overflow-hidden rounded-full bg-muted-foreground/30 dark:bg-muted-foreground/20">
++          {percent !== null && percent > 0 ? (
++            <span
++              className={"absolute inset-y-0 left-0 rounded-full " + meterColor(percent)}
++              style={{ width: `max(${percent}%, 6px)` }}
++            />
++          ) : null}
 +        </span>
-+        <span className="whitespace-nowrap tabular-nums">{tokens(usage.tokens)}/{tokens(capacity)}</span>
-+        <span aria-hidden className="ms-auto h-1.5 w-14 min-w-4 overflow-hidden rounded-full bg-muted-foreground/20">
-+          {percent !== null && <span className={"block h-full rounded-full bg-current " + tone} style={{ width: percent + "%" }} />}
-+        </span>
++        <span className="whitespace-nowrap text-end text-xs tabular-nums">{tokens(usage.tokens)} / {tokens(capacity)}</span>
 +      </summary>
 +      <div className="space-y-1.5 px-2.5 pt-1.5 pb-2 text-xs text-muted-foreground">
 +        <dl className="grid grid-cols-[1fr_auto_auto] items-baseline gap-x-2 gap-y-1 tabular-nums">

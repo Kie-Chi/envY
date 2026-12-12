@@ -208,6 +208,10 @@
       profile = "xikai-magpie";
       model = "gpt-6.2-sol";
     }
+    {
+      profile = "xikai-magpie";
+      model = "gpt-6.3-astra";
+    }
   ];
   envy.agents.pi.additionalSettings = builtins.fromJSON "{\"compaction\": {\"keepRecentTokens\": 27200, \"reserveTokens\": 40960}, \"defaultTools\": [\"+codemode\"]}";
   envy.agents.pi.api = "openai-responses";

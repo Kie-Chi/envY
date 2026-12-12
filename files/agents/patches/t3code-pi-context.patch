@@ -1,0 +1,376 @@
+diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
+--- a/apps/web/src/components/ChatView.tsx
++++ b/apps/web/src/components/ChatView.tsx
+@@ -2934,6 +2934,8 @@
+     messages,
+   );
+   const threadHandoffBannerItem = useThreadHandoffBannerItem(activeThreadShell);
++  const extensionStatuses = deriveProviderExtensionStatuses(serverProjection);
++  const piContext = extensionStatuses.find(status => status.key === "envy-freehand")?.piContext;
+   const unorderedComposerBannerItems = (() => {
+     const handoffItems = threadHandoffBannerItem === null ? [] : [threadHandoffBannerItem];
+     const fallbackSelection = draftFallback?.selection;
+@@ -2985,7 +2987,6 @@
+           ]
+         : [];
+     const limitRecoveryItems = limitRecoveryBanner === null ? [] : [limitRecoveryBanner];
+-    const extensionStatuses = deriveProviderExtensionStatuses(serverProjection);
+     const piQueueMessages = extensionStatuses.find(status => status.key === "queue")?.queueMessages;
+     const extensionStatusItems = extensionStatusBannerItems(
+       extensionStatuses,
+@@ -4444,6 +4445,7 @@
+                     sources: serverConfig?.usageLimitSources ?? EMPTY_USAGE_LIMIT_SOURCES,
+                     contextWindow: activeContextWindow,
+                   }}
++                  piContext={piContext}
+                   taskList={detailsTaskList}
+                 />
+ 
+diff --git a/apps/web/src/components/chat/PiContextRow.test.tsx b/apps/web/src/components/chat/PiContextRow.test.tsx
+new file mode 100644
+--- /dev/null
++++ b/apps/web/src/components/chat/PiContextRow.test.tsx
+@@ -0,0 +1,43 @@
++import type { PiContextUsage } from "@t3tools/contracts";
++import { renderToStaticMarkup } from "react-dom/server";
++import { expect, it } from "vite-plus/test";
++import { PiContextRow } from "./PiContextRow";
++
++const usage: PiContextUsage = {
++  version: 1, tokens: 158000, contextWindow: 272000, toolCount: 12,
++  parts: { system: 20000, tools: 5000, history: 90000, results: 38000, summaries: 5000, other: 0 },
++  active: 85, history: 473, autoCompact: false,
++};
++
++it.each([
++  [0, 3, "emerald"],
++  [49.9, 3, "emerald"],
++  [50, 3, "amber"],
++  [50.1, 3, "amber"],
++  [79.9, 3, "amber"],
++  [80, 2, "amber"],
++  [80.1, 2, "red"],
++  [90, 1, "red"],
++  [100, 0, "red"],
++  [110, 0, "red"],
++] as const)(
++  "renders the signal and meter at %s percent", (used, bars, color) => {
++    const html = renderToStaticMarkup(<PiContextRow usage={{ ...usage, tokens: used * 10, contextWindow: 1000 }} />);
++    const summary = html.split("</summary>")[0]!;
++    expect(summary.match(new RegExp("text-" + color + "-500", "g"))).toHaveLength(2);
++    expect(summary.match(/opacity-20/g) ?? []).toHaveLength(3 - bars);
++    expect(summary).toContain("width:" + Math.min(100, used) + "%");
++  },
++);
++
++it("uses a collapsed native disclosure with counts in its summary", () => {
++  const html = renderToStaticMarkup(<PiContextRow usage={usage} />);
++  expect(html).not.toContain("<details open");
++  const summary = html.split("</summary>")[0]!;
++  expect(summary.replace(/<[^>]+>/g, "")).toContain("158k/272k");
++  expect(summary.replace(/<[^>]+>/g, "")).not.toContain("%");
++  expect(html).toContain("System prompt");
++  expect(html).toContain("114k");
++  const pending = renderToStaticMarkup(<PiContextRow usage={{ ...usage, tokens: null }} />);
++  expect(pending).not.toContain("width:100%");
++});
+diff --git a/apps/web/src/components/chat/PiContextRow.tsx b/apps/web/src/components/chat/PiContextRow.tsx
+new file mode 100644
+--- /dev/null
++++ b/apps/web/src/components/chat/PiContextRow.tsx
+@@ -0,0 +1,51 @@
++import type { PiContextUsage } from "@t3tools/contracts";
++import { formatContextWindowTokens } from "../../lib/contextWindow";
++import { THREAD_DETAILS_PANEL_ROW_CLASS } from "./threadDetailsPanelStyles";
++
++const categories = [
++  ["system", "System prompt"], ["tools", "Tool definitions"], ["history", "Messages"],
++  ["results", "Tool results"], ["summaries", "Summaries"], ["other", "Other"],
++] as const;
++
++function tokens(value: number | null) {
++  return value === null ? "—" : formatContextWindowTokens(value);
++}
++
++export function PiContextRow({ usage }: { readonly usage: PiContextUsage }) {
++  const capacity = usage.contextWindow;
++  const percent = usage.tokens !== null && capacity !== null && capacity > 0
++    ? Math.min(100, 100 * usage.tokens / capacity) : null;
++  const bars = percent === null || percent >= 100 ? 0 : percent >= 90 ? 1 : percent >= 80 ? 2 : 3;
++  const tone = percent === null ? "text-muted-foreground" : percent > 80 ? "text-red-500" : percent >= 50 ? "text-amber-500" : "text-emerald-500";
++  const free = capacity === null || usage.tokens === null ? null : Math.max(0, capacity - usage.tokens);
++  return (
++    <details className="px-2 py-1.5">
++      <summary title="Context window" className={THREAD_DETAILS_PANEL_ROW_CLASS + " flex cursor-pointer list-none items-center focus-visible:outline-ring [&::-webkit-details-marker]:hidden"}>
++        <span className="sr-only">Pi context window, tokens used / capacity </span>
++        <span aria-hidden className={"inline-flex h-4 w-4 shrink-0 items-end gap-px " + tone}>
++          {[6, 10, 14].map((height, index) => (
++            <span key={height} className={"w-1 rounded-sm bg-current " + (index < bars ? "" : "opacity-20")} style={{ height }} />
++          ))}
++        </span>
++        <span className="whitespace-nowrap tabular-nums">{tokens(usage.tokens)}/{tokens(capacity)}</span>
++        <span aria-hidden className="ms-auto h-1.5 w-14 min-w-4 overflow-hidden rounded-full bg-muted-foreground/20">
++          {percent !== null && <span className={"block h-full rounded-full bg-current " + tone} style={{ width: percent + "%" }} />}
++        </span>
++      </summary>
++      <div className="space-y-1.5 px-2.5 pt-1.5 pb-2 text-xs text-muted-foreground">
++        <dl className="grid grid-cols-[1fr_auto_auto] items-baseline gap-x-2 gap-y-1 tabular-nums">
++          {categories.map(([key, label]) => (
++            <div key={key} className="col-span-3 grid grid-cols-subgrid">
++              <dt>{label}{key === "tools" ? " (" + usage.toolCount + ")" : ""}</dt>
++              <dd className="text-end">≈{tokens(usage.parts[key])}</dd>
++              <dd className="text-end">{capacity ? Math.round(100 * usage.parts[key] / capacity) + "%" : "—"}</dd>
++            </div>
++          ))}
++          <dt>Free</dt><dd className="text-end">{tokens(free)}</dd>
++          <dd className="text-end">{free !== null && capacity ? Math.round(100 * free / capacity) + "%" : "—"}</dd>
++        </dl>
++        <p>Shares of window · {usage.active} active / {usage.history} entries · auto-compact {usage.autoCompact ? "on" : "off"}</p>
++      </div>
++    </details>
++  );
++}
+diff --git a/apps/web/src/components/chat/ThreadActivityBanners.tsx b/apps/web/src/components/chat/ThreadActivityBanners.tsx
+--- a/apps/web/src/components/chat/ThreadActivityBanners.tsx
++++ b/apps/web/src/components/chat/ThreadActivityBanners.tsx
+@@ -85,7 +85,7 @@
+     });
+   }
+   const otherStatuses = statuses.filter(
+-    (status) => status !== goalStatus && status !== queueStatus,
++    (status) => status !== goalStatus && status !== queueStatus && !status.piContext,
+   );
+   if (otherStatuses.length > 0) {
+     items.push({
+diff --git a/apps/web/src/components/chat/ThreadDetailsPanel.browser.test.tsx b/apps/web/src/components/chat/ThreadDetailsPanel.browser.test.tsx
+--- a/apps/web/src/components/chat/ThreadDetailsPanel.browser.test.tsx
++++ b/apps/web/src/components/chat/ThreadDetailsPanel.browser.test.tsx
+@@ -336,6 +336,7 @@
+         onUpdateProjectScript={scriptResult}
+         onDeleteProjectScript={scriptResult}
+         usage={{} as never}
++        piContext={undefined}
+         taskList={null}
+       />
+     </ChatCanvasContext>
+diff --git a/apps/web/src/components/chat/ThreadDetailsPanel.tsx b/apps/web/src/components/chat/ThreadDetailsPanel.tsx
+--- a/apps/web/src/components/chat/ThreadDetailsPanel.tsx
++++ b/apps/web/src/components/chat/ThreadDetailsPanel.tsx
+@@ -3,6 +3,7 @@
+   EnvironmentId,
+   ProjectId,
+   ProjectScript,
++  PiContextUsage,
+   ResolvedKeybindingsConfig,
+   ThreadId,
+ } from "@t3tools/contracts";
+@@ -30,6 +31,7 @@
+   ThreadDetailsUsage,
+   type ThreadDetailsUsageInput,
+ } from "./ThreadDetailsUsage";
++import { PiContextRow } from "./PiContextRow";
+ import { ThreadDetailsTasks } from "./ThreadDetailsTasks";
+ import type { TaskListPlan } from "../../session-logic";
+ import { ThreadDetailsItemsMenuItems } from "./ThreadDetailsItemsMenu";
+@@ -97,6 +99,7 @@
+   onUpdateProjectScript: ComponentProps<typeof ProjectScriptsControl>["onUpdateScript"];
+   onDeleteProjectScript: (scriptId: string) => Promise<ProjectScriptActionResult>;
+   usage: ThreadDetailsUsageInput;
++  piContext: PiContextUsage | undefined;
+   taskList: TaskListPlan | null;
+ }
+ 
+@@ -315,7 +318,9 @@
+             <ThreadDetailsUsage {...props.usage} environmentId={props.environmentId} />
+           ) : null,
+           context:
+-            visible.context && props.usage.contextWindow ? (
++            visible.context && props.piContext ? (
++              <PiContextRow key={`${props.environmentId}:${props.threadId}`} usage={props.piContext} />
++            ) : visible.context && props.usage.contextWindow ? (
+               <ThreadDetailsContext usage={props.usage.contextWindow} />
+             ) : null,
+           machineLoad: visible.machineLoad ? (
+diff --git a/apps/web/src/components/chat/threadDetailsItems.test.ts b/apps/web/src/components/chat/threadDetailsItems.test.ts
+--- a/apps/web/src/components/chat/threadDetailsItems.test.ts
++++ b/apps/web/src/components/chat/threadDetailsItems.test.ts
+@@ -13,10 +13,11 @@
+ 
+ describe("thread details items", () => {
+   it.each([
+-    { legacy: false, items: {}, usage: false, context: false },
++    { legacy: false, items: {}, usage: false, context: true },
++    { legacy: false, items: { context: false }, usage: false, context: false },
+     { legacy: true, items: {}, usage: true, context: true },
+     { legacy: true, items: { usage: false }, usage: false, context: true },
+-    { legacy: false, items: { usage: true, retired: false }, usage: true, context: false },
++    { legacy: false, items: { usage: true, retired: false }, usage: true, context: true },
+   ])("resolves Usage and Context from overrides and the retired Labs flag: %o", (row) => {
+     const visibility = resolveThreadDetailsVisibility({
+       threadDetailsItems: row.items,
+diff --git a/apps/web/src/components/chat/threadDetailsItems.ts b/apps/web/src/components/chat/threadDetailsItems.ts
+--- a/apps/web/src/components/chat/threadDetailsItems.ts
++++ b/apps/web/src/components/chat/threadDetailsItems.ts
+@@ -28,7 +28,7 @@
+   { id: "sideChats", label: msg("Side chats"), defaultVisible: true },
+   { id: "tasks", label: msg("Agent tasks"), defaultVisible: false },
+   { id: "usage", label: msg("Usage limits"), defaultVisible: false },
+-  { id: "context", label: msg("Context window"), defaultVisible: false },
++  { id: "context", label: msg("Context window"), defaultVisible: true },
+   {
+     id: "machineLoad",
+     label: msg({ context: "thread details item: CPU, memory and disk use" })`Machine load`,
+@@ -45,9 +45,9 @@
+   "threadDetailsItems" | "threadDetailsUsageEnabled"
+ >;
+ 
+-// People who turned on the retired Labs toggle keep Usage and Context until they change them here.
++// The retired Labs toggle still controls the default for Usage.
+ function defaultVisible(item: ThreadDetailsItem, settings: ThreadDetailsItemSettings) {
+-  return item.id === "usage" || item.id === "context"
++  return item.id === "usage"
+     ? settings.threadDetailsUsageEnabled
+     : item.defaultVisible;
+ }
+@@ -140,7 +140,7 @@
+   return order.join() === DEFAULT_BLOCK_ORDER.join();
+ }
+ 
+-/** Also clears the retired Labs flag, so Usage and Context return to off. */
++/** Also clears the retired Usage preference. */
+ export const RESET_THREAD_DETAILS_ITEMS = {
+   threadDetailsItems: {},
+   threadDetailsOrder: [],
+diff --git a/packages/contracts/src/orchestrationV2.ts b/packages/contracts/src/orchestrationV2.ts
+--- a/packages/contracts/src/orchestrationV2.ts
++++ b/packages/contracts/src/orchestrationV2.ts
+@@ -1256,6 +1256,21 @@
+ });
+ export type OrchestrationV2QueueMessages = typeof OrchestrationV2QueueMessages.Type;
+ 
++export const PiContextUsage = Schema.Struct({
++  version: Schema.Literal(1),
++  tokens: Schema.NullOr(NonNegativeInt),
++  contextWindow: Schema.NullOr(NonNegativeInt),
++  parts: Schema.Struct({
++    system: NonNegativeInt, tools: NonNegativeInt, history: NonNegativeInt,
++    results: NonNegativeInt, summaries: NonNegativeInt, other: NonNegativeInt,
++  }),
++  toolCount: NonNegativeInt,
++  active: NonNegativeInt,
++  history: NonNegativeInt,
++  autoCompact: Schema.Boolean,
++});
++export type PiContextUsage = typeof PiContextUsage.Type;
++
+ export const OrchestrationV2ProviderSession = Schema.Struct({
+   id: ProviderSessionId,
+   driver: ProviderDriverKind,
+@@ -1271,6 +1286,7 @@
+         text: TrimmedNonEmptyString.check(Schema.isMaxLength(4096)),
+         goalTasks: Schema.optional(OrchestrationV2GoalTasks),
+         queueMessages: Schema.optional(OrchestrationV2QueueMessages),
++        piContext: Schema.optional(PiContextUsage),
+       }),
+     ).check(Schema.isMaxLength(32)),
+   ).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+diff --git a/packages/provider-pi/src/server/adapter.test.ts b/packages/provider-pi/src/server/adapter.test.ts
+--- a/packages/provider-pi/src/server/adapter.test.ts
++++ b/packages/provider-pi/src/server/adapter.test.ts
+@@ -690,6 +690,23 @@
+ });
+ 
+ describe("PiAdapterV2", () => {
++  it.effect("keeps context counts with the matching status across text updates", () =>
++    Effect.gen(function* () {
++      const fake = yield* makeFakePi;
++      const { runtime, takeEvent } = yield* openRuntime(fake);
++      const usage = { version: 1 as const, tokens: 158000, contextWindow: 272000, toolCount: 1,
++        parts: { system: 8000, tools: 1000, history: 90000, results: 49000, summaries: 10000, other: 0 },
++        active: 85, history: 473, autoCompact: false };
++      const widget = { type: "extension_ui_request", method: "setWidget", widgetKey: "envy-freehand-context" };
++      yield* fake.emit({ ...widget, widgetLines: [JSON.stringify(usage)] });
++      yield* fake.emit({ ...widget, widgetLines: [JSON.stringify({ ...usage, version: 2 })] });
++      yield* fake.emit({ type: "extension_ui_request", method: "setStatus", statusKey: "envy-freehand", statusText: "ctx updated" });
++      yield* takeEvent(event => event.type === "provider_session.updated" && event.providerSession.extensionStatuses?.[0]?.text === "ctx updated");
++      assert.deepEqual(runtime.providerSession.extensionStatuses?.[0]?.piContext, usage);
++      yield* fake.emit(widget);
++      yield* takeEvent(event => event.type === "provider_session.updated" && event.providerSession.extensionStatuses?.length === 0);
++    }).pipe(Effect.scoped, Effect.provide(layerTest)),
++  );
+   for (const error of [null, "The delivery plan changed; try again"]) {
+     it.effect("waits for the queue control result: " + (error ?? "success"), () => Effect.gen(function* () {
+       const fake = yield* makeFakePi;
+diff --git a/packages/provider-pi/src/server/adapter.ts b/packages/provider-pi/src/server/adapter.ts
+--- a/packages/provider-pi/src/server/adapter.ts
++++ b/packages/provider-pi/src/server/adapter.ts
+@@ -10,6 +10,7 @@
+   ProviderDriverKind,
+   OrchestrationV2GoalTasks,
+   OrchestrationV2QueueMessages,
++  PiContextUsage,
+   type ChatAttachment,
+   type ModelSelection,
+   type OrchestrationV2ExecutionNode,
+@@ -97,6 +98,8 @@
+ const PI_SUBAGENT_ASYNC_PREFIX = "PI_SUBAGENT_ASYNC_JSON:";
+ const decodePiJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
+ const encodePiJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
++const decodePiContext = Schema.decodeUnknownOption(Schema.fromJsonString(PiContextUsage));
++const samePiContext = Schema.toEquivalence(PiContextUsage);
+ const decodeGoalTasks = Schema.decodeUnknownOption(Schema.fromJsonString(OrchestrationV2GoalTasks));
+ const sameGoalTasks = Schema.toEquivalence(Schema.UndefinedOr(OrchestrationV2GoalTasks));
+ const decodeQueueMessages = Schema.decodeUnknownOption(
+@@ -816,7 +819,7 @@
+         );
+ 
+       // Frequent notifications share the event pump's tracing boundary and outlive individual turns.
+-      const updateExtensionStatus = Effect.fnUntraced(function* (event: PiRpcRecord) {
++      const updateExtensionStatus = Effect.fnUntraced(function* (event: PiRpcRecord, piContext?: PiContextUsage) {
+         if (
+           closed ||
+           stopRequested ||
+@@ -851,17 +854,19 @@
+         if (
+           index < 0
+             ? text.length === 0 || statuses.length >= MAX_EXTENSION_STATUSES
+-            : statuses[index]?.text === text
++            : statuses[index]?.text === text &&
++              (piContext === undefined || (statuses[index]?.piContext && samePiContext(statuses[index].piContext, piContext)))
+         )
+           return;
++        const update = { key, text, ...(piContext ? { piContext } : {}) };
+         sessionEntity = {
+           ...sessionEntity,
+           extensionStatuses:
+             text.length === 0
+               ? statuses.filter((status) => status.key !== key)
+               : index < 0
+-                ? [...statuses, { key, text }]
+-                : statuses.map((status) => (status.key === key ? { ...status, text } : status)),
++                ? [...statuses, update]
++                : statuses.map((status) => (status.key === key ? { ...status, ...update } : status)),
+         };
+         yield* updateProviderSession(sessionEntity.status);
+       });
+@@ -1965,6 +1970,20 @@
+           const error = recordField(result, "error");
+           if (error === null) yield* Deferred.succeed(pending, undefined);
+           else if (typeof error === "string" && error.length <= 1024) yield* Deferred.fail(pending, protocolError(error));
++          return;
++        }
++        if (method === "setWidget" && recordString(event, "widgetKey") === "envy-freehand-context") {
++          const lines = recordField(event, "widgetLines");
++          const key = "envy-freehand";
++          if (lines === undefined) {
++            yield* updateExtensionStatus({ statusKey: key });
++          } else if (Array.isArray(lines) && lines.length === 1 && typeof lines[0] === "string" && lines[0].length <= 2048) {
++            const usage = Option.getOrUndefined(decodePiContext(lines[0]));
++            if (usage) {
++              const current = sessionEntity.extensionStatuses?.find(status => status.key === key);
++              yield* updateExtensionStatus({ statusKey: key, statusText: current?.text ?? "Context" }, usage);
++            }
++          }
+           return;
+         }
+         if (method === "setWidget" && recordString(event, "widgetKey") === "queue-messages") {

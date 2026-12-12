@@ -43,6 +43,7 @@ let
     patches = (old.patches or []) ++ [
       ../../../../files/agents/patches/t3code-pi-goal-tasks.patch
       ../../../../files/agents/patches/t3code-pi-queue-messages.patch
+      ../../../../files/agents/patches/t3code-pi-context.patch
       ../../../../files/agents/patches/t3code-desktop-name.patch
       ../../../../files/agents/patches/t3code-nix-service.patch
     ];
@@ -97,7 +98,7 @@ let
       )
       (
         cd apps/web
-        pnpm exec vp test run src/components/chat/GoalTaskList.test.tsx src/components/chat/QueueMessageList.test.tsx --project unit
+        pnpm exec vp test run src/components/chat/GoalTaskList.test.tsx src/components/chat/QueueMessageList.test.tsx src/components/chat/PiContextRow.test.tsx src/components/chat/threadDetailsItems.test.ts --project unit
       )
       (
         cd apps/desktop

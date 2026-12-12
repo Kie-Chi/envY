@@ -30,7 +30,7 @@ diff --git a/apps/web/src/components/chat/PiContextRow.test.tsx b/apps/web/src/c
 new file mode 100644
 --- /dev/null
 +++ b/apps/web/src/components/chat/PiContextRow.test.tsx
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,45 @@
 +import type { PiContextUsage } from "@t3tools/contracts";
 +import { renderToStaticMarkup } from "react-dom/server";
 +import { expect, it } from "vite-plus/test";
@@ -45,12 +45,13 @@ new file mode 100644
 +it.each([
 +  [0, 3, "emerald"],
 +  [49.9, 3, "emerald"],
-+  [50, 3, "amber"],
-+  [50.1, 3, "amber"],
-+  [79.9, 3, "amber"],
++  [50, 2, "amber"],
++  [50.1, 2, "amber"],
++  [79.9, 2, "amber"],
 +  [80, 2, "amber"],
-+  [80.1, 2, "red"],
++  [80.1, 1, "red"],
 +  [90, 1, "red"],
++  [99.9, 1, "red"],
 +  [100, 0, "red"],
 +  [110, 0, "red"],
 +] as const)(
@@ -72,13 +73,14 @@ new file mode 100644
 +  expect(html).toContain("System prompt");
 +  expect(html).toContain("114k");
 +  const pending = renderToStaticMarkup(<PiContextRow usage={{ ...usage, tokens: null }} />);
++  expect(pending.match(/opacity-20/g)).toHaveLength(3);
 +  expect(pending).not.toContain("width:100%");
 +});
 diff --git a/apps/web/src/components/chat/PiContextRow.tsx b/apps/web/src/components/chat/PiContextRow.tsx
 new file mode 100644
 --- /dev/null
 +++ b/apps/web/src/components/chat/PiContextRow.tsx
-@@ -0,0 +1,51 @@
+@@ -0,0 +1,57 @@
 +import type { PiContextUsage } from "@t3tools/contracts";
 +import { formatContextWindowTokens } from "../../lib/contextWindow";
 +import { THREAD_DETAILS_PANEL_ROW_CLASS } from "./threadDetailsPanelStyles";
@@ -92,12 +94,18 @@ new file mode 100644
 +  return value === null ? "—" : formatContextWindowTokens(value);
 +}
 +
++function contextSignal(percent: number | null) {
++  if (percent === null) return { bars: 0, tone: "text-muted-foreground" };
++  if (percent < 50) return { bars: 3, tone: "text-emerald-500" };
++  if (percent <= 80) return { bars: 2, tone: "text-amber-500" };
++  return { bars: percent < 100 ? 1 : 0, tone: "text-red-500" };
++}
++
 +export function PiContextRow({ usage }: { readonly usage: PiContextUsage }) {
 +  const capacity = usage.contextWindow;
 +  const percent = usage.tokens !== null && capacity !== null && capacity > 0
 +    ? Math.min(100, 100 * usage.tokens / capacity) : null;
-+  const bars = percent === null || percent >= 100 ? 0 : percent >= 90 ? 1 : percent >= 80 ? 2 : 3;
-+  const tone = percent === null ? "text-muted-foreground" : percent > 80 ? "text-red-500" : percent >= 50 ? "text-amber-500" : "text-emerald-500";
++  const { bars, tone } = contextSignal(percent);
 +  const free = capacity === null || usage.tokens === null ? null : Math.max(0, capacity - usage.tokens);
 +  return (
 +    <details className="px-2 py-1.5">

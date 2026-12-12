@@ -5,6 +5,13 @@ let
   useLocalConfig = mode == "local";
   selected = machinePlatform != "linux" || config.envy.linux.option == "desktop";
   enabled = selected && !(builtins.elem "vscode" config.envy.software.nix.packages.exclude);
+  remoteSettings = {
+    name = "vscode-user-settings";
+    target = "Library/Application Support/Code/User/settings.json";
+    format = "json";
+    data = { "update.mode" = "none"; };
+    managedKeys = [ "update.mode" ];
+  };
 in
 {
   config = lib.mkMerge [
@@ -142,6 +149,29 @@ in
         shd101wyy.markdown-preview-enhanced
         vscode-icons-team.vscode-icons
       ];
+    };
+  };
+
+  home.activation.mergeVscodeSettings = lib.mkIf (!useLocalConfig) (sys.mergeWritable remoteSettings);
+
+  envy.machine.activationActions = lib.optional (!useLocalConfig) {
+    id = "vscode-user-settings";
+    owner = "modules/devps/vscode.nix";
+    manager = "structured-merge";
+    summary = "Merge envY VS Code defaults into the writable user settings file.";
+    effects = [ "Keep the VS Code settings file writable for Settings Sync and extensions." ];
+    verification = "Compare the managed VS Code setting with the writable user file.";
+    repeatability = "Activation reapplies update.mode while retaining unmanaged VS Code settings.";
+    rollbackBoundary = "A generation rollback does not restore application-owned VS Code settings.";
+    merge = {
+      target = "${config.home.homeDirectory}/${remoteSettings.target}";
+      format = remoteSettings.format;
+      source = toString (sys.config.mergeWritableSource {
+        name = remoteSettings.name;
+        data = remoteSettings.data;
+      });
+      managedKeys = remoteSettings.managedKeys;
+      managedKeyPrefixes = {};
     };
   };
 

@@ -621,6 +621,28 @@
           touch "$out"
         '';
 
+      mkEnvyPiFreehandCheck = system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+          piPackage = inputs.pi.packages.${system}.default;
+          patchedPi = import ./modules/agents/providers/pi/package.nix {
+            inherit lib piPackage;
+            moreThinking = true;
+          };
+          extensions = import ./modules/agents/providers/pi/extensions.nix {
+            inherit lib pkgs piPackage;
+            config.envy.software.nix.packages.exclude = [ ];
+            piSource = inputs.pi.outPath;
+          };
+        in pkgs.runCommand "pi-freehand-tests" {
+          nativeBuildInputs = [ pkgs.nodejs_24 ];
+        } ''
+          node ${./modules/agents/providers/pi/tests/pi-freehand.mjs} \
+            ${extensions.home.file.".pi/agent/extensions/envy-freehand.ts".source} \
+            ${patchedPi}/lib/pi/node_modules
+          touch "$out"
+        '';
+
       mkEnvyPiDiffCheck = system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
@@ -963,6 +985,7 @@
       checks.aarch64-darwin.pi-doctor-tests = mkEnvyPiDoctorCheck "aarch64-darwin";
       checks.aarch64-darwin.pi-lsp-tests = mkEnvyPiLspCheck "aarch64-darwin";
       checks.aarch64-darwin.pi-context-tests = mkEnvyPiContextCheck "aarch64-darwin";
+      checks.aarch64-darwin.pi-freehand-tests = mkEnvyPiFreehandCheck "aarch64-darwin";
       checks.aarch64-darwin.pi-diff-tests = mkEnvyPiDiffCheck "aarch64-darwin";
       checks.aarch64-darwin.pi-coexist-tests = mkEnvyPiCoexistCheck "aarch64-darwin";
       checks.x86_64-linux.platform-option-boundaries = mkPlatformOptionCheck "x86_64-linux";
@@ -988,6 +1011,7 @@
       checks.x86_64-linux.pi-doctor-tests = mkEnvyPiDoctorCheck "x86_64-linux";
       checks.x86_64-linux.pi-lsp-tests = mkEnvyPiLspCheck "x86_64-linux";
       checks.x86_64-linux.pi-context-tests = mkEnvyPiContextCheck "x86_64-linux";
+      checks.x86_64-linux.pi-freehand-tests = mkEnvyPiFreehandCheck "x86_64-linux";
       checks.x86_64-linux.pi-diff-tests = mkEnvyPiDiffCheck "x86_64-linux";
       checks.x86_64-linux.pi-coexist-tests = mkEnvyPiCoexistCheck "x86_64-linux";
     };

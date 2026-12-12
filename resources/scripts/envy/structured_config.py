@@ -52,6 +52,79 @@ def equal(left: Any, right: Any) -> bool:
     return left == right
 
 
+def _jsonc_text(text: str) -> str:
+    """Remove JSONC comments and trailing commas without touching string contents."""
+    cleaned: list[str] = []
+    in_string = False
+    escaped = False
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if in_string:
+            cleaned.append(char)
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == "\"":
+                in_string = False
+            index += 1
+            continue
+        if char == "\"":
+            in_string = True
+            cleaned.append(char)
+            index += 1
+        elif text.startswith("//", index):
+            newline = text.find("\n", index)
+            index = len(text) if newline == -1 else newline
+        elif text.startswith("/*", index):
+            end = text.find("*/", index + 2)
+            if end == -1:
+                raise ValueError("unterminated JSON comment")
+            index = end + 2
+        else:
+            cleaned.append(char)
+            index += 1
+
+    result: list[str] = []
+    in_string = False
+    escaped = False
+    index = 0
+    while index < len(cleaned):
+        char = cleaned[index]
+        if in_string:
+            result.append(char)
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == "\"":
+                in_string = False
+            index += 1
+            continue
+        if char == "\"":
+            in_string = True
+            result.append(char)
+            index += 1
+        elif char == ",":
+            next_index = index + 1
+            while next_index < len(cleaned) and cleaned[next_index].isspace():
+                next_index += 1
+            if next_index < len(cleaned) and cleaned[next_index] in "}]":
+                index += 1
+            else:
+                result.append(char)
+                index += 1
+        else:
+            result.append(char)
+            index += 1
+    return "".join(result)
+
+
+def _parse_json(text: str) -> Any:
+    return json.loads(_jsonc_text(text))
+
+
 CONFLICT_MESSAGE = "Configuration changed concurrently. Close the application and retry."
 CONCURRENCY_NOTICE = (
     "Optimistic checks do not lock the application; a writer can still race after the final check. "
@@ -278,7 +351,7 @@ def prepare_update(
     try:
         text = snapshot.content.decode("utf-8")
         existing = (
-            json.loads(text) if format == "json" else
+            _parse_json(text) if format == "json" else
             tomllib.loads(text) if format == "toml" else yaml.safe_load(text)
         ) if text.strip() else {}
     except (ValueError, yaml.YAMLError):
@@ -344,7 +417,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         args = parser.parse_args(argv)
         code = "invalid_configuration"
-        prepared = prepare_update(args.target, json.loads(args.source.read_text()), format=args.format,
+        prepared = prepare_update(args.target, _parse_json(args.source.read_text()), format=args.format,
                                   managed_key_prefixes=args.managed_key_prefixes, managed_keys=args.managed_keys)
         preview = prepared.preview()
         if not args.dry_run:

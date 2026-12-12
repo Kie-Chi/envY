@@ -131,7 +131,10 @@
   envy.agents.pi.maxTokens = 128000;
   envy.agents.pi.models = [
     { profile = "xikai-magpie";}
+    { profile = "xikai-magpie"; model = "gpt-6.2-sol";}
+    { profile = "xikai-magpie"; model = "gpt-6.2-astra";}
     { profile = "xikai-magpie"; model = "gpt-6-astra";}
+    { profile = "xikai-magpie"; model = "qoder-cn/mmodel_latest";}
     { profile = "nisl";}
     { profile = "deepseek";}
   ];

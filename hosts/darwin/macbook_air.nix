@@ -1,4 +1,4 @@
-{ ... }:
+{ pkgs, ... }:
 
 {
   imports = [ ../default.nix ];
@@ -62,6 +62,12 @@
 
   # BEGIN ENVY MANAGED SOFTWARE
   # `envy setup` and `envy software` own only these machine-local selections.
+
+  envy.software.nix.packages.include = [
+    # envy: {"id":"unrar","ref":"nix:unrar","sourceId":"nix:nixpkgs"}
+    pkgs."unrar"
+  ];
+  envy.software.nix.packages.references = builtins.fromJSON "{\"unrar\":\"nix:unrar\"}";
 
   envy.darwin.software.homebrew.casks.include = [
     "steam"
@@ -150,6 +156,8 @@
   envy.agents.codex.models = [
     { profile = "xikai-magpie"; model = "gpt-6.1-sol"; }
     { profile = "xikai-magpie"; model = "gpt-6-astra"; }
+    { profile = "xikai-magpie"; model = "gpt-6.2-astra"; }
+    { profile = "xikai-magpie"; model = "gpt-6.2-sol"; }
   ];
   envy.agents.codex.adapter = "codex";
   envy.agents.codex.credential = "xikai";
@@ -159,8 +167,10 @@
   envy.agents.pi.models = [
     { profile = "xikai-magpie"; model = "gpt-6.2-sol"; }
     { profile = "xikai-magpie"; model = "gpt-6-astra"; }
+    { profile = "xikai-magpie"; model = "gpt-6.2-astra"; }
     { profile = "nisl"; model = "deepseek-v4.1-flash"; }
     { profile = "deepseek"; model = "deepseek-flash"; }
+    { profile = "xikai-magpie"; model = "qoder-cn/mmodel_latest"; }
   ];
   envy.agents.pi.additionalSettings = builtins.fromJSON "{\"compaction\": {\"keepRecentTokens\": 27200, \"reserveTokens\": 40960}, \"defaultTools\": [\"+codemode\"]}";
   envy.agents.pi.api = "openai-responses";

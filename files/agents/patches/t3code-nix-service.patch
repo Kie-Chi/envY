@@ -157,9 +157,7 @@ diff --git a/apps/server/src/cli/update.ts b/apps/server/src/cli/update.ts
  import * as Console from "effect/Console";
  import * as Duration from "effect/Duration";
  import * as Effect from "effect/Effect";
-@@ -360,6 +361,11 @@
-   readonly allowDowngrade: boolean;
-   readonly assumeYes: boolean;
+@@ -433,2 +433,7 @@
  }) {
 +  if ((yield* Config.String("T3CODE_NIX_PACKAGE").pipe(Config.withDefault(""))) !== "") {
 +    return yield* new CliUpdateError({
@@ -167,8 +165,6 @@ diff --git a/apps/server/src/cli/update.ts b/apps/server/src/cli/update.ts
 +    });
 +  }
    const fs = yield* FileSystem.FileSystem;
-   const path = yield* Path.Path;
-   const runner = yield* ProcessRunner.ProcessRunner;
 diff --git a/apps/server/src/cloud/bootService.test.ts b/apps/server/src/cloud/bootService.test.ts
 --- a/apps/server/src/cloud/bootService.test.ts
 +++ b/apps/server/src/cloud/bootService.test.ts
@@ -335,7 +331,7 @@ diff --git a/apps/server/src/cloud/bootService.test.ts b/apps/server/src/cloud/b
 +        yield* fs.writeFileString(unitPath, unit);
 +        commands.length = 0;
 +        expect(yield* service.restart).toBe("restarted");
-+        expect(commands).toEqual(platform === "linux" ? [
++        expect(commands.filter((command) => !command.startsWith("/bin/sh -c unit="))).toEqual(platform === "linux" ? [
 +          "systemctl --user stop t3code.service", "systemctl --user daemon-reload",
 +          "systemctl --user enable t3code.service", "systemctl --user reset-failed t3code.service",
 +          "systemctl --user restart t3code.service",
@@ -350,7 +346,7 @@ diff --git a/apps/server/src/cloud/bootService.test.ts b/apps/server/src/cloud/b
 +            undefined, { T3CODE_NIX_PACKAGE: nixPackage });
 +          commands.length = 0;
 +          expect(yield* inside.restart).toBe("queued");
-+          expect(commands).toEqual([
++          expect(commands.filter((command) => !command.startsWith("/bin/sh -c unit="))).toEqual([
 +            "systemctl --user daemon-reload", "systemctl --user enable t3code.service",
 +            "systemctl --user reset-failed t3code.service",
 +            "systemctl --user restart --no-block t3code.service",
@@ -459,10 +455,7 @@ diff --git a/apps/server/src/cloud/bootService.ts b/apps/server/src/cloud/bootSe
      let manager = yield* requireManager;
      if (manager.kind === "systemd" && systemdUnsafeValue(plan)) {
        return yield* new BootServiceBaseDirUnsupportedError({ baseDir: input.baseDir });
-@@ -1493,6 +1535,15 @@
-     ) {
-       return "skipped" as const;
-     }
+@@ -1529,1 +1529,10 @@
 +    if (runningInsideService && manager.kind === "launchd" && nixManagedUnit(unit.value)) {
 +      // KeepAlive replaces the job after the runner forwards graceful shutdown.
 +      yield* stopForRestart([{
@@ -472,8 +465,6 @@ diff --git a/apps/server/src/cloud/bootService.ts b/apps/server/src/cloud/bootSe
 +      }], true);
 +      return "queued" as const;
 +    }
-     // Writes no state, and the launcher lets an update transition in flight
-     // finish before the queued stop tears it down.
      if (runningInsideService && manager.handoff !== undefined) {
 @@ -1590,10 +1641,34 @@
        return { supported: false, installed: false, current: false, unitPath, logPath };
@@ -490,7 +481,7 @@ diff --git a/apps/server/src/cloud/bootService.ts b/apps/server/src/cloud/bootSe
 +    if (nixPackage !== "" || nixManagedUnit(unit)) {
 +      const installedVersion = serviceUnitEnvironmentValueOf(unit, "T3CODE_NIX_VERSION");
 +      const installedBaseDir = bootServiceBaseDirOf(unit);
-+      const otherBaseDir = otherBaseDirOf(unit);
++      const otherBaseDir = yield* otherBaseDirOf(unit);
 +      const problems = manager.kind === "systemd" ? [...(yield* readSystemdProblems(true))] : [];
 +      return {
 +        supported: true,

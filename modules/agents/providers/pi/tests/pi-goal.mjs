@@ -13,8 +13,14 @@ assert.ok(extensionPath && nodeModules, "Usage: node pi-goal.mjs <goal package> 
 const extensionRoot = fs.realpathSync(extensionPath);
 const require = createRequire(path.join(nodeModules, "jiti/package.json"));
 const { createJiti } = require("jiti");
+const piAiExtensionView = path.join(
+  nodeModules, "@earendil-works/pi-coding-agent/dist/core/extensions/pi-ai-extension-view.js",
+);
 const aliases = Object.fromEntries(["pi-ai", "pi-coding-agent", "pi-tui", "pi-agent-core"].map(name => [
-  "@earendil-works/" + name, path.join(nodeModules, "@earendil-works/" + name + "/dist/index.js"),
+  "@earendil-works/" + name,
+  name === "pi-ai" && fs.existsSync(piAiExtensionView)
+    ? piAiExtensionView
+    : path.join(nodeModules, "@earendil-works/" + name + "/dist/index.js"),
 ]));
 const jiti = createJiti(fileURLToPath(import.meta.url), { alias: aliases, moduleCache: true, fsCache: false });
 // Jiti snapshots native module functions; install the fault boundary before loading.

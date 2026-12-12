@@ -32,11 +32,11 @@ function preview(value: string, limit: number): string {
 export const QUEUE_MESSAGE_WIDGET_KEY = "queue-messages";
 export const QUEUE_CONTROL_COMMAND = "queue-control";
 export const QUEUE_CONTROL_RESULT_WIDGET_KEY = "queue-control-result";
-export type QueueRpcAction = "pause" | "row-pause" | "remove" | "move" | "begin-edit" | "save-edit" | "cancel-edit" | "renew-edit";
+export type QueueRpcAction = "pause" | "clear" | "add" | "steer" | "row-pause" | "remove" | "move" | "begin-edit" | "save-edit" | "cancel-edit" | "renew-edit";
 export interface QueueRpcControl {
   action: QueueRpcAction;
   requestId?: string;
-  revision: string;
+  revision?: string;
   id?: string;
   owner?: string;
   paused?: boolean;
@@ -49,15 +49,17 @@ export function parseQueueRpcControl(args: string): QueueRpcControl {
   let value: QueueRpcControl;
   try { value = JSON.parse(Buffer.from(args, "base64url").toString("utf8")); }
   catch { throw new Error("Invalid queue control request"); }
-  const actions = ["pause", "row-pause", "remove", "move", "begin-edit", "save-edit", "cancel-edit", "renew-edit"];
+  const actions = ["pause", "clear", "add", "steer", "row-pause", "remove", "move", "begin-edit", "save-edit", "cancel-edit", "renew-edit"];
   const validString = (input: unknown, limit: number) => typeof input === "string" && input.length > 0 && input.length <= limit;
+  const initializesQueue = value?.action === "add" || value?.action === "steer";
   if (!value || typeof value !== "object" || !actions.includes(value.action)
-      || !validString(value.revision, 128)
-      || (value.action !== "pause" && !validString(value.id, 256))
+      || (value.revision !== undefined && !validString(value.revision, 128))
+      || (!initializesQueue && !validString(value.revision, 128))
+      || (!["pause", "clear", "add", "steer"].includes(value.action) && !validString(value.id, 256))
       || (["pause", "row-pause"].includes(value.action) && typeof value.paused !== "boolean")
       || (value.action === "move" && value.direction !== -1 && value.direction !== 1)
       || (value.action.endsWith("edit") && !validString(value.owner, 128))
-      || (value.action === "save-edit" && (typeof value.text !== "string" || value.text.length > 65536))) {
+      || (["add", "steer", "save-edit"].includes(value.action) && (typeof value.text !== "string" || value.text.length === 0 || value.text.length > 65536))) {
     throw new Error("Invalid queue control request");
   }
   return value;

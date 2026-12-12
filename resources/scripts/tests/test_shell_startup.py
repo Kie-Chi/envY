@@ -20,6 +20,21 @@ class ZshStartupTests(unittest.TestCase):
         text = (ROOT / "modules/desktops/darwin/base.nix").read_text()
         self.assertRegex(text, r"(?m)^\s*programs\.zsh\.enableGlobalCompInit = false;")
 
+    def test_zsh_reload_replaces_stale_nix_completion_paths(self):
+        text = (ROOT / "modules/cores/shell.nix").read_text()
+        self.assertIn(
+            'ZSH=${lib.escapeShellArg "${pkgs.oh-my-zsh}/share/oh-my-zsh"}',
+            text,
+        )
+        self.assertIn(
+            "fpath=(''${fpath:#/nix/store/*/share/zsh/*/functions})",
+            text,
+        )
+        self.assertIn(
+            'fpath+=("${pkgs.zsh}/share/zsh/$ZSH_VERSION/functions")',
+            text,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -76,7 +76,7 @@ let
   };
   generatedNiriConfig = ''
 
-    spawn-at-startup "${pkgs.noctalia-shell}/bin/noctalia-shell"
+    spawn-at-startup "${pkgs.noctalia}/bin/noctalia"
     spawn-at-startup "${pkgs.xwayland-satellite}/bin/xwayland-satellite"
     spawn-at-startup "${pkgs.swaybg}/bin/swaybg" "-m" "fill" "-i" "${wallpaperPath}"
     spawn-at-startup "/usr/bin/dbus-update-activation-environment" "--all"
@@ -239,7 +239,7 @@ in
     xwayland-satellite
     wl-clipboard
     dex
-    noctalia-shell
+    noctalia
   ]) ++ [
     screenshotHelper
     fixPipewireHelper
@@ -252,7 +252,7 @@ in
     "xwayland-satellite" = "nix:xwayland-satellite";
     "wl-clipboard" = "nix:wl-clipboard";
     dex = "nix:dex";
-    "noctalia-shell" = "nix:noctalia-shell";
+    noctalia = "nix:noctalia";
     screenshot = "local:modules/desktops/linux/niri.nix#screenshotHelper";
     "fix-pipewire" = "local:modules/desktops/linux/niri.nix#fixPipewireHelper";
   };

@@ -54,7 +54,10 @@ in
   home.file = lib.listToAttrs (
     map (name: link ".pi/agent/extensions/envy-${name}.ts" (extensionRoot + "/${name}.ts")) extensions
     ++ lib.mapAttrsToList (name: link ".pi/agent/extensions/envy-${name}") packages
-    ++ [ (link ".pi/agent/extensions/envy-notify.ts" "${examples}/notify.ts") ]
+    ++ [
+      (link ".pi/agent/extensions/envy-freehand.ts" ./freehand.ts)
+      (link ".pi/agent/extensions/envy-notify.ts" "${examples}/notify.ts")
+    ]
   );
 
   # Each queued prompt gets its own delivery boundary rather than merging

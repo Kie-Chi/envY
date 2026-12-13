@@ -1,0 +1,203 @@
+diff --git a/apps/server/src/cli/auth.ts b/apps/server/src/cli/auth.ts
+--- a/apps/server/src/cli/auth.ts
++++ b/apps/server/src/cli/auth.ts
+@@ -10,7 +10,7 @@
+ import * as Option from "effect/Option";
+ import * as References from "effect/References";
+ import * as Schema from "effect/Schema";
+-import { Argument, Command, Flag, GlobalFlag } from "effect/cli";
++import { Argument, CliError, Command, Flag, GlobalFlag } from "effect/cli";
+ 
+ import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+ 
+@@ -106,30 +106,43 @@
+   ttl: ttlFlag,
+   label: labelFlag,
+   baseUrl: baseUrlFlag,
++  qr: Flag.Boolean("qr").pipe(
++    Flag.withDescription("Show a terminal QR code. Requires --base-url and excludes --json."),
++    Flag.withDefault(false),
++  ),
+   json: jsonFlag,
+ }).pipe(
+   Command.withDescription("Issue a new client pairing token."),
+-  Command.withHandler((flags) =>
+-    runWithEnvironmentAuth(
+-      flags,
+-      (environmentAuth) =>
+-        Effect.gen(function* () {
+-          const issued = yield* environmentAuth.createPairingLink({
+-            scopes: flags.scopes,
+-            subject: "one-time-token",
+-            ...(Option.isSome(flags.ttl) ? { ttl: flags.ttl.value } : {}),
+-            ...(Option.isSome(flags.label) ? { label: flags.label.value } : {}),
+-          });
+-          const output = formatIssuedPairingCredential(issued, {
+-            json: flags.json,
+-            ...(Option.isSome(flags.baseUrl) ? { baseUrl: flags.baseUrl.value.href } : {}),
+-          });
+-          yield* Console.log(output);
+-        }),
+-      {
+-        quietLogs: flags.json,
+-      },
+-    ),
++  Command.withHandler(
++    Effect.fn("cli.auth.pairing.create")(function* (flags) {
++      if (flags.qr && (flags.json || Option.isNone(flags.baseUrl))) {
++        const message = flags.json
++          ? "--qr cannot be combined with --json."
++          : "--qr requires --base-url.";
++        return yield* new CliError.UserError({ cause: message, userMessage: message });
++      }
++      return yield* runWithEnvironmentAuth(
++        flags,
++        (environmentAuth) =>
++          Effect.gen(function* () {
++            const issued = yield* environmentAuth.createPairingLink({
++              scopes: flags.scopes,
++              subject: "one-time-token",
++              ...(Option.isSome(flags.ttl) ? { ttl: flags.ttl.value } : {}),
++              ...(Option.isSome(flags.label) ? { label: flags.label.value } : {}),
++            });
++            const output = formatIssuedPairingCredential(issued, {
++              qr: flags.qr,
++              json: flags.json,
++              ...(Option.isSome(flags.baseUrl) ? { baseUrl: flags.baseUrl.value.href } : {}),
++            });
++            yield* Console.log(output);
++          }),
++        {
++          quietLogs: flags.json || flags.qr,
++        },
++      );
++    }),
+   ),
+ );
+ 
+diff --git a/apps/server/src/cli/pair.test.ts b/apps/server/src/cli/pair.test.ts
+--- a/apps/server/src/cli/pair.test.ts
++++ b/apps/server/src/cli/pair.test.ts
+@@ -37,6 +37,7 @@
+   persistServerRuntimeState,
+   type PersistedServerRuntimeState,
+ } from "../serverRuntimeState.ts";
++import { renderTerminalQrCode } from "../startupAccess.ts";
+ import { resolveHostCliCommand } from "./invocation.ts";
+ import {
+   DevServerNotProxiableError,
+@@ -929,8 +930,69 @@
+       }
+       assert.equal(scopeError.option, "scope");
+       assert.equal(scopeError.value, "admin");
++    }),
++  );
++});
++
++describe("auth pairing create --qr", () => {
++  it.effect("keeps the default text output free of QR codes", () =>
++    Effect.gen(function* () {
++      const baseDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-auth-text-"));
++      const origin = "https://pair.example.test";
++      const output = yield* captureStdout(
++        runCli(["auth", "pairing", "create", "--base-dir", baseDir, "--base-url", origin]),
++      );
++      assert.include(output, "Pair URL: https://pair.example.test/pair#token=");
++      assert.notMatch(output, /[█▀▄]/);
++    }),
++  );
++
++  it.effect("renders the printed pairing URL for exactly one credential", () =>
++    Effect.gen(function* () {
++      const baseDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-auth-qr-"));
++      const origin = "https://pair.example.test:8443";
++      const output = yield* captureStdout(
++        runCli(["auth", "pairing", "create", "--base-dir", baseDir, "--base-url", origin, "--qr"]),
++      );
++      const token = /^Token: (.+)$/m.exec(output)?.[1];
++      assert.isString(token);
++      const pairUrl = `${origin}/pair#token=${token}`;
++      assert.include(output, `Pair URL: ${pairUrl}`);
++      assert.include(output, renderTerminalQrCode(pairUrl));
++      assert.include(output, "Expires at: ");
++      const listed = yield* captureStdout(
++        runCli(["auth", "pairing", "list", "--base-dir", baseDir, "--json"]),
++      );
++      assert.lengthOf(JSON.parse(listed), 1);
+     }),
+   );
++
++  it.effect.each([
++    { args: [], message: "--qr requires --base-url." },
++    {
++      args: ["--base-url", "https://pair.example.test", "--json"],
++      message: "--qr cannot be combined with --json.",
++    },
++  ])("rejects invalid flags before issuing a token: $message", ({ args, message }) =>
++    Effect.gen(function* () {
++      const baseDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-auth-qr-"));
++      const error = yield* runCli([
++        "auth",
++        "pairing",
++        "create",
++        "--base-dir",
++        baseDir,
++        "--qr",
++        ...args,
++      ]).pipe(Effect.provide(layerCliRuntime), Effect.flip);
++      expect(error).toBeInstanceOf(CliError.UserError);
++      expect(error).toMatchObject({ cause: message });
++      const listed = yield* captureStdout(
++        runCli(["auth", "pairing", "list", "--base-dir", baseDir, "--json"]),
++      );
++      assert.deepEqual(JSON.parse(listed), []);
++    }),
++  );
+ });
+ 
+ describe("auth pairing create --base-url", () => {
+@@ -999,6 +1061,7 @@
+       ["auth", "session", "issue", "--token-only"],
+       ["auth", "session", "list", "--json"],
+       ["auth", "pairing", "list", "--json"],
++      ["auth", "pairing", "create", "--base-url", "https://pair.example.test", "--qr"],
+     ].map((command) => ({ command, label: command.join(" ") })),
+   )("prints only the result for $label after removing an abandoned upload", ({ command }) =>
+     Effect.gen(function* () {
+@@ -1025,6 +1088,9 @@
+       const output = String(lines[0]);
+       if (command.includes("--json")) {
+         assert.deepEqual(JSON.parse(output), []);
++      } else if (command.includes("--qr")) {
++        assert.match(output, /^[ █▀▄]+\n/);
++        assert.include(output, "Pair URL: https://pair.example.test/pair#token=");
+       } else {
+         assert.match(output.trim(), /^[\w-]+\.[\w-]+/);
+       }
+diff --git a/apps/server/src/cliAuthFormat.ts b/apps/server/src/cliAuthFormat.ts
+--- a/apps/server/src/cliAuthFormat.ts
++++ b/apps/server/src/cliAuthFormat.ts
+@@ -8,6 +8,7 @@
+ import * as DateTime from "effect/DateTime";
+ 
+ import type { IssuedBearerSession, IssuedPairingLink } from "./auth/EnvironmentAuth.ts";
++import { renderTerminalQrCode } from "./startupAccess.ts";
+ 
+ const newline = "\n";
+ 
+@@ -35,6 +36,7 @@
+   options?: {
+     readonly json?: boolean;
+     readonly baseUrl?: string;
++    readonly qr?: boolean;
+   },
+ ): string {
+   const pairUrl =
+@@ -64,6 +66,7 @@
+ 
+   return (
+     [
++      ...(options?.qr && pairUrl ? [renderTerminalQrCode(pairUrl), ""] : []),
+       `Issued client pairing token ${credential.id}.`,
+       `Token: ${credential.credential}`,
+       ...(pairUrl ? [`Pair URL: ${pairUrl}`] : []),

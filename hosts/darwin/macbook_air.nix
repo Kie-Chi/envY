@@ -70,6 +70,7 @@
   envy.software.nix.packages.references = builtins.fromJSON "{\"unrar\":\"nix:unrar\"}";
 
   envy.darwin.software.homebrew.casks.include = [
+    "openmtp"
     "steam"
   ];
 

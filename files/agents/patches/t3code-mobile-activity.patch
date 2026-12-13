@@ -1,0 +1,1149 @@
+diff --git a/apps/mobile/src/lib/threadActivity.ts b/apps/mobile/src/lib/threadActivity.ts
+--- a/apps/mobile/src/lib/threadActivity.ts
++++ b/apps/mobile/src/lib/threadActivity.ts
+@@ -1,3 +1,13 @@
++import {
++  activityCommandLabel,
++  activityBranches,
++  activityRows,
++  activitySummary,
++  failureFilterId,
++  isActivityTool,
++  type Branch,
++  type TurnActivity,
++} from "@t3tools/client-runtime/work-log/turn-activity";
+ import type {
+   ThreadPendingApproval,
+   ThreadPendingUserInput,
+@@ -23,10 +33,7 @@
+   turnItemHasDetail,
+   turnItemNeedsDetailFetch,
+ } from "@t3tools/client-runtime/work-log/item-detail";
+-import {
+-  commandDisplayText,
+-  commandProgramName,
+-} from "@t3tools/client-runtime/work-log/command-label";
++import { commandProgramName } from "@t3tools/client-runtime/work-log/command-label";
+ import {
+   commandlessCommandLabel,
+   contextCompactionLabel,
+@@ -39,6 +46,7 @@
+   summarizeToolGroup,
+   toolGroupSummaryKind,
+   workEntriesViewedImages,
++  workEntryViewedImagePath,
+   type ToolGroupSummaryKind,
+   type ViewedImage,
+   type WorkLogPresentationEntry,
+@@ -139,6 +147,11 @@
+   readonly lifecycleStatus: WorkLogToolLifecycleStatus;
+   readonly workEntry: WorkLogPresentationEntry;
+   readonly groupedToolDetail?: boolean;
++  readonly branch?: Branch & {
++    readonly toggleId: string;
++    readonly collapsed: boolean;
++    readonly filtered: boolean;
++  };
+   readonly live?: boolean;
+   /** Lone calls carry the group header's label and id until a second call joins. */
+   readonly groupStandIn?: { readonly groupId: string; readonly label: string };
+@@ -270,7 +283,8 @@
+   | {
+       readonly type: "run-fold";
+       readonly deferredWorkItemIds?: ReadonlyArray<string>;
+-      /** Set while the run works: the row shows a live timer and does not toggle. */
++      readonly activity?: TurnActivity;
++      /** Only live folds without tool activity are timer-only rows. */
+       readonly workingSince?: string;
+       readonly id: string;
+       readonly createdAt: string;
+@@ -320,7 +334,7 @@
+       : resolve(msg("Thought"));
+   const presentation = resolveWorkEntryToolPresentation(entry, undefined, resolve);
+   if (presentation) return presentation.displayName;
+-  if (entry.command?.trim()) return compactWorkEntryText(commandDisplayText(entry.command));
++  if (entry.command?.trim()) return compactWorkEntryText(activityCommandLabel(entry.command));
+   const commandless = commandlessCommandLabel(
+     entry,
+     liveActivityToolStatus(entry.toolLifecycleStatus, false),
+@@ -382,10 +396,6 @@
+   Extract<RawThreadFeedEntry, { readonly type: "message" }>
+ >();
+ const activityGroupsCache = new WeakMap<ThreadFeedActivity, ThreadFeedActivityGroup>();
+-const failedActivityGroupsCache = new WeakMap<
+-  ThreadFeedActivityGroup,
+-  ReadonlyArray<ThreadFeedActivityGroup>
+->();
+ const presentedActivityGroupsCache = new WeakMap<
+   ThreadFeedActivityGroup,
+   {
+@@ -1086,7 +1096,7 @@
+     }
+ 
+     const isStandaloneActivity =
+-      entry.activity.workEntry.questionAnswer !== undefined ||
++      staysOutsideActivity(entry.activity) ||
+       entry.activity.projectedItem.item.type === "compaction" ||
+       entry.activity.projectedItem.item.type === "handoff" ||
+       entry.activity.projectedItem.item.type === "notification";
+@@ -1157,6 +1167,7 @@
+ }
+ 
+ interface ThreadFeedRunFold {
++  readonly activity?: TurnActivity;
+   readonly deferredWorkItemIds?: ReadonlyArray<string>;
+   readonly runId: RunId;
+   readonly createdAt: string;
+@@ -1389,13 +1400,49 @@
+   return retained;
+ }
+ 
++function staysOutsideActivity(activity: ThreadFeedActivity) {
++  const item = activity.projectedItem.item;
++  return (
++    item.type === "error" ||
++    item.type === "user_input_request" ||
++    (item.type === "approval_request" && item.status !== "completed") ||
++    workEntryViewedImagePath(activity.workEntry) !== null
++  );
++}
++
++function hasActivityTool(entry: ThreadFeedEntry) {
++  return (
++    entry.type === "activity-group" && entry.activities.some((row) => isActivityTool(row.workEntry))
++  );
++}
++
++function sameSummary(a: TurnActivity | undefined, b: TurnActivity | undefined) {
++  return (
++    a === b ||
++    (!!a &&
++      !!b &&
++      a.live === b.live &&
++      a.commands === b.commands &&
++      a.files === b.files &&
++      a.tools === b.tools &&
++      a.agents === b.agents &&
++      a.failures === b.failures &&
++      a.waiting === b.waiting &&
++      a.running === b.running &&
++      a.preview === b.preview &&
++      a.failuresOnly === b.failuresOnly)
++  );
++}
++
+ function deriveThreadFeedRunFolds(
+   feed: ReadonlyArray<ThreadFeedEntry>,
+   latestRun: ThreadFeedLatestRun | null,
+   runlessWorkActive: boolean,
+-  failedRunIds: ReadonlySet<RunId>,
+   resolve: MessageResolver,
+   retainedAnswerIds: ReadonlySet<string>,
++  showActivity: boolean,
++  workingRunId: RunId | null,
++  expandedWorkGroupIds: ReadonlySet<string>,
+ ): ReadonlyMap<string, ThreadFeedRunFold> {
+   const { groupsByRunId, runlessKey } = groupFeedEntriesByRun(feed);
+   const activeRunId = unsettledRunId(latestRun);
+@@ -1408,17 +1455,14 @@
+           entry.activities.some((activity) => matches(activity.projectedItem.item)),
+       );
+     const stopped = hasItem((item) => item.type === "run_interrupt_result");
++    const activityMode = showActivity && group.entries.some(hasActivityTool);
++    const live = activityMode && runId === workingRunId;
+     if (
+-      runId === activeRunId ||
++      (!live && runId === activeRunId) ||
+       (runlessWorkActive && runId === runlessKey) ||
+       // A stopped run stays itemized only until a newer run starts.
+       (stopped && (latestRun === null || latestRun.runId === runId)) ||
+-      failedRunIds.has(runId) ||
+-      (group.runless &&
+-        hasItem(
+-          (item) => item.type === "error" && item.status === "failed" && item.parentItemId === null,
+-        )) ||
+-      feedRunGroupIsStreaming(group)
++      (!live && feedRunGroupIsStreaming(group))
+     ) {
+       continue;
+     }
+@@ -1427,17 +1471,24 @@
+     const visibleCompactionId = group.entries.findLast(
+       (entry) => entry.type === "activity-group" && isContextCompactionActivityGroup(entry),
+     )?.id;
+-    const hiddenEntryIds = new Set(
+-      group.entries
+-        .filter(
+-          (entry) =>
+-            entry.id !== terminalAssistantId &&
+-            !(entry.type === "message" && retainedAnswerIds.has(entry.message.id)) &&
+-            entry.id !== visibleCompactionId &&
+-            !staysOutOfFold(entry),
++    // Providers can omit the phase. Keep the latest unphased reply until more work arrives.
++    const lastTool = live ? group.entries.findLastIndex(hasActivityTool) : -1;
++    const hiddenEntryIds = new Set<string>();
++    for (const [index, entry] of group.entries.entries()) {
++      if (entry.id === visibleCompactionId || staysOutOfFold(entry)) continue;
++      if (entry.type === "message") {
++        const item = entry.message.projectedItem?.item;
++        const commentary = item?.type === "assistant_message" && item.phase === "commentary";
++        if (
++          entry.message.streaming ||
++          entry.message.attachments.length ||
++          retainedAnswerIds.has(entry.message.id) ||
++          (entry.id === terminalAssistantId && (!live || (!commentary && index >= lastTool)))
+         )
+-        .map((entry) => entry.id),
+-    );
++          continue;
++      }
++      hiddenEntryIds.add(entry.id);
++    }
+     const firstEntry = group.entries[0];
+     const lastEntry = group.entries.at(-1);
+     if (!firstEntry || !lastEntry) continue;
+@@ -1503,6 +1554,8 @@
+       }),
+     ];
+     for (const segment of segments) {
++      // After a steer, keep the earlier tools folded while the next segment starts.
++      if (live && segment === segments.at(-1) && !segment.entries.some(hasActivityTool)) continue;
+       const firstHiddenEntry = segment.entries.find((entry) => hiddenEntryIds.has(entry.id));
+       if (!firstHiddenEntry || !hidesNonCompactionWork(segment.entries)) continue;
+       const lastHiddenEntry = segment.entries.findLast((entry) => hiddenEntryIds.has(entry.id));
+@@ -1515,7 +1568,20 @@
+             )
+           : [],
+       );
++      const activity =
++        activityMode && !deferredWorkItemIds.length && segment.entries.some(hasActivityTool)
++          ? activitySummary(
++              segment.entries.flatMap((entry) =>
++                entry.type === "activity-group" ? entry.activities.map((row) => row.workEntry) : [],
++              ),
++              live && segment === segments.at(-1),
++            )
++          : undefined;
++      if (activity !== undefined)
++        activity.failuresOnly =
++          activity.failures > 0 && expandedWorkGroupIds.has(failureFilterId(segment.runId));
+       foldsByAnchorId.set(firstHiddenEntry.id, {
++        ...(activity ? { activity } : {}),
+         ...(deferredWorkItemIds.length > 0 ? { deferredWorkItemIds } : {}),
+         runId: segment.runId,
+         createdAt: firstHiddenEntry.createdAt,
+@@ -1523,7 +1589,7 @@
+         hiddenEntryIds: new Set(
+           segment.entries.flatMap((entry) => (hiddenEntryIds.has(entry.id) ? [entry.id] : [])),
+         ),
+-        label: segment.label,
++        label: activity?.live === true ? resolve(msg("Working")) : segment.label,
+       });
+     }
+   }
+@@ -1623,7 +1689,7 @@
+       entry.activities.some(
+         (activity) =>
+           activity.prominent ||
+-          activity.workEntry.questionAnswer !== undefined ||
++          staysOutsideActivity(activity) ||
+           activity.projectedItem.item.type === "notification" ||
+           activity.projectedItem.item.type === "handoff" ||
+           // A child still working outlives its settled launching run;
+@@ -1920,7 +1986,6 @@
+   const sourceFeed = retainedFeed.map((entry, index) =>
+     settleSupersededReasoning(entry, index === retainedFeed.length - 1),
+   );
+-  const failedRunIds = failedFeedRunIds(sourceFeed, latestRun);
+   const activeTailGroup = sourceFeed.at(-1);
+   // A bare `/compact` turn is the compaction itself: its compaction row stands in for the prompt
+   // and the live activity row. An answered "compact before continuing?" question folds into the
+@@ -1948,12 +2013,22 @@
+         sourceFeed,
+         latestRun,
+         isWorking && runlessWorkActive,
+-        failedRunIds,
+         resolve,
+         new Set([...finalAnswerIds(sourceFeed), ...foldRetainedAssistantIds]),
++        toolCallVisibility === "showAll",
++        isWorking && activeRunId && !compactionCommandRunIds.has(activeRunId) ? activeRunId : null,
++        expandedWorkGroupIds,
+       );
+   const collapsedEntryIds = new Set<string>();
++  const expandedActivities = new Map<string, TurnActivity>();
++  let hasLiveActivity = false;
++  let hasActiveFold = false;
+   for (const fold of foldsByAnchorId.values()) {
++    if (fold.runId === activeRunId) hasActiveFold = true;
++    if (fold.activity?.live) hasLiveActivity = true;
++    if (fold.activity && expandedRunIds.has(fold.runId)) {
++      for (const id of fold.hiddenEntryIds) expandedActivities.set(id, fold.activity);
++    }
+     if (!expandedRunIds.has(fold.runId)) {
+       for (const entryId of fold.hiddenEntryIds) collapsedEntryIds.add(entryId);
+     }
+@@ -1972,6 +2047,8 @@
+     isWorking &&
+     activeWorkStartedAt !== null &&
+     liveRunId !== null &&
++    !hasLiveActivity &&
++    !hasActiveFold &&
+     !compactionCommandRunIds.has(liveRunId)
+       ? liveRunFoldRow(liveRunId, activeWorkStartedAt, resolve)
+       : null;
+@@ -2019,12 +2096,18 @@
+         row.createdAt !== fold.createdAt ||
+         row.historyEndOrdinal !== historyEndOrdinal ||
+         row.label !== fold.label ||
++        row.workingSince !== (fold.activity?.live ? activeWorkStartedAt : undefined) ||
++        !sameSummary(row.activity, fold.activity) ||
+         row.expanded !== expanded ||
+         row.deferredWorkItemIds?.join("|") !== fold.deferredWorkItemIds?.join("|")
+       ) {
+         row = {
+           type: "run-fold",
+           id: `run-fold:${fold.runId}`,
++          ...(fold.activity ? { activity: fold.activity } : {}),
++          ...(fold.activity?.live && activeWorkStartedAt
++            ? { workingSince: activeWorkStartedAt }
++            : {}),
+           ...(fold.deferredWorkItemIds ? { deferredWorkItemIds: fold.deferredWorkItemIds } : {}),
+           createdAt: fold.createdAt,
+           historyEndOrdinal,
+@@ -2049,26 +2132,10 @@
+       continue;
+     }
+     if (!collapsedEntryIds.has(entry.id)) {
+-      if (
+-        entry.type === "activity-group" &&
+-        entry.runId !== null &&
+-        failedRunIds.has(entry.runId)
+-      ) {
+-        let rows = failedActivityGroupsCache.get(entry);
+-        if (!rows) {
+-          rows =
+-            entry.activities.length === 1
+-              ? [entry]
+-              : entry.activities.map((activity) => ({
+-                  type: "activity-group" as const,
+-                  id: activity.id,
+-                  createdAt: activity.createdAt,
+-                  runId: activity.runId,
+-                  activities: [activity],
+-                }));
+-          failedActivityGroupsCache.set(entry, rows);
+-        }
+-        result.push(...rows);
++      const activity = expandedActivities.get(entry.id);
++      if (activity && entry.type === "activity-group" && !isContextCompactionActivityGroup(entry)) {
++        const group = presentActivityTree(entry, activity, expandedWorkGroupIds);
++        if (group) result.push(group);
+         continue;
+       }
+       appendPresentedFeedEntry(
+@@ -2094,6 +2161,7 @@
+     activeWorkStartedAt !== null &&
+     latestRun?.turnEnded !== true &&
+     !replyIsStreaming &&
++    !hasLiveActivity &&
+     (activeRunId === null || !compactionCommandRunIds.has(activeRunId)) &&
+     !result.some(
+       (row) =>
+@@ -2262,6 +2330,55 @@
+     };
+   }
+   return cachedThinkingRow;
++}
++
++// Keep detail disclosure and branch disclosure independent. The outer feed owns both
++// so they survive recycling, filtering and the transition from live to settled work.
++function presentActivityTree(
++  entry: ThreadFeedActivityGroup,
++  activity: TurnActivity,
++  toggles: ReadonlySet<string>,
++): ThreadFeedActivityGroup | null {
++  const filtered = activity.failuresOnly === true;
++  if (entry.activities[0]?.projectedItem.item.type === "subagent") {
++    if (!filtered) return entry;
++    const activities = entry.activities.filter((row) => row.status === "failure");
++    return activities.length ? { ...entry, activities } : null;
++  }
++  const rows = entry.activities.filter((row) => activity.live || threadFeedActivityIsVisible(row));
++  const work = rows.map((row) => row.workEntry);
++  const branches = activityBranches(work);
++  const collapsed = new Set<string>();
++  const toggleId = (row: ThreadFeedActivity) => "activity-branch:" + row.id;
++  if (!filtered) {
++    for (const row of rows) {
++      if (branches.get(row.workEntry.id)?.children && toggles.has(toggleId(row)))
++        collapsed.add(row.workEntry.id);
++    }
++  }
++  const visible = activityRows(work, collapsed, filtered, branches);
++  if (!visible.length) return null;
++  const activities: ThreadFeedActivity[] = [];
++  for (const row of rows) {
++    if (visible[activities.length] !== row.workEntry) continue;
++    const branch = branches.get(row.workEntry.id);
++    activities.push({
++      ...row,
++      groupedToolDetail: true,
++      live: activity.live && row.lifecycleStatus === "inProgress",
++      ...(branch
++        ? {
++            branch: {
++              ...branch,
++              toggleId: toggleId(row),
++              collapsed: collapsed.has(row.workEntry.id),
++              filtered,
++            },
++          }
++        : {}),
++    });
++  }
++  return { ...entry, activities };
+ }
+ 
+ function appendPresentedFeedEntry(
+diff --git a/apps/mobile/src/lib/threadActivity.test.ts b/apps/mobile/src/lib/threadActivity.test.ts
+--- a/apps/mobile/src/lib/threadActivity.test.ts
++++ b/apps/mobile/src/lib/threadActivity.test.ts
+@@ -14,6 +14,11 @@
+   type OrchestrationV2ProjectedTurnItem,
+   type OrchestrationV2TurnItem,
+ } from "@t3tools/contracts";
++import {
++  activityCommandLabel,
++  activityDuration,
++  failureFilterId,
++} from "@t3tools/client-runtime/work-log/turn-activity";
+ import { summarizeToolGroup } from "@t3tools/client-runtime/work-log/presentation";
+ import * as DateTime from "effect/DateTime";
+ import { describe, expect, it } from "vite-plus/test";
+@@ -508,6 +513,242 @@
+     streaming: false,
+   };
+ }
++
++describe("mobile turn activity", () => {
++  const start = "2026-06-20T00:00:01.000Z";
++  const running = { runId, status: "running" as const, startedAt: start, completedAt: null };
++  const ended = {
++    ...running,
++    status: "completed" as const,
++    completedAt: "2026-06-20T00:00:05.000Z",
++  };
++  const call = (id: string, parent?: string, exitCode = 0) => ({
++    ...command(),
++    id: TurnItemId.make(id),
++    input: "pnpm exec vitest run apps/mobile/src/main.test.ts",
++    exitCode,
++    parentItemId: parent ? TurnItemId.make(parent) : null,
++  });
++  const parent = (id: string, parent?: string): OrchestrationV2TurnItem => ({
++    ...base(id, start, 1),
++    type: "dynamic_tool",
++    toolName: "codemode",
++    input: {},
++    parentItemId: parent ? TurnItemId.make(parent) : null,
++  });
++  const feed = (items: OrchestrationV2TurnItem[]) =>
++    buildThreadFeed([userMessage(), ...items].map((item, i) => projected(item, i)));
++  const tools = (rows: ThreadFeedEntry[]) =>
++    rows.flatMap((row) => (row.type === "activity-group" ? row.activities : []));
++  const open = new Set([runId]);
++  const filter = failureFilterId(runId);
++
++  it("counts leaves, rolls up nested failures and restores folds after filtering", () => {
++    const entries = feed([
++      parent("root"),
++      parent("branch", "root"),
++      call("bad", "branch", 1),
++      call("other", "root"),
++      call("independent"),
++    ]);
++    const show = (...ids: string[]) =>
++      deriveThreadFeedPresentation(entries, ended, open, new Set(ids));
++    const rows = show();
++    expect(rows.map((row) => row.type)).toEqual(["message", "run-fold", "activity-group"]);
++    expect(rows[1]).toMatchObject({
++      activity: { commands: 3, tools: 0, failures: 1, live: false },
++    });
++    const all = tools(rows);
++    expect(all[0]?.branch).toMatchObject({ children: 2, failed: 1, depth: 0 });
++    expect(all[1]?.branch).toMatchObject({ children: 1, failed: 1, depth: 1 });
++    expect(all[2]?.branch).toMatchObject({ depth: 2, last: true });
++    expect(all[4]?.branch).toBeUndefined();
++    const root = all[0]!.branch!.toggleId;
++    const branch = all[1]!.branch!.toggleId;
++    const visible = (...ids: string[]) => tools(show(...ids)).map((row) => row.workEntry.id);
++    expect(visible(branch)).toEqual(["root", "branch", "other", "independent"]);
++    expect(visible(root)).toEqual(["root", "independent"]);
++    expect(visible(root, filter)).toEqual(["root", "branch", "bad"]);
++    expect(visible(root)).toEqual(["root", "independent"]);
++    expect(tools(show(filter))[2]?.status).toBe("failure");
++  });
++
++  it("updates command previews, preserves streaming replies and settles without a second timer", () => {
++    const first = { ...call("live"), status: "running" as const, completedAt: null };
++    const progress = { ...assistantMessage(), phase: "commentary" as const };
++    const live = (items: OrchestrationV2TurnItem[]) =>
++      deriveThreadFeedPresentation(feed(items), running, new Set(), new Set(), start);
++    const initial = live([progress, first]);
++    expect(initial.map((row) => row.type)).toEqual(["message", "run-fold"]);
++    expect(initial[1]).toMatchObject({
++      workingSince: start,
++      activity: { running: 1, preview: { command: first.input } },
++    });
++    expect(live([first, { ...first, id: TurnItemId.make("next") }])[1]).toMatchObject({
++      activity: { running: 2 },
++    });
++    for (const streaming of [true, false]) {
++      expect(live([first, { ...assistantMessage(), streaming }]).at(-1)).toMatchObject({
++        type: "message",
++        message: { text: "Done" },
++      });
++    }
++    const done = deriveThreadFeedPresentation(
++      feed([call("live"), assistantMessage()]),
++      ended,
++      open,
++    );
++    expect(done[1]).toMatchObject({ id: initial[1]!.id, activity: { running: 0, live: false } });
++    const row = tools(done)[0]!;
++    expect(workEntryRowLabel(row.workEntry)).toBe("vitest · src/main.test.ts");
++    expect(row.getCopyText()).toContain(first.input);
++    expect(activityCommandLabel(first.input + " && pwd")).toBe(first.input + " && pwd");
++    expect(activityDuration(row.workEntry)).toBeNull();
++    expect(
++      activityDuration(
++        tools(
++          deriveThreadFeedPresentation(
++            feed([
++              { ...call("time"), completedAt: DateTime.makeUnsafe("2026-06-20T00:00:02.450Z") },
++            ]),
++            ended,
++            open,
++          ),
++        )[0]!.workEntry,
++      ),
++    ).toBe("450 ms");
++  });
++
++  it("keeps errors, questions and explicit answers outside the failure filter during retries", () => {
++    const entries = feed([
++      call("bad", undefined, 2),
++      {
++        ...base("error", start, 2),
++        type: "error",
++        status: "failed",
++        failure: { class: "provider_error", message: "Retry needed", code: null, retryable: true },
++      },
++      { ...assistantMessage(), phase: "final_answer" },
++      {
++        ...base("input", start, 3),
++        type: "user_input_request",
++        requestId: RuntimeRequestId.make("ask"),
++        questions: [],
++        status: "waiting",
++        completedAt: null,
++      },
++      call("retry"),
++    ]);
++    for (const expanded of [new Set<RunId>(), open]) {
++      const rows = deriveThreadFeedPresentation(
++        entries,
++        running,
++        expanded,
++        new Set([filter]),
++        start,
++      );
++      expect(rows[1]).toMatchObject({ activity: { commands: 2, failures: 1, live: true } });
++      expect(rows.map((row) => row.id)).toContain("message-assistant");
++      expect(tools(rows).map((row) => row.workEntry.id)).toEqual(
++        expanded.size ? ["bad", "error", "input"] : ["error", "input"],
++      );
++    }
++  });
++
++  it("deduplicates file paths and includes failed agents without counting the wrapper", () => {
++    const file = (id: string): OrchestrationV2TurnItem => ({
++      ...base(id, start, 2),
++      type: "file_change",
++      fileName: "a.ts",
++    });
++    const entries = feed([
++      file("a"),
++      file("b"),
++      parent("tool"),
++      {
++        ...base("child", start, 3),
++        type: "subagent",
++        status: "failed",
++        subagentId: NodeId.make("child"),
++        origin: "provider_native",
++        driver: ProviderDriverKind.make("codex"),
++        providerInstanceId: ProviderInstanceId.make("codex"),
++        childThreadId: sourceThreadId,
++        prompt: "Check",
++        result: null,
++      },
++    ]);
++    const rows = deriveThreadFeedPresentation(entries, ended, open, new Set([filter]));
++    expect(rows[1]).toMatchObject({ activity: { files: 1, tools: 1, agents: 1, failures: 1 } });
++    expect(tools(rows).map((row) => row.workEntry.id)).toEqual(["child"]);
++  });
++
++  it("isolates steers, pending history and visibility preferences", () => {
++    const steer = {
++      ...userMessage(),
++      id: TurnItemId.make("steer"),
++      messageId: MessageId.make("steer"),
++      inputIntent: "steer" as const,
++    };
++    const pending = deriveThreadFeedPresentation(
++      feed([parent("before"), steer]),
++      running,
++      new Set(),
++      new Set(),
++      start,
++    );
++    expect(pending.map((row) => row.type)).toEqual(["message", "run-fold", "message", "thinking"]);
++    const entries = feed([parent("before"), steer, call("after", "before", 1)]);
++    const rows = deriveThreadFeedPresentation(entries, running, open, new Set([filter]), start);
++    expect(rows.filter((row) => row.type === "run-fold")).toMatchObject([
++      { expanded: true, activity: { live: false, tools: 1, failures: 0 } },
++      { expanded: false, activity: { live: true, commands: 1, failures: 1 } },
++    ]);
++    for (const toolCallVisibility of ["zen", "hideAll", "hideSuccessful"] as const) {
++      const other = deriveThreadFeedPresentation(
++        entries,
++        running,
++        open,
++        new Set(),
++        start,
++        false,
++        undefined,
++        { toolCallVisibility, revealedMessageId: null },
++      );
++      expect(other.some((row) => row.type === "run-fold" && row.activity)).toBe(false);
++    }
++    const deferred = feed([
++      { ...command(), deferredWork: { cursor: "pending", itemCount: 200, lastOrdinal: 200 } },
++    ]);
++    const fold = deriveThreadFeedPresentation(deferred, ended, new Set())[1];
++    expect(fold).toMatchObject({ deferredWorkItemIds: [command().id] });
++    expect(fold).not.toHaveProperty("activity");
++  });
++
++  it("keeps a long branch in one virtualized group and restores the same row anchors", () => {
++    const entries = feed([
++      parent("many"),
++      ...Array.from({ length: 2000 }, (_, index) =>
++        call(String(index), "many", Number(index === 1999)),
++      ),
++    ]);
++    const rows = deriveThreadFeedPresentation(entries, ended, open);
++    expect(rows).toHaveLength(3);
++    const all = tools(rows);
++    expect(all).toHaveLength(2001);
++    expect(all.every((row) => row.groupedToolDetail)).toBe(true);
++    const closed = deriveThreadFeedPresentation(
++      entries,
++      ended,
++      open,
++      new Set([all[0]!.branch!.toggleId]),
++    );
++    expect(tools(closed)).toHaveLength(1);
++    expect(closed[2]?.id).toBe(rows[2]?.id);
++    const failures = tools(deriveThreadFeedPresentation(entries, ended, open, new Set([filter])));
++    expect(failures.map((row) => row.id)).toEqual([all[0]!.id, all.at(-1)!.id]);
++  });
++});
+ 
+ describe("buildThreadFeed", () => {
+   it("hides a withdrawn reply after its replacement completes", () => {
+@@ -2076,19 +2317,23 @@
+     [first, next],
+     [first, steer, next, tool],
+   ]) {
+-    const live = rows(items).filter((row) => row.type === "work-toggle" && row.shimmer);
+-    expect(live).toHaveLength(1);
+-    expect(live[0]).toMatchObject(
+-      items.at(-1)!.type === "reasoning"
+-        ? { summary: "Thinking", thought: "next-thought" }
+-        : { summary: "Running vp" },
+-    );
++    const presented = rows(items);
++    const live = presented.filter((row) => row.type === "work-toggle" && row.shimmer);
++    if (items.at(-1)!.type === "reasoning") {
++      expect(live).toHaveLength(1);
++      expect(live[0]).toMatchObject({ summary: "Thinking", thought: "next-thought" });
++    } else {
++      expect(live).toHaveLength(0);
++      expect(presented.filter((row) => row.type === "run-fold" && row.workingSince)).toMatchObject([
++        { activity: { live: true, running: 1, preview: { command: tool.input } } },
++      ]);
++    }
+   }
+   expect(first.status).toBe("running");
+ });
+ 
+ it.each(["provider_error", "usage_limit"] as const)(
+-  "keeps a historical %s failure and preceding work visible without disclosures",
++  "keeps a %s failure visible while folding previous tools",
+   (failureClass) => {
+     const at = "2026-06-20T00:00:03.000Z";
+     const error: OrchestrationV2TurnItem = {
+@@ -2124,19 +2369,27 @@
+       { runId: RunId.make("newer-run"), status: "running", startedAt: at, completedAt: null },
+       new Set(),
+     );
+-    for (const entry of feed) {
+-      expect(whileWorking.find((row) => row.id === entry.id)).toBe(entry);
++    const latest = { runId, status: "failed" as const, startedAt: at, completedAt: at };
++    for (const rows of [
++      feed,
++      whileWorking,
++      deriveThreadFeedPresentation(sourceFeed, latest, new Set()),
++    ]) {
++      expect(rows.some((row) => row.type === "run-fold" && row.runId === runId)).toBe(true);
++      expect(rows.some((row) => row.id === "command")).toBe(false);
+     }
+-    expect(feed.some((entry) => entry.type === "run-fold" || entry.type === "work-toggle")).toBe(
+-      false,
+-    );
++    const expanded = deriveThreadFeedPresentation(sourceFeed, latest, new Set([runId]));
++    expect(
++      expanded.some(
++        (row) =>
++          row.type === "activity-group" &&
++          row.activities.some((activity) => activity.projectedItem.item.id === "command"),
++      ),
++    ).toBe(true);
+     const activities = feed.flatMap((entry) =>
+       entry.type === "activity-group" ? entry.activities : [],
+     );
+-    expect(activities.map((activity) => activity.projectedItem.item.id)).toEqual([
+-      "command",
+-      "failure",
+-    ]);
++    expect(activities.map((activity) => activity.projectedItem.item.id)).toEqual(["failure"]);
+     expect(activities.at(-1)).toMatchObject({
+       detail: error.failure.message,
+       createdAt: at,
+@@ -2415,15 +2668,14 @@
+       new Set(),
+       at,
+     );
+-    const header = presented.find((row) =>
+-      grouped ? row.type === "work-toggle" : row.type === "activity-group",
+-    );
+-    const label =
+-      header?.type === "work-toggle"
+-        ? header.summary
+-        : header?.type === "activity-group"
+-          ? header.activities[0]?.groupStandIn?.label
+-          : undefined;
++    if (grouped)
++      expect(presented.find((row) => row.type === "run-fold")).toMatchObject({
++        activity: { waiting: true, commands: 1 },
++        expanded: false,
++      });
++    const header = presented.find((row) => row.type === "activity-group");
++    expect(header?.activities[0]?.projectedItem.item).toBe(approval);
++    const label = header?.activities[0]?.groupStandIn?.label;
+     expect(label).toBeDefined();
+     expect(label!.length).toBeLessThanOrEqual(203);
+     expect(label).toMatch(/^python3 - <<'PY' print/);
+diff --git a/apps/mobile/src/features/threads/ThreadFeed.tsx b/apps/mobile/src/features/threads/ThreadFeed.tsx
+--- a/apps/mobile/src/features/threads/ThreadFeed.tsx
++++ b/apps/mobile/src/features/threads/ThreadFeed.tsx
+@@ -14,6 +14,7 @@
+ import { ASSISTANT_CITATION_MAX_TEXT_LENGTH, type AssistantCitation } from "@t3tools/contracts";
+ import { useOpenPullRequest } from "../../native/useOpenPullRequest";
+ import { useWorkspaceSettledContentWidth } from "../layout/workspace-content-width";
++import { failureFilterId, type TurnActivity } from "@t3tools/client-runtime/work-log/turn-activity";
+ import { useVisibleSecondClock } from "./use-visible-second-clock";
+ import {
+   ThreadMarkdownVideo,
+@@ -249,6 +250,7 @@
+ } from "../../lib/markdownLinks";
+ import {
+   createThreadFeedCache,
++  workEntryRowLabel,
+   feedEntryHistoryEndOrdinal,
+   threadFeedCompactionLabels,
+   failedFeedRunIds,
+@@ -1927,11 +1929,111 @@
+   );
+ }
+ 
++function TurnActivityHeader({
++  activity,
++  expanded,
++  onToggle,
++  onFilter,
++  label,
++  iconColor,
++}: {
++  activity: TurnActivity;
++  expanded: boolean;
++  onToggle: () => void;
++  onFilter: () => void;
++  label: React.ReactNode;
++  iconColor: ColorValue;
++}) {
++  const gt = useGT();
++  const messages = useMessages();
++  const totals = [
++    [activity.files, activity.files === 1 ? gt`File` : gt`Files`, "doc.text"],
++    [activity.commands, activity.commands === 1 ? gt`Command` : gt`Commands`, "terminal"],
++    [activity.tools, activity.tools === 1 ? gt`Tool` : gt`Tools`, "wrench.and.screwdriver"],
++    [activity.agents, activity.agents === 1 ? gt`Agent` : gt`Agents`, "person.2"],
++  ] as const;
++  const preview = activity.waiting
++    ? gt`Waiting for approval`
++    : activity.running > 1
++      ? gt`Running` + " × " + activity.running
++      : activity.preview
++        ? workEntryRowLabel(activity.preview, false, messages)
++        : null;
++  return (
++    <View className="min-w-0 flex-1 flex-row items-start gap-1 py-1">
++      <Pressable
++        accessibilityRole="button"
++        accessibilityLabel={[
++          gt`Turn activity`,
++          ...totals.filter(([count]) => count > 0).map(([count, title]) => count + " " + title),
++          preview,
++        ]
++          .filter(Boolean)
++          .join(", ")}
++        accessibilityState={{ expanded }}
++        onPress={onToggle}
++        className="min-h-11 min-w-0 flex-1 justify-center gap-1 rounded-md py-1 active:bg-subtle"
++      >
++        <View className="flex-row items-center gap-1">
++          <ThreadDisclosureChevron
++            expanded={expanded}
++            collapsedDirection="right"
++            size={14}
++            tintColor={iconColor}
++          />
++          {label}
++        </View>
++        <View className="flex-row flex-wrap items-center gap-x-3 gap-y-1 pl-5">
++          {totals.map(([count, title, icon]) =>
++            count > 0 ? (
++              <View key={icon} className="flex-row items-center gap-1">
++                <SymbolView name={icon} size={13} tintColor={iconColor} type="monochrome" />
++                <Text className="text-xs tabular-nums text-foreground-muted">
++                  {count} {title}
++                </Text>
++              </View>
++            ) : null,
++          )}
++        </View>
++        {activity.live && preview && !expanded ? (
++          <Text numberOfLines={1} className="pl-5 font-mono text-xs text-primary-text">
++            {preview}
++          </Text>
++        ) : null}
++      </Pressable>
++      {activity.failures > 0 ? (
++        <Pressable
++          accessibilityRole="button"
++          accessibilityState={{ selected: activity.failuresOnly === true }}
++          accessibilityLabel={
++            activity.failuresOnly ? gt`Show all activity` : gt`Show failed calls only`
++          }
++          onPress={onFilter}
++          className="min-h-11 flex-row items-center gap-1 rounded-md px-1 active:bg-subtle"
++        >
++          <SymbolView
++            name="exclamationmark.circle"
++            size={14}
++            tintColorClassName="accent-danger-foreground"
++            type="monochrome"
++          />
++          <Text className="font-t3-medium text-xs tabular-nums text-danger-foreground">
++            {expanded && activity.failuresOnly
++              ? gt`Show all`
++              : activity.failures + " " + gt`Failed`}
++          </Text>
++        </Pressable>
++      ) : null}
++    </View>
++  );
++}
++
+ function RunFoldButton({
+   entry,
+   environmentId,
+   threadId,
+   onToggle,
++  onToggleGroup,
+   rowSizing,
+   iconColor,
+ }: {
+@@ -1939,6 +2041,7 @@
+   environmentId: EnvironmentId;
+   threadId: ThreadId;
+   onToggle: (runId: RunId) => void;
++  onToggleGroup: (id: string, anchor: string) => void;
+   rowSizing: ReturnType<typeof deriveThreadWorkLogSizing>;
+   iconColor: ColorValue;
+ }) {
+@@ -1971,6 +2074,37 @@
+     else onToggle(entry.runId);
+   };
+ 
++  if (entry.activity) {
++    return (
++      <TurnActivityHeader
++        activity={entry.activity}
++        expanded={entry.expanded}
++        onToggle={toggle}
++        onFilter={() => {
++          if (!entry.expanded) onToggle(entry.runId);
++          if (entry.expanded || !entry.activity?.failuresOnly)
++            onToggleGroup(failureFilterId(entry.runId), entry.id);
++        }}
++        label={
++          entry.workingSince ? (
++            <RunFoldWorking
++              environmentId={environmentId}
++              startedAt={entry.workingSince}
++              rowSizing={rowSizing}
++            />
++          ) : (
++            <Text
++              numberOfLines={1}
++              className="shrink font-t3-medium text-sm tabular-nums text-foreground"
++            >
++              {entry.label}
++            </Text>
++          )
++        }
++        iconColor={iconColor}
++      />
++    );
++  }
+   return (
+     <View className="min-w-0 flex-1">
+       <Pressable
+@@ -2118,7 +2252,7 @@
+   if (entry.type === "run-fold") {
+     return (
+       <View className="mb-1 flex-row items-center border-b border-border-subtle px-2">
+-        {entry.workingSince ? (
++        {entry.workingSince && !entry.activity ? (
+           <RunFoldWorking
+             environmentId={props.environmentId}
+             startedAt={entry.workingSince}
+@@ -2131,6 +2265,7 @@
+             environmentId={props.environmentId}
+             threadId={props.threadId}
+             onToggle={props.onToggleTurnFold}
++            onToggleGroup={props.onToggleWorkGroup}
+             rowSizing={props.workRowSizing}
+             iconColor={iconSubtleColor}
+           />
+@@ -2823,6 +2958,7 @@
+       themeAppearance={props.themeAppearance}
+       onCopyRow={props.onCopyWorkRow}
+       onToggleRow={props.onToggleToolRow}
++      onToggleBranch={props.onToggleWorkGroup}
+       renderImage={props.renderViewedImage}
+       renderReasoning={props.renderReasoning}
+       onPressPreview={props.onPressPreview}
+@@ -4273,7 +4409,9 @@
+     }
+     switch (entry.type) {
+       case "run-fold":
+-        return resolveThreadFeedFixedItemSize(entry.type);
++        return entry.activity || entry.deferredWorkItemIds
++          ? undefined
++          : resolveThreadFeedFixedItemSize(entry.type);
+       case "work-toggle":
+         return entry.thought ? undefined : WORK_GROUP_TOGGLE_HEIGHT;
+       case "thinking":
+@@ -4292,7 +4430,8 @@
+           return undefined;
+         }
+         return entry.activities.some(
+-          (activity) => activity.prominent || expandedWorkRows[activity.id],
++          (activity) =>
++            activity.prominent || activity.branch?.children || expandedWorkRows[activity.id],
+         )
+           ? undefined
+           : collapsedWorkLogHeight(entry.activities, entry.continuesWorkLog);
+diff --git a/apps/mobile/src/features/threads/thread-work-log.tsx b/apps/mobile/src/features/threads/thread-work-log.tsx
+--- a/apps/mobile/src/features/threads/thread-work-log.tsx
++++ b/apps/mobile/src/features/threads/thread-work-log.tsx
+@@ -1,3 +1,4 @@
++import { activityDuration } from "@t3tools/client-runtime/work-log/turn-activity";
+ import { ProviderIcon } from "../../components/ProviderIcon";
+ import { Button } from "../../components/ui/Button";
+ import { ThreadSubagentGroup } from "./thread-subagent-group";
+@@ -496,29 +497,85 @@
+   readonly onCopyRow: (rowId: string, value: string) => void;
+   /** `groupId` is the group a lone call stands in for; it opens and closes with the row. */
+   readonly onToggleRow: (rowId: string, anchorKey: string, groupId?: string) => void;
++  readonly onToggleBranch: (id: string, anchor: string) => void;
+   readonly renderImage: MarkdownImageRenderer;
+   readonly renderReasoning: (text: string, sourceId?: MessageId) => ReactNode;
+   readonly onPressPreview: (source: FilePreviewSource) => void;
+ }
+ 
+ export function ThreadWorkLog(props: ThreadWorkLogProps) {
+-  const renderRow = (row: ThreadFeedActivity) => (
+-    <ThreadWorkLogRow
+-      key={row.id}
+-      row={row}
+-      anchorKey={props.anchorKey}
+-      copied={props.copiedRowId === row.id}
+-      expanded={props.expandedRows[row.id] ?? false}
+-      environmentId={props.environmentId}
+-      iconSubtleColor={props.iconSubtleColor}
+-      onCopyRow={props.onCopyRow}
+-      onToggleRow={props.onToggleRow}
+-      renderImage={props.renderImage}
+-      renderReasoning={props.renderReasoning}
+-      onPressPreview={props.onPressPreview}
+-      themeAppearance={props.themeAppearance}
+-    />
+-  );
++  const gt = useGT();
++  const renderRow = (row: ThreadFeedActivity) => {
++    const content = (
++      <ThreadWorkLogRow
++        key={row.id}
++        row={row}
++        anchorKey={props.anchorKey}
++        copied={props.copiedRowId === row.id}
++        expanded={props.expandedRows[row.id] ?? false}
++        environmentId={props.environmentId}
++        iconSubtleColor={props.iconSubtleColor}
++        onCopyRow={props.onCopyRow}
++        onToggleRow={props.onToggleRow}
++        renderImage={props.renderImage}
++        renderReasoning={props.renderReasoning}
++        onPressPreview={props.onPressPreview}
++        themeAppearance={props.themeAppearance}
++      />
++    );
++    const branch = row.branch;
++    if (!branch) return content;
++    // Keep space for tool labels and durations even in deeply nested calls.
++    const indent = Math.min(branch.depth, 4) * 14;
++    return (
++      <View key={row.id} style={{ paddingStart: indent }}>
++        {branch.nested ? (
++          <View
++            pointerEvents="none"
++            className="absolute top-0 w-2 rounded-bl-md border-b border-l border-border"
++            style={{ start: indent - 10, height: props.rowSizing.estimatedRowHeight / 2 }}
++          />
++        ) : null}
++        {branch.nested && !branch.last ? (
++          <View
++            pointerEvents="none"
++            className="absolute inset-y-0 border-l border-border"
++            style={{ start: indent - 10 }}
++          />
++        ) : null}
++        {branch.children > 0 ? (
++          <Pressable
++            accessibilityRole="button"
++            accessibilityLabel={
++              branch.collapsed ? gt`Expand tool branch` : gt`Collapse tool branch`
++            }
++            accessibilityState={{ expanded: !branch.collapsed, disabled: branch.filtered }}
++            disabled={branch.filtered}
++            onPress={() => props.onToggleBranch(branch.toggleId, props.anchorKey)}
++            className="min-h-11 flex-row items-center gap-1 rounded-md px-1 active:bg-subtle"
++          >
++            {!branch.filtered ? (
++              <ThreadDisclosureChevron
++                expanded={!branch.collapsed}
++                collapsedDirection="right"
++                size={13}
++                tintColor={props.iconSubtleColor}
++              />
++            ) : null}
++            <Text className="font-t3-medium text-xs tabular-nums text-foreground-muted">
++              {branch.children} {branch.children === 1 ? gt`Tool call` : gt`Tool calls`}
++            </Text>
++            {branch.failed > 0 ? (
++              <Text className="text-xs tabular-nums text-danger-foreground">
++                · {branch.failed} {gt`Failed`}
++              </Text>
++            ) : null}
++          </Pressable>
++        ) : null}
++        {content}
++      </View>
++    );
++  };
+ 
+   if (props.activities.length === 0) {
+     return null;
+@@ -706,7 +763,9 @@
+     };
+   }, [handleMetricsChange]);
+   const getFixedItemSize = (row: ThreadFeedActivity, index: number) =>
+-    props.expandedRows[row.id] || props.rowSizing.fixedRowHeight === undefined
++    row.branch?.children ||
++    props.expandedRows[row.id] ||
++    props.rowSizing.fixedRowHeight === undefined
+       ? undefined
+       : props.rowSizing.fixedRowHeight + (index < props.activities.length - 1 ? WORK_ROW_GAP : 0);
+   const renderItem = ({ item, index }: { item: ThreadFeedActivity; index: number }) => (
+@@ -939,6 +998,7 @@
+   props: Omit<
+     ThreadWorkLogProps,
+     | "continuesWorkLog"
++    | "onToggleBranch"
+     | "activities"
+     | "copiedRowId"
+     | "edgeFadeColor"
+@@ -1194,6 +1254,7 @@
+   const iconIsDestructive =
+     !isSystemNotice && !isUsageLimit && (row.icon === "alert" || row.icon === "warning");
+   const failed = row.status === "failure";
++  const duration = row.groupedToolDetail ? activityDuration(row.workEntry) : null;
+   const toolIcon = row.workEntry.toolIcon ?? row.workEntry.toolSource?.icon;
+   const icon = reasoning ? "brain" : (toolPresentation?.icon ?? workRowSymbolName(row.icon));
+ 
+@@ -1309,7 +1370,7 @@
+               )}
+             </WorkLogIconSlot>
+             <WorkLogLabel
+-              tone={isUsageLimit ? "warning" : iconIsDestructive ? "danger" : "default"}
++              tone={isUsageLimit ? "warning" : iconIsDestructive || failed ? "danger" : "default"}
+             >
+               {displayText}
+               {answerPreview ? (
+@@ -1341,6 +1402,9 @@
+             >
+               {mcpSignedIn ? <T>Signed in</T> : <T>Sign in</T>}
+             </Text>
++          ) : null}
++          {duration && !props.copied ? (
++            <Text className="pr-1 text-2xs tabular-nums text-foreground-muted">{duration}</Text>
+           ) : null}
+           {failed && toolIcon !== undefined ? (
+             <View
+diff --git a/apps/mobile/app.config.ts b/apps/mobile/app.config.ts
+--- a/apps/mobile/app.config.ts
++++ b/apps/mobile/app.config.ts
+@@ -307,6 +307,7 @@
+   android: {
+     icon: variant.assets.appIcon,
+     package: variant.androidPackage,
++    ...(APP_VARIANT === "production" ? { versionCode: 2 } : {}),
+     ...(repoEnv.T3CODE_ANDROID_GOOGLE_SERVICES_FILE
+       ? { googleServicesFile: repoEnv.T3CODE_ANDROID_GOOGLE_SERVICES_FILE }
+       : {}),

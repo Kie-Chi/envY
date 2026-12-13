@@ -40,13 +40,7 @@ let
   unwrapped = package.unwrapped.overrideAttrs (old: {
     nativeBuildInputs = (old.nativeBuildInputs or [])
       ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.patchelf ];
-    patches = (old.patches or []) ++ [
-      ../../../../files/agents/patches/t3code-pi-goal-tasks.patch
-      ../../../../files/agents/patches/t3code-pi-queue-messages.patch
-      ../../../../files/agents/patches/t3code-pi-context.patch
-      ../../../../files/agents/patches/t3code-desktop-name.patch
-      ../../../../files/agents/patches/t3code-nix-service.patch
-    ];
+    patches = (old.patches or []) ++ (import ./patches.nix).desktop;
     patchFlags = [ "-p1" "--fuzz=0" ];
     preBuild = (old.preBuild or "") + ''
       # npm ships tsrs with an FHS loader path; make it runnable in the Nix sandbox.
@@ -55,7 +49,7 @@ let
       (
         cd apps/web
         pnpm exec vp test run src/reactCompilerCoverage.test.ts --project unit --reporter=dot \
-          -t "ChatView|QueueMessageList|QueueMessageControl|ThreadActivityBanners|GoalTaskList"
+          -t "ChatView|ChatComposer|QueueMessageList|QueueMessageControl|ThreadActivityBanners|GoalTaskList|piQueueCommands|useComposerSend|useComposerMenuItems|ComposerBannerStack|ComposerCommandMenu"
       )
       # Queue controls cross the wire and must typecheck on both sides.
       for project in packages/contracts packages/provider-core packages/provider-pi packages/client-runtime apps/server apps/web; do
@@ -86,6 +80,8 @@ let
           exit 1
         fi
         echo "Unpatched Nix service regression failed as expected."
+        pnpm exec vp test run --config ../../vite.config.ts src/cli/pair.test.ts \
+          -t 'auth pairing create|auth scope options|scripted auth output'
         pnpm exec vp test run --config ../../vite.config.ts src/cloud/bootService.test.ts src/cli/service.test.ts src/cli/update.test.ts src/cloud/selfUpdate.test.ts src/auth/RpcAuthorization.test.ts src/observability/RpcInstrumentation.test.ts
       )
       (
@@ -98,7 +94,11 @@ let
       )
       (
         cd apps/web
-        pnpm exec vp test run src/components/chat/GoalTaskList.test.tsx src/components/chat/QueueMessageList.test.tsx src/components/chat/PiContextRow.test.tsx src/components/chat/threadDetailsItems.test.ts --project unit
+        pnpm exec vp test run src/components/chat/GoalTaskList.test.tsx src/components/chat/QueueMessageList.test.tsx src/components/chat/PiContextRow.test.tsx src/components/chat/threadDetailsItems.test.ts \
+          src/components/chat/MessagesTimeline.logic.test.ts src/components/chat/MessagesTimeline.active-tools.test.ts \
+          src/components/chat/turnActivity.test.ts src/components/chat/piQueueCommands.test.ts \
+          src/components/chat/composerCommandKey.test.ts src/composer-logic.test.ts \
+          src/components/chat/UsageLimitRecoveryBanner.test.tsx --project unit
       )
       (
         cd apps/desktop

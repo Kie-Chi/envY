@@ -1,0 +1,237 @@
+diff --git a/packages/client-runtime/package.json b/packages/client-runtime/package.json
+--- a/packages/client-runtime/package.json
++++ b/packages/client-runtime/package.json
+@@ -530,6 +530,10 @@
+     "./work-log/item-detail": {
+       "types": "./src/work-log/itemDetail.ts",
+       "default": "./src/work-log/itemDetail.ts"
++    },
++    "./work-log/turn-activity": {
++      "types": "./src/work-log/turnActivity.ts",
++      "default": "./src/work-log/turnActivity.ts"
+     },
+     "./work-log/presentation": {
+       "types": "./src/work-log/presentation.ts",
+diff --git a/packages/client-runtime/src/work-log/turnActivity.ts b/packages/client-runtime/src/work-log/turnActivity.ts
+new file mode 100644
+--- /dev/null
++++ b/packages/client-runtime/src/work-log/turnActivity.ts
+@@ -0,0 +1,218 @@
++import * as DateTime from "effect/DateTime";
++import type { OrchestrationV2ProjectedTurnItem, RunId } from "@t3tools/contracts";
++import { collectToolFilePaths } from "@t3tools/shared/toolActivity";
++import { commandDisplayText } from "./commandLabel.ts";
++import {
++  toolGroupAction,
++  workEntryDisplayIndicatesToolFailure,
++  type WorkLogPresentationEntry,
++} from "./presentation.ts";
++
++// The mobile log keeps the source item in structuredPayload. Web also has projected events.
++interface ActivityWork extends WorkLogPresentationEntry {
++  readonly runId?: RunId | null;
++  readonly projectedItem?: OrchestrationV2ProjectedTurnItem;
++}
++
++function source(work: ActivityWork) {
++  return work.projectedItem?.item ?? work.structuredPayload;
++}
++
++export interface TurnActivity {
++  live: boolean;
++  commands: number;
++  files: number;
++  tools: number;
++  agents: number;
++  failures: number;
++  running: number;
++  preview?: ActivityWork;
++  waiting: boolean;
++  failuresOnly?: boolean;
++}
++
++export function isActivityTool(entry: ActivityWork) {
++  return (
++    entry.itemType === "command_execution" ||
++    entry.command !== undefined ||
++    entry.itemType === "file_change" ||
++    entry.itemType === "dynamic_tool" ||
++    entry.itemType === "web_search" ||
++    entry.itemType === "file_search"
++  );
++}
++
++function parentKey(entry: ActivityWork) {
++  return source(entry)?.parentItemId;
++}
++
++function itemKey(entry: ActivityWork) {
++  return source(entry)?.id ?? entry.id;
++}
++
++// A parent can finish successfully after one of its child tools failed.
++export function activitySummary(entries: readonly ActivityWork[], live: boolean): TurnActivity {
++  const parents = new Set<string>();
++  for (const entry of entries) {
++    if (!isActivityTool(entry)) continue;
++    const parent = parentKey(entry);
++    if (parent) parents.add(parent);
++  }
++  const result: TurnActivity = {
++    live,
++    commands: 0,
++    files: 0,
++    tools: 0,
++    agents: 0,
++    failures: 0,
++    running: 0,
++    waiting: false,
++  };
++  const paths = new Set<string>();
++  for (const work of entries) {
++    const item = source(work);
++    if (item?.type === "subagent") {
++      result.agents++;
++      if (item.status === "failed") result.failures++;
++      continue;
++    }
++    if (
++      work.itemType === "approval_request" &&
++      (item?.status === "pending" || item?.status === "waiting")
++    )
++      result.waiting = true;
++    if (!isActivityTool(work)) continue;
++    if (workEntryDisplayIndicatesToolFailure(work)) result.failures++;
++    if (parents.has(itemKey(work))) continue;
++    if (live && work.toolLifecycleStatus === "inProgress") {
++      result.running++;
++      result.preview = work;
++    }
++    if (work.itemType === "command_execution" || work.command) result.commands++;
++    else if (work.changedFiles?.length) for (const path of work.changedFiles) paths.add(path);
++    else if (toolGroupAction(work) === "read") {
++      const files =
++        item?.type === "dynamic_tool" ? collectToolFilePaths({ input: item.input }) : [];
++      if (!files.length) result.tools++;
++      for (const path of files) paths.add(path);
++    } else result.tools++;
++  }
++  result.files += paths.size;
++  return result;
++}
++
++export function failureFilterId(runId: string) {
++  return "turn-failures:" + runId;
++}
++
++export interface Branch {
++  children: number;
++  failed: number;
++  parentId?: string;
++  depth: number;
++  nested: boolean;
++  last: boolean;
++}
++
++// Only explicit edges establish ancestry. Pi emits starts before waiting for its serial queue.
++export function activityBranches(entries: readonly ActivityWork[]) {
++  const branches = new Map<string, Branch>();
++  const seen = new Map<string, ActivityWork>();
++  const ancestry = new Map<string, Branch>();
++  const tails = new Map<string, Branch>();
++  for (const work of entries) {
++    const key = parentKey(work);
++    const parent = key && seen.get(key);
++    if (
++      key &&
++      parent &&
++      (parent.runId ?? source(parent)?.runId) === (work.runId ?? source(work)?.runId)
++    ) {
++      const root = branches.get(parent.id) ?? {
++        children: 0,
++        failed: 0,
++        depth: 0,
++        nested: false,
++        last: false,
++      };
++      root.children++;
++      ancestry.set(work.id, root);
++      branches.set(parent.id, root);
++      const previous = tails.get(key);
++      if (previous) previous.last = false;
++      const child = {
++        children: 0,
++        failed: 0,
++        parentId: parent.id,
++        depth: root.depth + 1,
++        nested: true,
++        last: true,
++      };
++      branches.set(work.id, child);
++      tails.set(key, child);
++    }
++    seen.set(itemKey(work), work);
++  }
++  // Walk backwards so a collapsed ancestor includes failures at any depth.
++  for (let index = entries.length - 1; index >= 0; index--) {
++    const work = entries[index]!;
++    const parent = ancestry.get(work.id);
++    if (parent)
++      parent.failed +=
++        (branches.get(work.id)?.failed ?? 0) + Number(workEntryDisplayIndicatesToolFailure(work));
++  }
++  return branches;
++}
++
++export function activityRows<T extends ActivityWork>(
++  entries: T[],
++  collapsed: ReadonlySet<string>,
++  failuresOnly: boolean,
++  branches = activityBranches(entries),
++) {
++  if (!collapsed.size && !failuresOnly) return entries;
++  const skipped = new Set<string>();
++  const failed = new Set<string>();
++  if (failuresOnly) {
++    for (let i = entries.length - 1; i >= 0; i--) {
++      const work = entries[i]!;
++      if (!failed.has(work.id) && !workEntryDisplayIndicatesToolFailure(work)) continue;
++      failed.add(work.id);
++      const key = branches.get(work.id)?.parentId;
++      if (key) failed.add(key);
++    }
++  }
++  return entries.filter((work) => {
++    const key = branches.get(work.id)?.parentId;
++    const hidden = key && skipped.has(key);
++    if (hidden || collapsed.has(work.id)) skipped.add(work.id);
++    return !hidden && (!failuresOnly || failed.has(work.id));
++  });
++}
++
++export function activityDuration(work: ActivityWork) {
++  const item = source(work);
++  if (!item?.startedAt || !item.completedAt) return null;
++  const ms = DateTime.toEpochMillis(item.completedAt) - DateTime.toEpochMillis(item.startedAt);
++  if (ms <= 0) return null;
++  if (ms < 1000) return ms + " ms";
++  if (ms < 60000) return Number((ms / 1000).toFixed(1)) + " s";
++  return Math.floor(ms / 60000) + "m " + Math.floor((ms % 60000) / 1000) + "s";
++}
++
++// Only shorten known, single commands. Preserve shell expressions and full inspector input.
++export function activityCommandLabel(raw: string) {
++  const command = commandDisplayText(raw);
++  if (/[;&|\n\r<>$`]/.test(command)) return command;
++  const clean = command.replace(/^\/nix\/store\/[^/ ]+\/bin\//, "");
++  const test =
++    /^(?:(?:corepack )?(?:pnpm|npm|yarn|bun)(?: --filter [^ ]+)? (?:exec |run )?)?(vitest|jest|pytest|playwright) (?:run |test )?([\w@./-]+)$/.exec(
++      clean,
++    );
++  if (test && !test[2]!.startsWith("-"))
++    return test[1] + " · " + test[2]!.split("/").slice(-2).join("/");
++  return clean.replace(
++    /^(cat|ls|head|tail|stat) ((?:[-\w]+ )?)(?:[^/\s]*\/){3,}([^/\s]+\/[^/\s]+)$/,
++    "$1 $2…/$3",
++  );
++}

@@ -1,0 +1,1212 @@
+diff --git a/apps/web/src/components/chat/MessagesTimeline.browser.test.tsx b/apps/web/src/components/chat/MessagesTimeline.browser.test.tsx
+--- a/apps/web/src/components/chat/MessagesTimeline.browser.test.tsx
++++ b/apps/web/src/components/chat/MessagesTimeline.browser.test.tsx
+@@ -400,6 +400,138 @@
+       expect(screen.text()).toContain(command);
+     },
+   );
++
++  it("keeps provider errors visible beside live and settled activity", async () => {
++    setup();
++    const runId = RunId.make("run-1");
++    const props = baseProps();
++    const command = (id: string) =>
++      work(id, {
++        runId,
++        label: id,
++        command: "pnpm test " + id,
++        tone: "tool",
++        itemType: "command_execution",
++        toolLifecycleStatus: "completed",
++      });
++    const entries = [
++      message("Run tests", { runId }, "request"),
++      command("before-retry"),
++      work("provider-error", {
++        runId,
++        label: "Provider error after 3/3 retries",
++        tone: "error",
++        itemType: "error",
++        toolLifecycleStatus: "failed",
++        projectedItem: v2Item("error", {
++          status: "failed",
++          failure: {
++            class: "provider_error",
++            message: "API error (502)",
++            code: null,
++            retryable: true,
++          },
++        }),
++      }),
++      command("after-retry"),
++    ];
++    await using screen = await renderElement(
++      <MessagesTimeline {...props} timelineEntries={entries} isWorking runningRunId={runId} />,
++    );
++    const header = () =>
++      screen.container.querySelector<HTMLElement>("[data-turn-activity] button")!;
++    expect(header().textContent).toContain("Working for");
++    expect(screen.text()).toContain("API error (502)");
++    expect(screen.text()).not.toContain("before-retry");
++    await screen.rerender(
++      <MessagesTimeline
++        {...props}
++        timelineEntries={entries}
++        latestRun={{ runId, status: "failed", startedAt: CREATED_AT, completedAt: CREATED_AT }}
++      />,
++    );
++    await vi.waitFor(() => expect(header().textContent).not.toContain("Working for"));
++    expect(header().getAttribute("aria-expanded")).toBe("false");
++    expect(screen.text()).not.toContain("after-retry");
++    expect(screen.text()).toContain("API error (502)");
++    await click(header());
++    await vi.waitFor(() => {
++      expect(header().getAttribute("aria-expanded")).toBe("true");
++      expect(screen.text()).toContain("before-retry");
++      expect(screen.text()).toContain("after-retry");
++    });
++  });
++
++  it("keeps one turn disclosure and nested failures when the live run settles", async () => {
++    setup();
++    const runId = RunId.make("run-1");
++    const props = baseProps();
++    const commands = ["ls examples", "pnpm run build", "pnpm run fonts"];
++    const entries = [
++      message("Render PNGs", { runId }, "request"),
++      message("Checking examples and fonts", { role: "assistant", runId }, "progress"),
++      work("parent", {
++        runId,
++        label: "Codemode",
++        tone: "tool",
++        itemType: "dynamic_tool",
++        toolLifecycleStatus: "completed",
++        projectedItem: v2Item("dynamic_tool", { id: "parent", toolName: "codemode", input: {} }),
++      }),
++      ...commands.map((command, i) =>
++        work("tool-" + i, {
++          runId,
++          label: command,
++          command,
++          tone: "tool",
++          itemType: "command_execution",
++          toolLifecycleStatus: i === 2 ? "failed" : "completed",
++          projectedItem: v2Item("command_execution", {
++            id: "tool-" + i,
++            parentItemId: "parent",
++            input: command,
++            exitCode: i === 2 ? 1 : 0,
++          }),
++        }),
++      ),
++    ];
++    await using screen = await renderElement(
++      <MessagesTimeline {...props} timelineEntries={entries} isWorking runningRunId={runId} />,
++    );
++    const header = () =>
++      screen.container.querySelector<HTMLElement>("[data-turn-activity] button")!;
++    expect(header().getAttribute("aria-expanded")).toBe("false");
++    expect(header().textContent).toContain("Failed");
++    expect(screen.text()).not.toContain("Checking examples");
++    await click(header());
++    const children = () => screen.container.querySelectorAll('[data-activity-branch="child"]');
++    await vi.waitFor(() => expect(children()).toHaveLength(3));
++    expect(screen.text()).toContain("Checking examples");
++    const branch = () =>
++      screen.container.querySelector<HTMLElement>('[data-activity-branch="parent"] button')!;
++    await click(branch());
++    await vi.waitFor(() => expect(children()).toHaveLength(0));
++    expect(branch().textContent).toContain("Failed");
++    await click(branch());
++    await click(screen.button("1 Failed"));
++    await vi.waitFor(() => expect(children()).toHaveLength(1));
++    expect(screen.text()).toContain("pnpm run fonts");
++    await click(screen.button("Show all"));
++    await screen.rerender(
++      <MessagesTimeline
++        {...props}
++        timelineEntries={[
++          ...entries,
++          message("Finished rendering", { role: "assistant", runId }, "reply"),
++        ]}
++      />,
++    );
++    await vi.waitFor(() => expect(header().getAttribute("aria-expanded")).toBe("true"));
++    expect(screen.text()).toContain("Finished rendering");
++    await click(header());
++    expect(screen.text()).not.toContain("pnpm run fonts");
++    expect(screen.text()).toContain("Finished rendering");
++  });
+ 
+   it.each([13, 20])("only scrolls groups well above the height cap (%i tools)", async (count) => {
+     await using screen = await renderTimeline(
+diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/src/components/chat/MessagesTimeline.logic.ts
+--- a/apps/web/src/components/chat/MessagesTimeline.logic.ts
++++ b/apps/web/src/components/chat/MessagesTimeline.logic.ts
+@@ -1,4 +1,10 @@
+ import * as DateTime from "effect/DateTime";
++import {
++  activitySummary,
++  failureFilterId,
++  isActivityTool,
++  type TurnActivity,
++} from "./turnActivity";
+ import { msg, plural, part } from "gt-react";
+ import {
+   selectRetainedTurnFoldAssistantIds,
+@@ -572,6 +578,7 @@
+       createdAt: string;
+       groupedEntries: WorkLogEntry[];
+       isExpandedToolGroup: boolean;
++      failuresOnly?: boolean;
+       displayLabel?: string;
+     }
+   | {
+@@ -624,6 +631,7 @@
+     }
+   | {
+       kind: "turn-fold";
++      activity?: TurnActivity;
+       deferredWorkItemIds?: ReadonlyArray<string>;
+       id: string;
+       createdAt: string;
+@@ -797,6 +805,7 @@
+ }
+ 
+ interface TurnFold {
++  activity?: TurnActivity;
+   runId: RunId;
+   anchorEntryId: string;
+   createdAt: string;
+@@ -1275,11 +1284,26 @@
+   return retained;
+ }
+ 
++function staysOutsideActivity(work: WorkLogEntry) {
++  return (
++    work.itemType === "error" ||
++    work.itemType === "todo_list" ||
++    work.itemType === "user_input_request" ||
++    work.itemType === "thread_created" ||
++    work.sourceActivityKind === "runtime.error" ||
++    work.tone === "error" ||
++    (work.itemType === "approval_request" && work.toolLifecycleStatus !== "completed")
++  );
++}
++
+ function deriveTurnFolds(input: {
++  activityMode: boolean;
++  liveRunId: RunId | null;
+   timelineEntries: ReadonlyArray<TimelineEntry>;
+   terminalAssistantMessageIds: ReadonlySet<string>;
+   latestRun: TimelineLatestRun | null;
+-  unfoldedRunIds: ReadonlySet<RunId>;
++  activeVisualResponseRunIds: ReadonlySet<RunId>;
++  failedRunIds: ReadonlySet<RunId>;
+   runlessWorkActive: boolean;
+   liveSubagentEntryIds: ReadonlySet<string>;
+   retainedAssistantReplyEntryIds: ReadonlySet<string>;
+@@ -1300,17 +1324,25 @@
+ 
+   const foldsByAnchorEntryId = new Map<string, TurnFold>();
+   for (const [runId, group] of groupsByRunId) {
++    const activityMode =
++      input.activityMode &&
++      group.entries.some((entry) => entry.kind === "work" && isActivityTool(entry.entry));
++    const live = activityMode && runId === input.liveRunId;
++    // A provider error can precede more tools, even in the same run. The error
++    // stays visible independently of the tool disclosure and the live timer.
++    const failed =
++      input.failedRunIds.has(runId) ||
++      (group.runless && group.entries.some((entry) => timelineEntryFailedItem(entry) !== null));
+     if (
+-      input.unfoldedRunIds.has(runId) ||
++      (failed ? !activityMode : input.activeVisualResponseRunIds.has(runId) && !live) ||
+       // A stopped run stays itemized only until a newer run starts.
+       (interruptedRunIds.has(runId) &&
+         (input.latestRun === null || input.latestRun.runId === runId)) ||
+-      (group.runless && group.entries.some((entry) => timelineEntryFailedItem(entry) !== null)) ||
+       (input.runlessWorkActive && runId === runlessKey)
+     ) {
+       continue;
+     }
+-    if (turnGroupIsStreaming(group)) {
++    if (!live && turnGroupIsStreaming(group)) {
+       continue;
+     }
+     const hiddenEntryIds = new Set<string>();
+@@ -1321,18 +1353,37 @@
+     const terminalEntryIndex = terminalEntry
+       ? group.entries.indexOf(terminalEntry)
+       : group.entries.length;
++    // Pi may omit the phase. Keep the latest reply visible until a tool follows it.
++    const lastToolIndex = live
++      ? group.entries.findLastIndex((entry) => entry.kind === "work" && isActivityTool(entry.entry))
++      : -1;
+     // Folded dividers lose their place in the turn, so only the latest stays visible.
+     const visibleCompactionId = group.entries.findLast(timelineEntryIsCompaction)?.id;
+     for (const [index, entry] of group.entries.entries()) {
+-      if (entry === terminalEntry) {
++      if (!activityMode && entry === terminalEntry) continue;
++      if (activityMode && entry.kind === "message") {
++        const item = entry.projectedItem?.item;
++        const phase = item?.type === "assistant_message" ? item.phase : undefined;
++        if (
++          entry.message.streaming ||
++          phase === "final_answer" ||
++          entry.message.attachments?.length ||
++          (entry === terminalEntry && (!live || (phase !== "commentary" && index >= lastToolIndex)))
++        )
++          continue;
++      }
++      if (
++        activityMode &&
++        entry.kind === "work" &&
++        (staysOutsideActivity(entry.entry) || entry.entry.viewedImagePath)
++      )
+         continue;
+-      }
+       const isCompaction = timelineEntryIsCompaction(entry);
+       const isFoldableTrailingActivity =
+         entry.kind === "work" &&
+         entry.entry.toolLifecycleStatus !== "inProgress" &&
+         !workEntryDisplayIndicatesToolFailure(entry.entry);
+-      if (!isCompaction && index > terminalEntryIndex && !isFoldableTrailingActivity) {
++      if (!live && !isCompaction && index > terminalEntryIndex && !isFoldableTrailingActivity) {
+         continue;
+       }
+       if (
+@@ -1403,14 +1454,18 @@
+     const segmentHiddenIds = (entries: ReadonlyArray<TimelineEntry>) =>
+       new Set(entries.flatMap((entry) => (hiddenEntryIds.has(entry.id) ? [entry.id] : [])));
+     const firstSegment = group.entries.slice(0, group.steerSegments[0]?.startIndex);
+-    foldsByAnchorEntryId.set(group.anchorEntryId, {
+-      runId,
+-      anchorEntryId: group.anchorEntryId,
+-      createdAt: group.startBoundary ?? firstEntry.createdAt,
+-      hiddenEntryIds: segmentHiddenIds(firstSegment),
+-      entryIds: new Set(firstSegment.map((entry) => entry.id)),
+-      label,
+-    });
++    const activity = (entries: TimelineEntry[], active: boolean) =>
++      activityMode ? { activity: activitySummary(entries, active) } : {};
++    if (!activityMode || hidesNonCompactionWork(firstSegment))
++      foldsByAnchorEntryId.set(group.anchorEntryId, {
++        ...activity(firstSegment, live && !group.steerSegments.length),
++        runId,
++        anchorEntryId: group.anchorEntryId,
++        createdAt: group.startBoundary ?? firstEntry.createdAt,
++        hiddenEntryIds: segmentHiddenIds(firstSegment),
++        entryIds: new Set(firstSegment.map((entry) => entry.id)),
++        label,
++      });
+     for (const [index, { startIndex, steer }] of group.steerSegments.entries()) {
+       const entries = group.entries.slice(startIndex, group.steerSegments[index + 1]?.startIndex);
+       const anchorEntry = entries[0];
+@@ -1423,6 +1478,7 @@
+           .reduce<string | null>(maxIsoTimestamp, null) ?? steer.createdAt,
+       );
+       foldsByAnchorEntryId.set(anchorEntry.id, {
++        ...activity(entries, live && index === group.steerSegments.length - 1),
+         runId: RunId.make(`${runId}:steer:${steer.id}`),
+         anchorEntryId: anchorEntry.id,
+         createdAt: steer.createdAt,
+@@ -1732,10 +1788,13 @@
+     isWorking: input.isWorking,
+   });
+   return deriveTurnFolds({
++    activityMode: input.toolCallVisibility === "showAll",
++    liveRunId: input.isWorking ? unsettledRunId : null,
+     timelineEntries,
+     terminalAssistantMessageIds: deriveTerminalAssistantMessageIds(timelineEntries),
+     latestRun: input.latestRun ?? null,
+-    unfoldedRunIds: new Set([...activeVisualResponseRunIds, ...failedRunIds]),
++    activeVisualResponseRunIds,
++    failedRunIds,
+     runlessWorkActive: input.isWorking && input.runlessWorkActive === true,
+     liveSubagentEntryIds: liveSubagentCardEntryIds(timelineEntries),
+     retainedAssistantReplyEntryIds: new Set([
+@@ -1826,10 +1885,13 @@
+     input.toolCallVisibility === "zen"
+       ? new Map<string, TurnFold>()
+       : deriveTurnFolds({
++          activityMode: input.toolCallVisibility === "showAll",
++          liveRunId: input.isWorking ? unsettledRunId : null,
+           timelineEntries: timelineEntries,
+           terminalAssistantMessageIds,
+           latestRun: input.latestRun ?? null,
+-          unfoldedRunIds: new Set([...activeVisualResponseRunIds, ...failedRunIds]),
++          activeVisualResponseRunIds,
++          failedRunIds,
+           runlessWorkActive,
+           liveSubagentEntryIds,
+           retainedAssistantReplyEntryIds: new Set([
+@@ -1841,7 +1903,19 @@
+   const timelineEntryById = new Map(timelineEntries.map((entry) => [entry.id, entry]));
+   const collapsedEntryIds = new Set<string>();
+   const collapsedFoldMemberIds = new Set<string>();
++  const activityEntryIds = new Set<string>();
++  const failuresOnlyIds = new Set<string>();
++  let hasLiveActivity = false;
+   for (const fold of foldsByAnchorEntryId.values()) {
++    if (fold.activity) {
++      hasLiveActivity ||= fold.activity.live;
++      const filter =
++        fold.activity.failures > 0 && input.expandedWorkGroupIds?.has(failureFilterId(fold.runId));
++      for (const id of fold.hiddenEntryIds) {
++        activityEntryIds.add(id);
++        if (filter) failuresOnlyIds.add(id);
++      }
++    }
+     if (!input.expandedRunIds?.has(fold.runId)) {
+       for (const entryId of fold.hiddenEntryIds) {
+         collapsedEntryIds.add(entryId);
+@@ -1879,7 +1953,7 @@
+     : timelineEntries.length;
+ 
+   const activeToolEntries: Array<Extract<TimelineEntry, { kind: "work" }>> = [];
+-  if (input.isWorking && (unsettledRunId !== null || runlessWorkActive)) {
++  if (!hasLiveActivity && input.isWorking && (unsettledRunId !== null || runlessWorkActive)) {
+     let tailAttemptId: string | null | undefined;
+     for (let index = timelineEntries.length - 1; index >= activeTurnHeaderIndex; index -= 1) {
+       const entry = timelineEntries[index]!;
+@@ -2038,7 +2112,7 @@
+     zenAnswerLanded ||
+     (runningCompactionRunId !== null && activeCompactionRunId === null);
+   const appendWorkingRow = () => {
+-    if (workingRowSuppressed) return;
++    if (workingRowSuppressed || (hasLiveActivity && !hasActiveCompaction)) return;
+     nextRows.push({
+       kind: "working",
+       id: "working-indicator-row",
+@@ -2049,7 +2123,7 @@
+       ...(activeCompactionRunId !== null ? { compacting: true as const } : {}),
+     });
+   };
+-  let hasActivityRow = false;
++  let hasActivityRow = hasLiveActivity;
+   const hasActiveCompaction =
+     activeCompactionEntry !== undefined || (activeRunIsCompaction && !compactionRunFinished);
+   const appendActiveWorkRows = () => {
+@@ -2102,6 +2176,16 @@
+       nextRows.push({
+         kind: "turn-fold",
+         id: `turn-fold:${turnFold.runId}`,
++        ...(turnFold.activity && !deferredWorkItemIds.length
++          ? {
++              activity: {
++                ...turnFold.activity,
++                failuresOnly:
++                  turnFold.activity.failures > 0 &&
++                  input.expandedWorkGroupIds?.has(failureFilterId(turnFold.runId)) === true,
++              },
++            }
++          : {}),
+         ...(deferredWorkItemIds.length > 0 ? { deferredWorkItemIds } : {}),
+         createdAt: turnFold.createdAt,
+         historyEndOrdinal: expanded
+@@ -2213,8 +2297,11 @@
+ 
+     if (timelineEntry.kind === "work") {
+       if (
++        (input.toolCallVisibility === "showAll" && staysOutsideActivity(timelineEntry.entry)) ||
+         isPendingApproval(timelineEntry.entry) ||
+-        (timelineEntry.entry.runId != null && itemizedRunIds.has(timelineEntry.entry.runId)) ||
++        (!activityEntryIds.has(timelineEntry.id) &&
++          timelineEntry.entry.runId != null &&
++          itemizedRunIds.has(timelineEntry.entry.runId)) ||
+         (timelineEntry.entry.itemType === "error" &&
+           timelineEntry.entry.toolLifecycleStatus === "failed") ||
+         timelineEntry.entry.tone === "error" ||
+@@ -2240,6 +2327,8 @@
+         if (
+           !nextEntry ||
+           nextEntry.kind !== "work" ||
++          (input.toolCallVisibility === "showAll" && staysOutsideActivity(nextEntry.entry)) ||
++          activityEntryIds.has(nextEntry.id) !== activityEntryIds.has(timelineEntry.id) ||
+           nextEntry.entry.sourceActivityKind === "context-compaction" ||
+           (nextEntry.entry.itemType === "error" &&
+             nextEntry.entry.toolLifecycleStatus === "failed") ||
+@@ -2268,7 +2357,19 @@
+       );
+       if (visibleGroupedEntries.length > 0) {
+         const activeInProgressToolEntries = visibleGroupedEntries.filter(workEntryIsInActiveRun);
+-        if (activeInProgressToolEntries.length > 0) {
++        if (activityEntryIds.has(timelineEntry.id)) {
++          const failuresOnly = failuresOnlyIds.has(timelineEntry.id);
++          if (!failuresOnly || visibleGroupedEntries.some(workEntryDisplayIndicatesToolFailure)) {
++            nextRows.push({
++              ...expandedWorkGroupRow(
++                workGroupId(timelineEntry.id),
++                timelineEntry.createdAt,
++                visibleGroupedEntries,
++              ),
++              failuresOnly,
++            });
++          }
++        } else if (activeInProgressToolEntries.length > 0) {
+           const groupId = workGroupId(timelineEntry.id);
+           const expanded = input.expandedWorkGroupIds?.has(groupId) ?? false;
+           const latestActiveToolEntry = activeInProgressToolEntries.at(-1)!;
+@@ -2988,6 +3089,12 @@
+     case "attempt-fold":
+     case "turn-fold": {
+       const bf = b as typeof a;
++      if (
++        a.kind === "turn-fold" &&
++        bf.kind === "turn-fold" &&
++        !Equal.equals(a.activity, bf.activity)
++      )
++        return false;
+       const anchors = a.deferredWorkItemIds ?? [];
+       const nextAnchors = bf.deferredWorkItemIds ?? [];
+       return (
+@@ -3057,6 +3164,7 @@
+       const bw = b as typeof a;
+       return (
+         a.isExpandedToolGroup === bw.isExpandedToolGroup &&
++        a.failuresOnly === bw.failuresOnly &&
+         a.displayLabel === bw.displayLabel &&
+         Equal.equals(a.groupedEntries, bw.groupedEntries)
+       );
+diff --git a/apps/web/src/components/chat/MessagesTimeline.tsx b/apps/web/src/components/chat/MessagesTimeline.tsx
+--- a/apps/web/src/components/chat/MessagesTimeline.tsx
++++ b/apps/web/src/components/chat/MessagesTimeline.tsx
+@@ -123,6 +123,7 @@
+ import { TimelineRowTimestamp, ActivityShimmerOverlay } from "./TimelineRowParts";
+ import {
+   WorkGroupSection,
++  TurnActivityHeader,
+   WorkingTimelineRow,
+   ThinkingTimelineRow,
+   LiveWorkEntryTimelineRow,
+@@ -163,6 +164,7 @@
+     workGroupViewState: rememberedPosition?.disclosures?.workGroupState ?? {
+       scrollPositions: new Map(),
+       expandedEntries: new Set(),
++      collapsedBranches: new Set(),
+     },
+   };
+ }
+@@ -1713,6 +1715,7 @@
+               anchorKey={row.id}
+               groupedEntries={row.groupedEntries}
+               isExpandedToolGroup={row.isExpandedToolGroup}
++              failuresOnly={row.failuresOnly}
+               displayLabel={row.displayLabel}
+             />
+           ) : null}
+@@ -1891,6 +1894,8 @@
+   const { loading, error, toggle } = useDeferredWorkLoading(row, () =>
+     ctx.onToggleTurnFold(row.runId),
+   );
++  if (row.activity)
++    return <TurnActivityHeader row={row} activity={row.activity} onToggle={toggle} />;
+ 
+   return (
+     <div className="group/timeline-row border-b border-border/60 pb-2 pe-0.5 pt-1">
+diff --git a/apps/web/src/components/chat/TimelineV2EventRow.tsx b/apps/web/src/components/chat/TimelineV2EventRow.tsx
+--- a/apps/web/src/components/chat/TimelineV2EventRow.tsx
++++ b/apps/web/src/components/chat/TimelineV2EventRow.tsx
+@@ -186,7 +186,7 @@
+         {/* Virtualized rows must settle before disclosure scroll anchoring resumes. */}
+         <CollapsiblePanel animate={false}>
+           {expanded ? (
+-            <div className="mt-1 mb-1 rounded-lg border border-border/60 bg-card/30 p-1">
++            <div className="my-1 ms-3 border-s border-icon-muted/35 ps-3 [&>*]:relative [&>*]:before:absolute [&>*]:before:-start-3 [&>*]:before:top-4 [&>*]:before:w-2 [&>*]:before:border-t [&>*]:before:border-icon-muted/35">
+               {members.map((item) => (
+                 <V2LifecycleRow
+                   environmentId={ctx.activeThreadEnvironmentId}
+diff --git a/apps/web/src/components/chat/TimelineWorkEntryRow.tsx b/apps/web/src/components/chat/TimelineWorkEntryRow.tsx
+--- a/apps/web/src/components/chat/TimelineWorkEntryRow.tsx
++++ b/apps/web/src/components/chat/TimelineWorkEntryRow.tsx
+@@ -58,6 +58,9 @@
+ import { orchestrationEnvironment } from "../../state/orchestration";
+ import { useLinkedEnvironments } from "../../state/peerLinks";
+ import { useEnvironmentQuerySelector } from "../../state/query";
++import { formatDiffCount } from "@t3tools/client-runtime/diff-count";
++import { Spinner } from "../ui/spinner";
++import { activityCommandLabel, activityDuration } from "./turnActivity";
+ import { workEntryDisplayLabel, workEntryReadOutput } from "./MessagesTimeline.logic";
+ import { cn } from "~/lib/utils";
+ import type { MessageResolver } from "~/i18n/messages";
+@@ -396,7 +399,11 @@
+       ? workEntry.toolLifecycleStatus === "inProgress"
+         ? gt`Thinking`
+         : gt`Thought`
+-      : questionHeading || (displayLabel ?? workEntryDisplayLabel(workEntry, workspaceRoot, m));
++      : questionHeading ||
++        (displayLabel ??
++          (workEntry.command?.trim() && !expanded
++            ? activityCommandLabel(workEntry.command)
++            : workEntryDisplayLabel(workEntry, workspaceRoot, m)));
+   const item = workEntry.projectedItem?.item;
+   const labelOnly = item !== undefined && inspectorRepeatsLabel(item, previewText);
+   const labelRef = useRef<HTMLSpanElement>(null);
+@@ -493,6 +500,7 @@
+     );
+   }
+   const iconConfig = workToneIcon(workEntry.tone);
++  const elapsed = activityDuration(workEntry);
+   const showWarningIndicator = workEntry.sourceActivityKind === "runtime.warning";
+   const showFailedIndicator =
+     !showWarningIndicator && workEntryDisplayIndicatesToolFailure(workEntry);
+@@ -712,6 +720,34 @@
+       }
+       trailing={
+         <>
++          {item?.type === "file_change" &&
++            !expanded &&
++            (item.additions !== undefined || item.deletions !== undefined) && (
++              <span className="shrink-0 text-xs tabular-nums">
++                {item.additions !== undefined && (
++                  <span className="text-diff-addition">+{formatDiffCount(item.additions)}</span>
++                )}{" "}
++                {item.deletions !== undefined && (
++                  <span className="text-diff-deletion">−{formatDiffCount(item.deletions)}</span>
++                )}
++              </span>
++            )}
++          {workEntry.toolLifecycleStatus === "inProgress" && workEntry.tone === "tool" && (
++            <Spinner size="xs" aria-label={gt`Running`} />
++          )}
++          {showFailedIndicator && !showDestructiveRowStyle && (
++            <span className="shrink-0 text-xs text-destructive">
++              {gt`Failed`}
++              {item?.type === "command_execution" && item.exitCode != null
++                ? " · " + item.exitCode
++                : ""}
++            </span>
++          )}
++          {elapsed && workEntry.tone === "tool" && (
++            <span className="shrink-0 text-xs text-muted-foreground tabular-nums max-sm:hidden">
++              {elapsed}
++            </span>
++          )}
+           {/* Notices skip the timestamp so hovering never moves Sign in. */}
+           {item?.type !== "system_notice" ? (
+             <TimelineRowTimestamp
+diff --git a/apps/web/src/components/chat/TimelineWorkGroupRows.tsx b/apps/web/src/components/chat/TimelineWorkGroupRows.tsx
+--- a/apps/web/src/components/chat/TimelineWorkGroupRows.tsx
++++ b/apps/web/src/components/chat/TimelineWorkGroupRows.tsx
+@@ -18,7 +18,25 @@
+ import { workEntryDisplayIndicatesToolFailure } from "../../session-logic";
+ import ChatMarkdown from "../ChatMarkdown";
+ import { assetMediaActionsSource } from "./ChatMarkdownMedia";
+-import { Minimize2Icon, XIcon } from "lucide-react";
++import {
++  Minimize2Icon,
++  XIcon,
++  FileTextIcon,
++  TerminalIcon,
++  WrenchIcon,
++  BotIcon,
++  CircleAlertIcon,
++  ChevronDownIcon,
++  ChevronRightIcon,
++  GitForkIcon,
++} from "lucide-react";
++import {
++  activityBranches,
++  activityRows,
++  activityCommandLabel,
++  failureFilterId,
++  type TurnActivity,
++} from "./turnActivity";
+ import { Button } from "../ui/button";
+ import { getVirtualizedScrollFadeClassName } from "../ui/scroll-area";
+ import {
+@@ -68,11 +86,13 @@
+   anchorKey,
+   groupedEntries,
+   isExpandedToolGroup,
++  failuresOnly,
+   displayLabel,
+ }: {
+   anchorKey: string;
+   groupedEntries: Extract<MessagesTimelineRow, { kind: "work" }>["groupedEntries"];
+   isExpandedToolGroup: boolean;
++  failuresOnly?: boolean | undefined;
+   displayLabel?: string | undefined;
+ }) {
+   const { workspaceRoot, routeThreadKey, pendingApprovals } = use(TimelineRowCtx);
+@@ -95,6 +115,7 @@
+         key={`${routeThreadKey}:${anchorKey}`}
+         anchorKey={anchorKey}
+         entries={nonEmptyEntries}
++        failuresOnly={failuresOnly}
+         groupedEntries={groupedEntries}
+         workspaceRoot={workspaceRoot}
+       />
+@@ -115,6 +136,112 @@
+     </section>
+   );
+ });
++
++export function TurnActivityHeader({
++  row,
++  activity,
++  onToggle,
++}: {
++  row: Extract<TimelineRow, { kind: "turn-fold" }>;
++  activity: TurnActivity;
++  onToggle: () => void;
++}) {
++  const { timestampFormat, workspaceRoot, onToggleWorkGroup } = use(TimelineRowCtx);
++  const gt = useGT();
++  const m = useMessages();
++  const totals = [
++    [activity.files, activity.files === 1 ? gt`File` : gt`Files`, FileTextIcon],
++    [activity.commands, activity.commands === 1 ? gt`Command` : gt`Commands`, TerminalIcon],
++    [activity.tools, activity.tools === 1 ? gt`Tool` : gt`Tools`, WrenchIcon],
++    [activity.agents, activity.agents === 1 ? gt`Agent` : gt`Agents`, BotIcon],
++  ] as const;
++  const current = activity.preview;
++  const preview = activity.waiting
++    ? gt`Waiting for approval`
++    : activity.running > 1
++      ? gt`Running` + " × " + activity.running
++      : current
++        ? current.command
++          ? activityCommandLabel(current.command)
++          : liveWorkEntryLabel(current, workspaceRoot, true, m)
++        : null;
++  return (
++    <div
++      data-turn-activity
++      className="group/timeline-row @container border-b border-border/60 pb-2 pt-1 pe-0.5"
++    >
++      <div className="flex items-center gap-1">
++        <button
++          type="button"
++          aria-expanded={row.expanded}
++          data-scroll-anchor-ignore
++          onClick={onToggle}
++          className="flex min-w-0 flex-1 cursor-pointer flex-col gap-1 rounded-md px-1 text-left text-sm leading-relaxed text-muted-foreground tabular-nums hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
++        >
++          <span className="flex w-full flex-wrap items-center gap-x-3 gap-y-1">
++            <span className="inline-flex items-center gap-1 whitespace-nowrap text-foreground/90">
++              {activity.live ? (
++                <T>
++                  Working for <WorkingTimer createdAt={row.createdAt} />
++                </T>
++              ) : (
++                row.label
++              )}
++              {row.expanded ? (
++                <ChevronDownIcon className="size-3.5" />
++              ) : (
++                <ChevronRightIcon className="size-3.5" />
++              )}
++            </span>
++            {totals.map(([count, label, Icon]) =>
++              count > 0 ? (
++                <span key={label} className="inline-flex items-center gap-1 whitespace-nowrap">
++                  <Icon aria-hidden className="size-3.5 text-icon-muted" />
++                  {count}
++                  <span className="sr-only @[34rem]:not-sr-only">{label}</span>
++                </span>
++              ) : null,
++            )}
++            {activity.failures > 0 && !row.expanded && (
++              <span className="inline-flex items-center gap-1 whitespace-nowrap text-destructive">
++                <CircleAlertIcon className="size-3.5" />
++                {activity.failures} {gt`Failed`}
++              </span>
++            )}
++          </span>
++          {activity.live && preview && !row.expanded && (
++            <span className="flex w-full min-w-0 items-center gap-2 ps-0.5">
++              <Spinner size="sm" className="shrink-0" aria-hidden />
++              <span className="truncate text-secondary-label">{preview}</span>
++            </span>
++          )}
++        </button>
++        {activity.failures > 0 && row.expanded && (
++          <button
++            type="button"
++            aria-pressed={activity.failuresOnly}
++            onClick={() => onToggleWorkGroup(failureFilterId(row.runId), row.id)}
++            className="inline-flex min-h-6 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-md px-1 text-sm text-destructive hover:bg-destructive/10 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
++          >
++            <CircleAlertIcon className="size-3.5" />
++            {activity.failuresOnly ? (
++              gt`Show all`
++            ) : (
++              <>
++                {activity.failures} {gt`Failed`}
++              </>
++            )}
++          </button>
++        )}
++        <TimelineRowTimestamp
++          createdAt={row.createdAt}
++          timestampFormat={timestampFormat}
++          className="ms-auto"
++        />
++      </div>
++    </div>
++  );
++}
+ 
+ function WorkingTimer({ createdAt }: { createdAt: string }) {
+   const { activeThreadEnvironmentId } = use(TimelineRowCtx);
+@@ -175,6 +302,7 @@
+ }
+ 
+ function ExpandedWorkGroupEntries({
++  failuresOnly,
+   anchorKey,
+   entries,
+   groupedEntries,
+@@ -182,13 +310,33 @@
+ }: {
+   anchorKey: string;
+   entries: TimelineWorkEntry[];
++  failuresOnly: boolean | undefined;
+   groupedEntries: ReadonlyArray<TimelineWorkEntry>;
+   workspaceRoot: string | undefined;
+ }) {
+   const { workGroupViewState: viewState, onToggleWorkEntry } = use(TimelineRowCtx);
++  const branches = failuresOnly === undefined ? undefined : activityBranches(entries);
++  const [collapsed, setCollapsed] = useState(() => new Set(viewState.collapsedBranches));
++  const filter = failuresOnly === true;
++  const visible =
++    branches?.size || filter
++      ? activityRows(entries, filter ? new Set<string>() : collapsed, filter, branches)
++      : entries;
++  const toggleBranch = (id: string) => {
++    onToggleWorkEntry(anchorKey);
++    const next = new Set(collapsed);
++    if (next.has(id)) {
++      next.delete(id);
++      viewState.collapsedBranches?.delete(id);
++    } else {
++      next.add(id);
++      viewState.collapsedBranches?.add(id);
++    }
++    setCollapsed(next);
++  };
+   const gt = useGT();
+   const [initialScrollIndex] = useState(() =>
+-    resolveWorkGroupScrollIndex(entries, viewState.scrollPositions.get(anchorKey)),
++    resolveWorkGroupScrollIndex(visible, viewState.scrollPositions.get(anchorKey)),
+   );
+   const [restoringPosition, setRestoringPosition] = useState(initialScrollIndex !== undefined);
+   const listRef = useRef<LegendListRef>(null);
+@@ -274,9 +422,56 @@
+     return observeResize(content ? [element, content] : element, updateLayout);
+   }, [fitsWithAllowance, updateScrollFades]);
+ 
+-  const renderEntry = ({ item }: { item: TimelineWorkEntry }) => (
+-    <SimpleWorkEntryRow key={item.id} workEntry={item} workspaceRoot={workspaceRoot} />
+-  );
++  const renderEntry = ({ item }: { item: TimelineWorkEntry }) => {
++    const branch = branches?.get(item.id);
++    const entry = (
++      <SimpleWorkEntryRow key={item.id} workEntry={item} workspaceRoot={workspaceRoot} />
++    );
++    if (!branch) return entry;
++    const closed = !filter && collapsed.has(item.id);
++    return (
++      <div
++        key={item.id}
++        data-activity-branch={branch.nested ? "child" : "parent"}
++        className={cn(
++          "relative",
++          branch.nested &&
++            "ps-6 before:absolute before:start-[13px] before:top-0 before:h-3 before:w-2 before:rounded-bl-md before:border-s before:border-b before:border-icon-muted/40",
++          branch.nested &&
++            !branch.last &&
++            "after:absolute after:start-[13px] after:inset-y-0 after:border-s after:border-icon-muted/40",
++        )}
++      >
++        {branch.children ? (
++          <div className="flex min-w-0 flex-wrap items-start gap-1">
++            <button
++              type="button"
++              aria-expanded={!closed}
++              disabled={filter}
++              onClick={() => toggleBranch(item.id)}
++              className="inline-flex min-h-6 shrink-0 cursor-pointer items-center gap-1 rounded-md px-1 text-sm text-secondary-label tabular-nums hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
++            >
++              <GitForkIcon className="mx-0.5 size-4 text-icon-muted" />
++              {branch.children} {branch.children === 1 ? gt`Tool call` : gt`Tool calls`}
++              {closed && branch.failed > 0 && (
++                <span className="text-destructive">
++                  · {branch.failed} {gt`Failed`}
++                </span>
++              )}
++              {closed ? (
++                <ChevronRightIcon className="size-3.5" />
++              ) : (
++                <ChevronDownIcon className="size-3.5" />
++              )}
++            </button>
++            <div className="min-w-24 flex-1">{entry}</div>
++          </div>
++        ) : (
++          entry
++        )}
++      </div>
++    );
++  };
+ 
+   const updateExpandedContentHeight = () => {
+     const state = listRef.current?.getState();
+@@ -299,8 +494,10 @@
+       <WorkLogList>
+         <LegendList
+           ref={listRef}
+-          data={entries}
+-          extraData={workspaceRoot}
++          data={visible}
++          extraData={
++            branches?.size ? { workspaceRoot, branches, collapsed, filter } : workspaceRoot
++          }
+           keyExtractor={workEntryKey}
+           renderItem={renderEntry}
+           estimatedItemSize={compactWorkEntryHeight}
+diff --git a/apps/web/src/components/chat/timelineRowContext.ts b/apps/web/src/components/chat/timelineRowContext.ts
+--- a/apps/web/src/components/chat/timelineRowContext.ts
++++ b/apps/web/src/components/chat/timelineRowContext.ts
+@@ -128,6 +128,7 @@
+ export interface WorkGroupViewState {
+   scrollPositions: Map<string, WorkGroupScrollAnchor>;
+   expandedEntries: Set<string>;
++  collapsedBranches?: Set<string>;
+ }
+ 
+ /** One image the group's agent viewed; `item` is null until its URL resolves. */
+diff --git a/apps/web/src/components/chat/turnActivity.test.ts b/apps/web/src/components/chat/turnActivity.test.ts
+new file mode 100644
+--- /dev/null
++++ b/apps/web/src/components/chat/turnActivity.test.ts
+@@ -0,0 +1,300 @@
++import { MessageId, RunId, TurnItemId, type OrchestrationV2TurnItem } from "@t3tools/contracts";
++import { describe, expect, it } from "vite-plus/test";
++import { deriveTimelineEntriesFromVisibleTurnItems, type TimelineEntry } from "../../session-logic";
++import { makeStreamingTimelineFixture } from "../../test-fixtures";
++import {
++  deriveMessagesTimelineRows,
++  timelineTurnFoldRunIdsByEntryId,
++} from "./MessagesTimeline.logic";
++import {
++  activityBranches,
++  activityRows,
++  activityCommandLabel,
++  activityDuration,
++  failureFilterId,
++} from "./turnActivity";
++
++const { runId, base, threadId } = makeStreamingTimelineFixture();
++const tool = (id: string, parent?: string, failed = false): OrchestrationV2TurnItem => ({
++  ...base(id, runId, 1),
++  type: "command_execution",
++  input: "pnpm test " + id,
++  parentItemId: parent ? TurnItemId.make(parent) : null,
++  status: failed ? "failed" : "completed",
++  exitCode: failed ? 1 : 0,
++});
++const parent: OrchestrationV2TurnItem = {
++  ...base("parent", runId, 1),
++  type: "dynamic_tool",
++  toolName: "codemode",
++  input: {},
++};
++const reply = (
++  id: string,
++  phase?: "final_answer" | "commentary",
++): Extract<OrchestrationV2TurnItem, { type: "assistant_message" }> => ({
++  ...base(id, runId, 2),
++  type: "assistant_message",
++  messageId: MessageId.make(id),
++  text: id,
++  streaming: false,
++  ...(phase ? { phase } : {}),
++});
++function entries(...items: OrchestrationV2TurnItem[]) {
++  return deriveTimelineEntriesFromVisibleTurnItems({
++    visibleTurnItems: items.map((item, position) => ({
++      item,
++      position,
++      visibility: "local",
++      sourceThreadId: threadId,
++      sourceItemId: item.id,
++    })),
++    optimisticMessages: [],
++  });
++}
++const live = {
++  toolCallVisibility: "showAll",
++  isWorking: true,
++  runningRunId: runId,
++  turnDiffSummaries: [],
++  supportsConversationRollback: false,
++} as const;
++const render = (
++  timelineEntries: readonly TimelineEntry[],
++  extra: Partial<Parameters<typeof deriveMessagesTimelineRows>[0]> = {},
++) => deriveMessagesTimelineRows({ ...live, timelineEntries, ...extra });
++const expanded = { expandedRunIds: new Set([runId]) };
++const work = (entries: TimelineEntry[]) =>
++  entries.flatMap((entry) => (entry.kind === "work" ? [entry.entry] : []));
++
++describe("turn activity", () => {
++  it("uses leaf counts across narration, retains an unphased or streaming answer and expands for find", () => {
++    const timelineEntries = entries(
++      parent,
++      tool("a", "parent"),
++      tool("b", "parent", true),
++      reply("progress"),
++      { ...tool("c"), status: "running", completedAt: null },
++      reply("answer"),
++    );
++    const rows = render(timelineEntries);
++    expect(rows.map((row) => row.kind)).toEqual(["turn-fold", "message"]);
++    expect(rows[0]).toMatchObject({
++      activity: {
++        commands: 3,
++        tools: 0,
++        failures: 1,
++        live: true,
++        running: 1,
++        preview: { command: "pnpm test c" },
++      },
++    });
++    expect(rows[1]).toMatchObject({ message: { text: "answer" } });
++    expect(
++      timelineTurnFoldRunIdsByEntryId({ ...live, timelineEntries }).get(timelineEntries[3]!.id),
++    ).toBe(runId);
++    expect(render(timelineEntries, expanded).map((row) => row.kind)).toEqual([
++      "turn-fold",
++      "work",
++      "message",
++      "work",
++      "message",
++    ]);
++    const filtered = render(timelineEntries, {
++      ...expanded,
++      expandedWorkGroupIds: new Set([failureFilterId(runId)]),
++    });
++    expect(filtered.filter((row) => row.kind === "work")).toHaveLength(1);
++    expect(
++      render(
++        entries(tool("start"), {
++          ...reply("typing"),
++          streaming: true,
++          status: "running",
++          completedAt: null,
++        }),
++      ).at(-1),
++    ).toMatchObject({ message: { text: "typing" } });
++  });
++  const providerError: OrchestrationV2TurnItem = {
++    ...base("error", runId, 2),
++    type: "error",
++    status: "failed",
++    failure: { class: "provider_error", message: "API error (502)", code: null, retryable: true },
++  };
++  const settled = {
++    isWorking: false,
++    runningRunId: null,
++    latestRun: {
++      runId,
++      status: "failed",
++      startedAt: "2026-09-04T00:00:00Z",
++      completedAt: "2026-09-04T00:00:03Z",
++    },
++  } as const;
++  it("keeps the live activity and error detail when a retry continues the same run", () => {
++    const timelineEntries = entries(tool("before"), providerError, {
++      ...tool("after"),
++      status: "running",
++      completedAt: null,
++    });
++    const rows = render(timelineEntries);
++    expect(rows.map((row) => row.kind)).toEqual(["turn-fold", "work"]);
++    expect(rows[0]).toMatchObject({ activity: { live: true, commands: 2, running: 1 } });
++    expect(rows[1]).toMatchObject({ groupedEntries: [{ detail: "API error (502)" }] });
++    const find = timelineTurnFoldRunIdsByEntryId({ ...live, timelineEntries });
++    expect(find.get(timelineEntries[2]!.id)).toBe(runId);
++    expect(find.has(timelineEntries[1]!.id)).toBe(false);
++  });
++  it("keeps failed tools expandable and filterable while the provider error stays visible", () => {
++    const timelineEntries = entries(tool("ok"), tool("bad", undefined, true), providerError);
++    const rows = render(timelineEntries, settled);
++    expect(rows.map((row) => row.kind)).toEqual(["turn-fold", "work"]);
++    expect(rows[0]).toMatchObject({ expanded: false, activity: { live: false, failures: 1 } });
++    const opened = render(timelineEntries, { ...settled, ...expanded });
++    expect(opened).toMatchObject([
++      { kind: "turn-fold", expanded: true },
++      { kind: "work", isExpandedToolGroup: true, groupedEntries: [{ id: "ok" }, { id: "bad" }] },
++      { kind: "work", groupedEntries: [{ detail: "API error (502)" }] },
++    ]);
++    expect(render(entries(tool("only")), settled)[0]).toMatchObject({ activity: { live: false } });
++    expect(render(entries(providerError), settled).map((row) => row.kind)).toEqual(["work"]);
++  });
++  it("keeps a failed run folded when a promptless restart begins another run", () => {
++    const retry = RunId.make("retry");
++    const timelineEntries = entries(tool("before"), providerError, {
++      ...tool("after"),
++      runId: retry,
++    });
++    const rows = render(timelineEntries, { runningRunId: retry });
++    expect(rows).toMatchObject([
++      { kind: "turn-fold", runId, activity: { live: false } },
++      { kind: "work", groupedEntries: [{ detail: "API error (502)" }] },
++      { kind: "turn-fold", runId: retry, activity: { live: true } },
++    ]);
++  });
++  it("keeps explicit final answers, approvals and user input in the outer timeline", () => {
++    const timelineEntries = entries(
++      reply("final", "final_answer"),
++      tool("a"),
++      reply("note", "commentary"),
++      tool("b"),
++    );
++    const sample = work(timelineEntries)[0]!;
++    for (const itemType of [
++      "user_input_request",
++      "approval_request",
++      "todo_list",
++      "notification",
++      "error",
++    ] as const) {
++      const visible: TimelineEntry = {
++        id: "visible",
++        kind: "work",
++        createdAt: sample.createdAt,
++        entry: {
++          id: "visible",
++          runId,
++          createdAt: sample.createdAt,
++          tone: "info",
++          label: "visible",
++          itemType,
++        },
++      };
++      const rows = render([...timelineEntries, visible]);
++      expect(rows.some((row) => row.kind === "message" && row.message.text === "final")).toBe(true);
++      expect(
++        rows.some(
++          (row) => row.kind === "work" && row.groupedEntries.some((item) => item.id === "visible"),
++        ),
++        itemType,
++      ).toBe(true);
++    }
++  });
++  it("keeps steers independent and does not infer links from equal timestamps", () => {
++    const [before, after] = entries(tool("before"), tool("after"));
++    const createdAt = before!.createdAt;
++    const steer: TimelineEntry = {
++      kind: "message",
++      id: "steer",
++      createdAt,
++      message: {
++        id: MessageId.make("steer"),
++        createdAt,
++        updatedAt: createdAt,
++        inputIntent: "steer",
++        role: "user",
++        text: "Continue",
++        runId,
++        streaming: false,
++      },
++    };
++    const rows = render([before!, steer, after!], expanded);
++    expect(rows.filter((row) => row.kind === "turn-fold")).toMatchObject([
++      { runId, expanded: true, activity: { live: false, commands: 1 } },
++      { runId: runId + ":steer:steer", expanded: false, activity: { live: true, commands: 1 } },
++    ]);
++    expect(activityBranches(work([before!, after!])).size).toBe(0);
++  });
++  it("honors visibility and counts each file once, even across multiple reads and edits", () => {
++    const timelineEntries = entries(
++      ...["x", "y"].map((id) => ({
++        ...base(id, runId, 1),
++        type: "dynamic_tool" as const,
++        toolName: "read",
++        input: { path: "src/app.ts" },
++      })),
++      { ...base("z", runId, 2), type: "file_change", fileName: "src/app.ts" },
++      tool("cmd"),
++    );
++    expect(render(timelineEntries)[0]).toMatchObject({
++      activity: { files: 1, tools: 0, commands: 1 },
++    });
++    for (const mode of ["zen", "hideSuccessful", "hideAll"] as const)
++      expect(
++        render(timelineEntries, { toolCallVisibility: mode }).some(
++          (row) => row.kind === "turn-fold" && row.activity,
++        ),
++      ).toBe(false);
++  });
++  it("keeps nested failures and orphans reachable and preserves original order", () => {
++    const tools = work(
++      entries(
++        parent,
++        tool("child", "parent"),
++        tool("bad", "child", true),
++        tool("orphan", "missing"),
++        tool("sibling", "parent"),
++      ),
++    );
++    const branches = activityBranches(tools);
++    expect(branches.get(tools[0]!.id)).toMatchObject({ children: 2, failed: 1 });
++    expect(activityRows(tools, new Set([tools[0]!.id]), false)).toEqual([tools[0], tools[3]]);
++    expect(activityRows(tools, new Set(), true)).toEqual(tools.slice(0, 3));
++    expect(branches.has(tools[3]!.id)).toBe(false);
++    expect(activityBranches([tools[0]!, { ...tools[1]!, runId: RunId.make("other") }]).size).toBe(
++      0,
++    );
++    expect(activityDuration(tools[0]!)).toBeNull();
++  });
++  it("shortens known commands without interpreting scripts or changing the original", () => {
++    expect(activityCommandLabel("pnpm exec vitest run apps/web/src/main.test.ts")).toBe(
++      "vitest · src/main.test.ts",
++    );
++    expect(activityCommandLabel("ls /nix/store/hash/lib/bin")).toBe("ls …/lib/bin");
++    expect(activityCommandLabel("ls /nix/store/hash/lib/bin && pwd")).toBe(
++      "ls /nix/store/hash/lib/bin && pwd",
++    );
++  });
++  it("keeps a thousand tools in one virtualized group with the latest status", () => {
++    const timelineEntries = entries(
++      parent,
++      ...Array.from({ length: 1000 }, (_, index) => tool("cmd-" + index, "parent", index === 999)),
++    );
++    const rows = render(timelineEntries, expanded);
++    expect(rows).toHaveLength(2);
++    expect(rows[0]).toMatchObject({ activity: { commands: 1000, failures: 1 } });
++    expect(rows[1]).toMatchObject({ kind: "work", isExpandedToolGroup: true });
++    expect(rows[1]?.kind === "work" && rows[1].groupedEntries.length).toBe(1001);
++  });
++});
+diff --git a/apps/web/src/components/chat/turnActivity.ts b/apps/web/src/components/chat/turnActivity.ts
+new file mode 100644
+--- /dev/null
++++ b/apps/web/src/components/chat/turnActivity.ts
+@@ -0,0 +1,22 @@
++import { activitySummary as summarizeWork } from "@t3tools/client-runtime/work-log/turn-activity";
++import type { TimelineEntry, WorkLogEntry } from "../../session-logic";
++
++export * from "@t3tools/client-runtime/work-log/turn-activity";
++
++// Web renders subagents as standalone events instead of work entries.
++export function activitySummary(entries: readonly TimelineEntry[], live: boolean) {
++  const work: WorkLogEntry[] = [];
++  let agents = 0;
++  let failures = 0;
++  for (const entry of entries) {
++    if (entry.kind === "work") work.push(entry.entry);
++    if (entry.kind === "event" && entry.projectedItem.item.type === "subagent") {
++      agents++;
++      if (entry.projectedItem.item.status === "failed") failures++;
++    }
++  }
++  const summary = summarizeWork(work, live);
++  summary.agents += agents;
++  summary.failures += failures;
++  return summary;
++}

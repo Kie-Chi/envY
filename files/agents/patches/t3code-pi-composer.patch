@@ -1,0 +1,2901 @@
+diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
+--- a/apps/web/src/components/ChatView.tsx
++++ b/apps/web/src/components/ChatView.tsx
+@@ -432,7 +432,7 @@
+ import { useDraftEnvironmentRouting } from "./chat/useDraftEnvironmentRouting";
+ import { branchMismatchBannerItem, extensionStatusBannerItems } from "./chat/ThreadActivityBanners";
+ import type { PiQueueControlHandle } from "./chat/QueueMessageList";
+-import { QueueMessageControl, QueueMessagePauseAction } from "./chat/QueueMessageControl";
++import { QueueMessageControl } from "./chat/QueueMessageControl";
+ import { ThreadNow, ThreadSyncStatus } from "./chat/ThreadNow";
+ import { threadRuntimeIsActive, type ThreadStructure } from "@t3tools/client-runtime/state/shell";
+ import { useDelayedStatus } from "../hooks/useDelayedStatus";
+@@ -2935,6 +2935,7 @@
+   );
+   const threadHandoffBannerItem = useThreadHandoffBannerItem(activeThreadShell);
+   const extensionStatuses = deriveProviderExtensionStatuses(serverProjection);
++  const piQueueMessages = extensionStatuses.find(status => status.key === "queue")?.queueMessages;
+   const piContext = extensionStatuses.find(status => status.key === "envy-freehand")?.piContext;
+   const unorderedComposerBannerItems = (() => {
+     const handoffItems = threadHandoffBannerItem === null ? [] : [threadHandoffBannerItem];
+@@ -2987,25 +2988,12 @@
+           ]
+         : [];
+     const limitRecoveryItems = limitRecoveryBanner === null ? [] : [limitRecoveryBanner];
+-    const piQueueMessages = extensionStatuses.find(status => status.key === "queue")?.queueMessages;
+     const extensionStatusItems = extensionStatusBannerItems(
+       extensionStatuses,
+       isServerThread && activeThreadId !== null && serverThread?.activeProviderThreadId && piQueueMessages ? (
+         <QueueMessageControl
+           key={activeThreadId + ":" + serverThread.activeProviderThreadId}
+           ref={piQueueControlRef}
+-          queue={piQueueMessages}
+-          options={{
+-            environmentId,
+-            threadId: activeThreadId,
+-            providerThreadId: serverThread.activeProviderThreadId,
+-            enabled: canOperateThread,
+-          }}
+-        />
+-      ) : undefined,
+-      isServerThread && activeThreadId !== null && serverThread?.activeProviderThreadId && piQueueMessages ? (
+-        <QueueMessagePauseAction
+-          key={activeThreadId + ":" + serverThread.activeProviderThreadId + ":pause"}
+           queue={piQueueMessages}
+           options={{
+             environmentId,
+@@ -3340,9 +3328,8 @@
+     activeThread,
+     piQueueAvailable: activeProviderThread?.driver === "pi",
+     piProviderThreadId: activeProviderThread?.id ?? null,
+-    piQueueMessages:
+-      deriveProviderExtensionStatuses(serverProjection).find((status) => status.key === "queue")
+-        ?.queueMessages ?? null,
++    piQueueMessages: piQueueMessages ?? null,
++    piQueueControlRef,
+     activeThreadKey,
+     activeThreadBranch,
+     activeProject,
+@@ -4152,6 +4139,7 @@
+                                                 : projectCloneSendBlockReason))
+                                 }
+                                 isPreparingWorktree={isPreparingWorktree && !sendQueuesBehindSetup}
++                                piQueueMessages={piQueueMessages}
+                                 bannerItems={
+                                   isDraftHeroState || composerBannerItems.length === 0
+                                     ? EMPTY_COMPOSER_BANNER_ITEMS
+diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/components/chat/ChatComposer.tsx
+--- a/apps/web/src/components/chat/ChatComposer.tsx
++++ b/apps/web/src/components/chat/ChatComposer.tsx
+@@ -35,6 +35,7 @@
+   ChatFileAttachment,
+   EnvironmentId,
+   ModelSelection,
++  OrchestrationV2QueueMessages,
+   ProjectId,
+   PreviewAnnotationPayload,
+   ThreadContextRecord,
+@@ -238,6 +239,7 @@
+ import { CollapsedComposerStopAction, ComposerPrimaryActions } from "./ComposerPrimaryActions";
+ import { ComposerFooterPrimaryActions } from "./ComposerFooterControls";
+ import { ComposerPendingUserInputPanel } from "./ComposerPendingUserInputPanel";
++import { hasCompleteQueueId } from "./piQueueCommands";
+ import { resolveComposerMenuActiveItemId } from "./composerMenuHighlight";
+ import { buildPullRequestReferenceContext } from "../pullRequest/pullRequestDetail.logic";
+ import { getComposerPromptInjectionState, getComposerReasoningStep } from "./composerProviderState";
+@@ -443,6 +445,7 @@
+   isPreparingWorktree: boolean;
+   canSteer: boolean;
+   bannerItems: readonly ComposerBannerStackItem[];
++  piQueueMessages?: OrchestrationV2QueueMessages | undefined;
+   resumeCompactionTokens: number | null;
+   keepFullHistory: boolean;
+   onToggleKeepFullHistory: () => void;
+@@ -1144,16 +1147,25 @@
+     const value = isLiteralPendingAnswer ? (activePendingProgress?.customAnswer ?? prompt) : prompt;
+     return collapseExpandedComposerCursor(value, value.length, isLiteralPendingAnswer);
+   });
++  const piQueueEnabled =
++    selectedProvider === "pi" && multipleModelSelections === null &&
++    pendingUserInputs.length === 0 && !activePendingProgress && !isEditingQueuedMessage &&
++    (props.piQueueMessages !== undefined || selectedProviderSlashCommands.some(command => command.name === "queue"));
+   const {
+-    trigger: composerTrigger,
++    trigger: activeTrigger,
+     setTrigger: setComposerTrigger,
+     followCaret: followComposerCaret,
+     resolveTrigger: resolveComposerTrigger,
+     dismissTrigger: dismissComposerTrigger,
+     resetTrigger: resetComposerTrigger,
+   } = useComposerTriggerState(() =>
+-    isLiteralPendingAnswer ? null : detectComposerTrigger(prompt, prompt.length),
++    isLiteralPendingAnswer ? null : detectComposerTrigger(prompt, prompt.length, piQueueEnabled),
+   );
++  const composerTrigger =
++    activeTrigger?.kind === "pi-queue" &&
++    (!piQueueEnabled || hasCompleteQueueId(activeTrigger.query, props.piQueueMessages))
++      ? null
++      : activeTrigger;
+   const [composerHighlightedItemId, setComposerHighlightedItemId] = useState<string | null>(null);
+   const composerSuggestionId = useId();
+   const composerSuggestionListId = `${composerSuggestionId}-${encodeURIComponent(draftId ?? activeThreadId ?? "new")}-suggestions`;
+@@ -1287,6 +1299,7 @@
+     emptyState: composerMenuEmptyState,
+   } = useComposerMenuItems({
+     composerTrigger,
++    piQueueMessages: props.piQueueMessages,
+     environmentId,
+     linkedEnvironments,
+     gitCwd,
+@@ -1360,7 +1373,7 @@
+     setComposerDraftPrompt(composerDraftTarget, nextPrompt);
+     const nextCursor = collapseExpandedComposerCursor(nextPrompt, nextPrompt.length);
+     setComposerCursor(nextCursor);
+-    setComposerTrigger(detectComposerTrigger(nextPrompt, nextPrompt.length));
++    setComposerTrigger(detectComposerTrigger(nextPrompt, nextPrompt.length, piQueueEnabled));
+     scheduleComposerFocus();
+   };
+   const editPromptFromTraitsStable = useStableCallback(editPromptFromTraits);
+@@ -1660,7 +1673,7 @@
+     if (typeof nextCustomAnswer !== "string") {
+       if (lastSyncedPendingInputRef.current !== null) {
+         promptRef.current = prompt;
+-        const { cursor, trigger } = composerStateAtPromptEnd(prompt);
++        const { cursor, trigger } = composerStateAtPromptEnd(prompt, false, piQueueEnabled);
+         setComposerCursor(cursor);
+         resetComposerTrigger(trigger);
+       }
+@@ -1690,6 +1703,7 @@
+     resetComposerTrigger(trigger);
+     setComposerHighlightedItemId(null);
+   }, [
++    piQueueEnabled,
+     activePendingProgress?.customAnswer,
+     activePendingProgress?.activeQuestion?.id,
+     isLiteralPendingAnswer,
+@@ -1711,6 +1725,7 @@
+     const { cursor, trigger } = composerStateAtPromptEnd(
+       typeof pendingAnswer === "string" ? pendingAnswer : prompt,
+       isLiteralPendingAnswer,
++      piQueueEnabled,
+     );
+     setComposerCursor(cursor);
+     resetComposerTrigger(trigger);
+@@ -1795,7 +1810,7 @@
+     refreshWorkspaceSnapshotOnTyping();
+     const trigger = cursorAdjacentToMention
+       ? null
+-      : detectComposerTrigger(nextPrompt, expandedCursor);
++      : detectComposerTrigger(nextPrompt, expandedCursor, piQueueEnabled);
+     const updateTrigger = textChanged ? setComposerTrigger : followComposerCaret;
+     if (activePendingProgress?.activeQuestion && pendingUserInputs.length > 0) {
+       if (activePendingProgress.activeQuestion.allowCustomAnswer === false) return;
+@@ -2006,7 +2021,7 @@
+     }
+     setComposerCursor(nextCursor);
+     setComposerTrigger(
+-      isLiteralPendingAnswer ? null : detectComposerTrigger(next.text, nextExpandedCursor),
++      isLiteralPendingAnswer ? null : detectComposerTrigger(next.text, nextExpandedCursor, piQueueEnabled),
+     );
+     if (options?.focusEditorAfterReplace !== false) {
+       window.requestAnimationFrame(() => {
+@@ -2142,9 +2157,9 @@
+     const snapshot = readComposerSnapshot();
+     return {
+       snapshot,
+-      trigger: isLiteralPendingAnswer
++      trigger: isLiteralPendingAnswer || (activeTrigger?.kind === "pi-queue" && !composerTrigger)
+         ? null
+-        : resolveComposerTrigger(detectComposerTrigger(snapshot.value, snapshot.expandedCursor)),
++        : resolveComposerTrigger(detectComposerTrigger(snapshot.value, snapshot.expandedCursor, piQueueEnabled)),
+     };
+   };
+ 
+@@ -2157,6 +2172,15 @@
+     });
+     const { snapshot, trigger } = resolveActiveComposerTrigger();
+     if (!trigger) return;
++    if (item.type === "pi-queue" || trigger.kind === "pi-queue") {
++      if (item.type !== "pi-queue" || trigger.kind !== "pi-queue" ||
++          trigger.query !== composerTrigger?.query || !composerMenuItems.some(option => option.id === item.id)) return;
++      const applied = applyPromptReplacement(trigger.rangeStart, trigger.rangeEnd, item.replacement, {
++        expectedText: trigger.query,
++      });
++      if (applied) setComposerHighlightedItemId(null);
++      return;
++    }
+     if (item.type === "path") {
+       if (!isPathSuggestionCurrent(item.searchTarget, trigger, environmentId, gitCwd)) return;
+       const replacement = `${serializeComposerFileLink(item.path)} `;
+@@ -3685,6 +3709,7 @@
+             ? detectComposerTrigger(
+                 promptForState,
+                 expandCollapsedComposerCursor(promptForState, cursor),
++                piQueueEnabled,
+               )
+             : null,
+         );
+@@ -3728,7 +3753,7 @@
+         if (!inserted) return;
+         promptRef.current = insertion.prompt;
+         setComposerCursor(nextCollapsedCursor);
+-        setComposerTrigger(detectComposerTrigger(insertion.prompt, insertion.cursor));
++        setComposerTrigger(detectComposerTrigger(insertion.prompt, insertion.cursor, piQueueEnabled));
+         window.requestAnimationFrame(() => {
+           composerEditorRef.current?.focusAt(nextCollapsedCursor);
+         });
+@@ -3810,6 +3835,7 @@
+       environmentId,
+       primaryEnvironmentId,
+       isLiteralPendingAnswer,
++      piQueueEnabled,
+       pendingUserInputs.length,
+       projectSelectionRequired,
+       speechInput.freezesEditor,
+diff --git a/apps/web/src/components/chat/ComposerBannerStack.tsx b/apps/web/src/components/chat/ComposerBannerStack.tsx
+--- a/apps/web/src/components/chat/ComposerBannerStack.tsx
++++ b/apps/web/src/components/chat/ComposerBannerStack.tsx
+@@ -1,6 +1,6 @@
+ import { useGT } from "gt-react";
+ import { InfoIcon } from "lucide-react";
+-import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
++import { useLayoutEffect, useRef, useState, type ReactElement, type ReactNode } from "react";
+ 
+ import { Button } from "../ui/button";
+ import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
+@@ -13,18 +13,22 @@
+  */
+ export type ComposerBannerGroup = "environment" | "attention";
+ 
+-export interface ComposerBannerStackItem {
++export type ComposerBannerStackItem = {
+   readonly id: string;
+   readonly variant: ComposerBannerVariant;
+   readonly group?: ComposerBannerGroup;
+-  readonly icon: ReactNode;
+-  readonly title: ReactNode;
+   readonly description?: ReactNode;
+-  readonly children?: ReactNode;
+-  readonly actions?: ReactNode;
+-  readonly dismissLabel?: string;
+-  readonly onDismiss?: () => void;
+-}
++} & (
++  | { readonly content: ReactElement }
++  | {
++      readonly icon: ReactNode;
++      readonly title: ReactNode;
++      readonly children?: ReactNode;
++      readonly actions?: ReactNode;
++      readonly dismissLabel?: string;
++      readonly onDismiss?: () => void;
++    }
++);
+ 
+ const GROUPS = ["environment", "attention"] as const;
+ 
+@@ -181,47 +185,55 @@
+       density="comfortable"
+       data-chat-composer-collapsed-controls="true"
+     >
+-      <ComposerBanner.Row layout="wrap-actions">
+-        <ComposerBanner.Icon className="h-(--composer-banner-icon-column) self-start">
+-          {item.icon}
+-        </ComposerBanner.Icon>
+-        <ComposerBanner.Content className="items-baseline whitespace-nowrap">
+-          <NoticeText
+-            detailsLabel={
+-              typeof item.title === "string"
+-                ? gt`Show full title: ${{ title: item.title }}`
+-                : gt`Show title details`
+-            }
+-            className="min-w-0 truncate font-medium leading-7 sm:leading-6"
+-          >
+-            {item.title}
+-          </NoticeText>
+-          {item.description ? (
+-            <NoticeText
+-              detailsLabel={
+-                typeof item.title === "string"
+-                  ? gt`Show details: ${{ title: item.title }}`
+-                  : gt`Show notice details`
+-              }
+-              className="w-0 min-w-0 grow truncate text-muted-foreground @max-[400px]:sr-only"
+-            >
+-              {item.description}
+-            </NoticeText>
++      {"content" in item ? (
++        item.content
++      ) : (
++        <>
++          <ComposerBanner.Row layout="wrap-actions">
++            <ComposerBanner.Icon className="h-(--composer-banner-icon-column) self-start">
++              {item.icon}
++            </ComposerBanner.Icon>
++            <ComposerBanner.Content className="items-baseline whitespace-nowrap">
++              <NoticeText
++                detailsLabel={
++                  typeof item.title === "string"
++                    ? gt`Show full title: ${{ title: item.title }}`
++                    : gt`Show title details`
++                }
++                className="min-w-0 truncate font-medium leading-7 sm:leading-6"
++              >
++                {item.title}
++              </NoticeText>
++              {item.description ? (
++                <NoticeText
++                  detailsLabel={
++                    typeof item.title === "string"
++                      ? gt`Show details: ${{ title: item.title }}`
++                      : gt`Show notice details`
++                  }
++                  className="w-0 min-w-0 grow truncate text-muted-foreground @max-[400px]:sr-only"
++                >
++                  {item.description}
++                </NoticeText>
++              ) : null}
++            </ComposerBanner.Content>
++            {item.actions || item.onDismiss ? (
++              <ComposerBanner.Actions className="min-w-14 sm:min-w-12">
++                {item.actions}
++                {item.onDismiss ? (
++                  <ComposerBanner.Dismiss
++                    aria-label={item.dismissLabel ?? gt`Dismiss warning`}
++                    onClick={item.onDismiss}
++                  />
++                ) : null}
++              </ComposerBanner.Actions>
++            ) : null}
++          </ComposerBanner.Row>
++          {item.children ? (
++            <ComposerBanner.Children>{item.children}</ComposerBanner.Children>
+           ) : null}
+-        </ComposerBanner.Content>
+-        {item.actions || item.onDismiss ? (
+-          <ComposerBanner.Actions className="min-w-14 sm:min-w-12">
+-            {item.actions}
+-            {item.onDismiss ? (
+-              <ComposerBanner.Dismiss
+-                aria-label={item.dismissLabel ?? gt`Dismiss warning`}
+-                onClick={item.onDismiss}
+-              />
+-            ) : null}
+-          </ComposerBanner.Actions>
+-        ) : null}
+-      </ComposerBanner.Row>
+-      {item.children ? <ComposerBanner.Children>{item.children}</ComposerBanner.Children> : null}
++        </>
++      )}
+     </ComposerBanner.Root>
+   );
+ }
+diff --git a/apps/web/src/components/chat/ComposerCommandMenu.tsx b/apps/web/src/components/chat/ComposerCommandMenu.tsx
+--- a/apps/web/src/components/chat/ComposerCommandMenu.tsx
++++ b/apps/web/src/components/chat/ComposerCommandMenu.tsx
+@@ -52,6 +52,13 @@
+       id: string;
+       type: "slash-command";
+       command: ComposerSlashCommand;
++      label: string;
++      description: string;
++    }
++  | {
++      id: string;
++      type: "pi-queue";
++      replacement: string;
+       label: string;
+       description: string;
+     }
+@@ -396,6 +403,7 @@
+   path: msg("Files and folders"),
+   "pull-request": msg("Pull requests"),
+   "slash-command": msg("Commands"),
++  "pi-queue": msg("Queue commands"),
+   skill: msg("Skills"),
+ };
+ 
+diff --git a/apps/web/src/components/chat/GoalTaskList.test.tsx b/apps/web/src/components/chat/GoalTaskList.test.tsx
+--- a/apps/web/src/components/chat/GoalTaskList.test.tsx
++++ b/apps/web/src/components/chat/GoalTaskList.test.tsx
+@@ -1,7 +1,7 @@
+ import type { OrchestrationV2GoalTasks } from "@t3tools/contracts";
+ import { renderToStaticMarkup } from "react-dom/server";
+ import { describe, expect, it } from "vite-plus/test";
+-import { GoalTaskList } from "./GoalTaskList";
++import { GoalTaskList, GoalPhases } from "./GoalTaskList";
+ 
+ const goal: OrchestrationV2GoalTasks = {
+   version: 1,
+@@ -23,17 +23,39 @@
+ };
+ 
+ describe("GoalTaskList", () => {
++  it("shows progress, current work and audit state in a single collapsed header", () => {
++    const html = renderToStaticMarkup(
++      <GoalTaskList goal={goal} summary="Goal: 五阶段计划 | Auditing | Phase 2/5" />,
++    );
++    expect(html).toContain('aria-expanded="false"');
++    expect(html).toContain("1/5");
++    expect(html).toContain("Auditing");
++    expect(html).toContain("验证子任务");
++    expect(html).not.toContain("检查结果");
++  });
++
++  it("does not mistake separators in a goal title for a status", () => {
++    const title = "Build | Auditing | Reason: notes";
++    const html = renderToStaticMarkup(
++      <GoalTaskList
++        goal={{ ...goal, title }}
++        summary={"Goal: " + title + " | Stalled | Phase 2/5"}
++      />,
++    );
++    expect(html).toContain(">Stalled<");
++  });
++
+   it("renders every phase and child, including stages after the current one", () => {
+-    const html = renderToStaticMarkup(<GoalTaskList goal={goal} />);
++    const html = renderToStaticMarkup(<GoalPhases goal={goal} open />);
+     for (const task of goal.tasks) expect(html).toContain(task.title);
+-    expect(html).toContain("Tasks 1/5");
++    expect(html).toContain("Goal tasks");
+     expect(html).toContain('aria-label="Complete"');
+     expect(html.match(/aria-current="step"/g)).toHaveLength(1);
+   });
+ 
+   it("keeps inferred next work distinct from a persisted current task", () => {
+     const html = renderToStaticMarkup(
+-      <GoalTaskList goal={{ ...goal, currentTaskInferred: true }} />,
++      <GoalPhases open goal={{ ...goal, currentTaskInferred: true }} />,
+     );
+     expect(html).toContain("Next");
+     expect(html).not.toContain("aria-current");
+@@ -42,7 +64,8 @@
+   it("escapes task text and keeps long or deeply nested names available", () => {
+     const title = "<script>alert(1)</script>" + "x".repeat(1000);
+     const html = renderToStaticMarkup(
+-      <GoalTaskList
++      <GoalPhases
++        open
+         goal={{ ...goal, tasks: [{ id: "edge", title, status: "skipped", depth: 64 }] }}
+       />,
+     );
+diff --git a/apps/web/src/components/chat/GoalTaskList.tsx b/apps/web/src/components/chat/GoalTaskList.tsx
+--- a/apps/web/src/components/chat/GoalTaskList.tsx
++++ b/apps/web/src/components/chat/GoalTaskList.tsx
+@@ -1,70 +1,232 @@
+ import type { OrchestrationV2GoalTasks } from "@t3tools/contracts";
+-import { CheckIcon, CircleDotIcon, CircleIcon, MinusIcon } from "lucide-react";
+-
+-export function GoalTaskList({ goal }: { readonly goal: OrchestrationV2GoalTasks }) {
+-  const currentIndex = goal.tasks.findIndex((task) => task.id === goal.currentTaskId);
+-  const phaseId = goal.tasks.slice(0, currentIndex + 1).findLast((task) => task.depth === 0)?.id;
++import {
++  CheckIcon,
++  ChevronRightIcon,
++  CircleDotIcon,
++  CircleIcon,
++  MinusIcon,
++  TargetIcon,
++} from "lucide-react";
++import { useLayoutEffect, useRef, useState } from "react";
++import { observeResize } from "~/lib/observeResize";
++import { cn } from "~/lib/utils";
++import { SharedTooltipTrigger } from "../ui/shared-tooltip";
++import { ComposerBanner } from "./ComposerBanner";
++
++type Task = OrchestrationV2GoalTasks["tasks"][number];
++const states = {
++  running: "Running",
++  idle: "Idle",
++  paused: "Paused",
++  blocked: "Blocked",
++  budget_limited: "Budget limit",
++  complete: "Complete",
++};
++
++// The status line carries audit and hold details absent from the task snapshot.
++function goalDetails(goal: OrchestrationV2GoalTasks, summary: string) {
++  const title = Array.from(goal.title);
++  const prefix =
++    "Goal: " + (title.length > 80 ? title.slice(0, 79).join("") + "…" : goal.title) + " | ";
++  const parts = summary.startsWith(prefix) ? summary.slice(prefix.length).split(" | ") : [];
++  const status = parts[0] === "Auditing" || parts[0] === "Stalled" ? parts[0] : states[goal.status];
++  const details = parts.findIndex((part) => /^(Reason|Audit): /.test(part));
++  return { status, detail: details < 0 ? null : parts.slice(details).join(" · ") };
++}
++
++export function GoalTaskList({
++  goal,
++  summary = "",
++}: {
++  readonly goal: OrchestrationV2GoalTasks;
++  readonly summary?: string;
++}) {
++  const [open, setOpen] = useState(false);
++  const current = goal.tasks.find((task) => task.id === goal.currentTaskId);
++  const heading =
++    !open && current ? (goal.currentTaskInferred ? "Next · " : "") + current.title : goal.title;
++  const headingRef = useRef<HTMLSpanElement>(null);
++  const [truncated, setTruncated] = useState(false);
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- only layout knows how much space remains after the progress and status
++  useLayoutEffect(() => {
++    const label = headingRef.current;
++    if (!label) return;
++    const measure = () => setTruncated(label.scrollWidth > label.clientWidth);
++    measure();
++    return observeResize(label, measure);
++  }, [heading]);
++  const { status, detail } = goalDetails(goal, summary);
++  const attention =
++    status === "Stalled" ||
++    goal.status === "blocked" ||
++    goal.status === "paused" ||
++    goal.status === "budget_limited";
+   return (
+-    <details open className="mt-2 min-w-0 text-sm">
+-      <summary className="cursor-pointer list-none text-muted-foreground wrap-anywhere [&::-webkit-details-marker]:hidden">
+-        Tasks {goal.completed}/{goal.total} · {goal.title}
+-      </summary>
+-      <ol
+-        aria-label="Goal tasks"
+-        className="mt-2 max-h-64 space-y-1 overflow-y-auto overscroll-contain pe-2"
++    <>
++      <SharedTooltipTrigger
++        label={heading}
++        disabled={!truncated}
++        className="max-h-[min(24rem,45dvh)] max-w-[min(32rem,calc(100vw-1.5rem))] overflow-y-auto text-start leading-relaxed"
++        render={
++          <ComposerBanner.Row
++            render={<button type="button" />}
++            aria-expanded={open}
++            onClick={() => setOpen(!open)}
++            className="pointer-coarse:min-h-10"
++          />
++        }
+       >
+-        {goal.tasks.map((task) => {
+-          const current = task.id === goal.currentTaskId || task.id === phaseId;
+-          const status =
+-            task.status === "complete"
+-              ? "Complete"
+-              : task.status === "skipped"
+-                ? "Skipped"
+-                : current
+-                  ? goal.currentTaskInferred
+-                    ? "Next"
+-                    : "Current"
+-                  : "Pending";
+-          const active = current && !goal.currentTaskInferred;
+-          const tone =
+-            task.status === "complete"
+-              ? "text-emerald-700 dark:text-emerald-400"
+-              : task.status === "skipped"
+-                ? "text-muted-foreground"
+-                : active
+-                  ? "text-violet-700 dark:text-violet-300"
+-                  : "text-amber-700 dark:text-amber-300";
+-          return (
+-            <li
+-              key={task.id}
+-              aria-current={
+-                task.id === goal.currentTaskId && !goal.currentTaskInferred ? "step" : undefined
+-              }
+-              className={`flex min-w-0 gap-2 ${tone}${current ? " font-medium" : ""}`}
+-              style={{ paddingInlineStart: Math.min(task.depth, 6) * 16 }}
+-            >
+-              <span
+-                aria-label={status}
+-                className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center"
++        <ComposerBanner.Icon>
++          <TargetIcon />
++        </ComposerBanner.Icon>
++        <ComposerBanner.Content>
++          <span className="shrink-0 font-medium">Goal</span>
++          <ComposerBanner.Count>
++            {goal.completed}/{goal.total}
++          </ComposerBanner.Count>
++          <span
++            className={cn(
++              "shrink-0",
++              attention
++                ? "text-warning-foreground"
++                : goal.status === "complete"
++                  ? "text-success-foreground"
++                  : "text-muted-foreground",
++            )}
++          >
++            {status}
++          </span>
++          <ComposerBanner.Separator />
++          <span ref={headingRef} className="min-w-0 truncate">
++            {heading}
++          </span>
++        </ComposerBanner.Content>
++        <ComposerBanner.Actions>
++          <ComposerBanner.ToggleIcon expanded={open} />
++        </ComposerBanner.Actions>
++      </SharedTooltipTrigger>
++      <ComposerBanner.Body hidden={!open} className="pe-2 pb-2">
++        {open && detail ? (
++          <p className="mb-1 text-muted-foreground wrap-anywhere">{detail}</p>
++        ) : null}
++        <GoalPhases goal={goal} open={open} />
++      </ComposerBanner.Body>
++    </>
++  );
++}
++
++export function GoalPhases({ goal, open }: { goal: OrchestrationV2GoalTasks; open: boolean }) {
++  const [overrides, setOverrides] = useState<Record<string, boolean>>({});
++  const list = useRef<HTMLOListElement>(null);
++  const phases: { root: Task; children: Task[]; active: boolean }[] = [];
++  if (open) {
++    for (const task of goal.tasks) {
++      const phase = phases.at(-1);
++      if (!phase || task.depth === 0) {
++        phases.push({ root: task, children: [], active: task.id === goal.currentTaskId });
++      } else {
++        phase.children.push(task);
++        if (task.id === goal.currentTaskId) phase.active = true;
++      }
++    }
++  }
++  // Keep scrolling local to the task list so the conversation never jumps.
++  useLayoutEffect(() => {
++    const container = list.current;
++    const row = container?.querySelector<HTMLElement>("[data-goal-current]");
++    if (!open || !container || !row) return;
++    const offset = row.getBoundingClientRect().top - container.getBoundingClientRect().top;
++    if (offset < 0 || offset + row.offsetHeight > container.clientHeight) {
++      container.scrollTop += offset - container.clientHeight / 3;
++    }
++  }, [open, goal.currentTaskId]);
++  if (!open) return null;
++  return (
++    <ol
++      ref={list}
++      aria-label="Goal tasks"
++      className="max-h-[min(16rem,25dvh)] space-y-1 overflow-y-auto overscroll-contain pe-1"
++    >
++      {phases.map(({ root, children, active }) => {
++        const expanded =
++          active ||
++          (Object.hasOwn(overrides, root.id) ? overrides[root.id] : root.status === "pending");
++        const label = <TaskLabel task={root} goal={goal} />;
++        return (
++          <li key={root.id}>
++            {children.length && !active ? (
++              <button
++                type="button"
++                aria-expanded={expanded}
++                className="flex w-full items-center gap-2 rounded-md text-start hover:bg-foreground/5 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring pointer-coarse:min-h-10"
++                onClick={() => setOverrides((values) => ({ ...values, [root.id]: !expanded }))}
+               >
+-                {task.status === "complete" ? (
+-                  <CheckIcon className="size-3.5" />
+-                ) : task.status === "skipped" ? (
+-                  <MinusIcon className="size-3.5" />
+-                ) : active ? (
+-                  <CircleDotIcon className="size-3.5" />
+-                ) : (
+-                  <CircleIcon className="size-3.5" />
+-                )}
+-              </span>
+-              <span className="min-w-0 whitespace-pre-wrap wrap-anywhere">
+-                {task.title}
+-                {current ? ` · ${status}` : ""}
+-              </span>
+-            </li>
+-          );
+-        })}
+-      </ol>
+-    </details>
++                {label}
++                <ChevronRightIcon
++                  className={cn("size-3 shrink-0 text-muted-foreground", expanded && "rotate-90")}
++                />
++              </button>
++            ) : (
++              label
++            )}
++            {expanded && children.length > 0 ? (
++              <ol className="ms-1.5 border-s ps-3">
++                {children.map((task) => (
++                  <li
++                    key={task.id}
++                    style={{ paddingInlineStart: Math.min(task.depth - 1, 4) * 12 }}
++                  >
++                    <TaskLabel task={task} goal={goal} />
++                  </li>
++                ))}
++              </ol>
++            ) : null}
++          </li>
++        );
++      })}
++    </ol>
+   );
+ }
++
++function TaskLabel({ task, goal }: { task: Task; goal: OrchestrationV2GoalTasks }) {
++  const current = task.id === goal.currentTaskId;
++  const done = task.status === "complete";
++  const skipped = task.status === "skipped";
++  const label = done
++    ? "Complete"
++    : skipped
++      ? "Skipped"
++      : current
++        ? goal.currentTaskInferred
++          ? "Next"
++          : "Current"
++        : "Pending";
++  const Icon = done
++    ? CheckIcon
++    : skipped
++      ? MinusIcon
++      : current && !goal.currentTaskInferred
++        ? CircleDotIcon
++        : CircleIcon;
++  return (
++    <span
++      data-goal-current={current || undefined}
++      aria-current={current && !goal.currentTaskInferred ? "step" : undefined}
++      className={cn(
++        "flex min-w-0 flex-1 items-start gap-2 py-0.5 leading-5",
++        current ? "font-medium text-foreground" : "text-muted-foreground",
++      )}
++    >
++      <Icon
++        aria-label={label}
++        className={cn(
++          "mt-1 size-3 shrink-0",
++          done && "text-success-foreground",
++          current && "text-primary",
++        )}
++      />
++      <span className="min-w-0 wrap-anywhere">{task.title}</span>
++      {current ? <span className="ms-auto shrink-0 text-muted-foreground">{label}</span> : null}
++    </span>
++  );
++}
+diff --git a/apps/web/src/components/chat/PiComposer.browser.test.tsx b/apps/web/src/components/chat/PiComposer.browser.test.tsx
+new file mode 100644
+--- /dev/null
++++ b/apps/web/src/components/chat/PiComposer.browser.test.tsx
+@@ -0,0 +1,596 @@
++import { createMemoryHistory } from "@tanstack/react-router";
++import {
++  ProviderDriverKind,
++  ProviderInstanceId,
++  ProviderThreadId,
++  ProviderSessionId,
++  WS_METHODS,
++  type ProviderQueueControl,
++  type ProviderQueueControlInput,
++  type OrchestrationV2ProviderThread,
++  type OrchestrationV2QueueMessages,
++  type OrchestrationV2GoalTasks,
++} from "@t3tools/contracts";
++import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
++import * as DateTime from "effect/DateTime";
++import * as Effect from "effect/Effect";
++import { expect, it, vi } from "vite-plus/test";
++import { cdp, page, userEvent } from "vite-plus/test/browser";
++import { AppRoot } from "~/AppRoot";
++import "~/components/ChatView";
++import stylesheet from "~/index.css?inline";
++import { SharedTooltipProvider } from "../ui/shared-tooltip";
++import { ComposerBannerStack } from "./ComposerBannerStack";
++import { createRef } from "react";
++import { QueueMessageList, type PiQueueControlHandle } from "./QueueMessageList";
++import { extensionStatusBannerItems } from "./ThreadActivityBanners";
++import { __setClientSettingsForTests } from "~/hooks/useSettings";
++import { getRouter } from "~/router";
++import type * as Context from "effect/Context";
++import {
++  type FakeDriver,
++  CODEX_PROVIDER,
++  ENVIRONMENT_ID,
++  answerRpc,
++  dispatchedCommands,
++  emitThreadEvent,
++  installFakeEnvironment,
++  threadWithHistory,
++} from "../../../test/fakeEnvironment";
++import { act, render } from "../../../test/render";
++
++// The socket is the only fake layer.
++vi.mock(
++  "../../../../../packages/client-runtime/src/connection/driver.ts",
++  async (importOriginal) => {
++    const [actual, { fakeDriver }, Layer] = await Promise.all([
++      importOriginal<{ readonly ConnectionDriver: Context.Key<unknown, FakeDriver> }>(),
++      import("../../../test/fakeEnvironment"),
++      import("effect/Layer"),
++    ]);
++    return { ...actual, layer: Layer.succeed(actual.ConnectionDriver, fakeDriver) };
++  },
++);
++
++const insertText = (text: string) => cdp().send("Input.insertText", { text });
++const queue: OrchestrationV2QueueMessages = {
++  version: 1,
++  paused: true,
++  total: 2,
++  activity: null,
++  plan: {
++    state: "paused",
++    revision: "v1",
++    mode: "all",
++    errorHold: false,
++    headId: "f-1",
++    editor: null,
++  },
++  items: [
++    {
++      id: "f-1",
++      text: "First message",
++      imageCount: 0,
++      paused: false,
++      dispatchHead: true,
++      truncated: false,
++    },
++    { id: "f-2", text: "Second message", imageCount: 1, paused: false, truncated: false },
++  ],
++};
++const goal: OrchestrationV2GoalTasks = {
++  version: 1,
++  goalId: "g-1",
++  completed: 1,
++  total: 3,
++  title: "Realistic plan",
++  status: "blocked",
++  currentTaskId: "verify",
++  currentTaskInferred: false,
++  tasks: [
++    { id: "first", title: "First phase", status: "complete", depth: 0 },
++    { id: "one", title: "Previous task", status: "complete", depth: 1 },
++    { id: "second", title: "Second phase", status: "pending", depth: 0 },
++    { id: "verify", title: "Verify changes", status: "pending", depth: 1 },
++    { id: "third", title: "Later phase", status: "pending", depth: 0 },
++  ],
++};
++const summary = "Goal: Realistic plan | Blocked | Reason: Waiting for feedback | Audit: pending";
++
++function installStyles() {
++  const style = document.createElement("style");
++  style.textContent = stylesheet;
++  document.head.append(style);
++  return { [Symbol.dispose]: () => style.remove() };
++}
++
++it("completes Pi queue arguments, lists and edits without dispatching a turn", async () => {
++  using _style = installStyles();
++  await page.viewport(1280, 850);
++  const at = DateTime.makeUnsafe("2026-03-17T19:12:28.000Z");
++  const instanceId = ProviderInstanceId.make("pi");
++  const driver = ProviderDriverKind.make("pi");
++  const history = threadWithHistory("pi-queue-composer", 1, { instanceId, model: "gpt-5.4" });
++  const providerSessionId = ProviderSessionId.make("pi-session");
++  const providerThread: OrchestrationV2ProviderThread = {
++    id: ProviderThreadId.make("pi-thread"),
++    driver,
++    providerInstanceId: instanceId,
++    providerSessionId,
++    appThreadId: history.id,
++    ownerNodeId: null,
++    nativeThreadRef: null,
++    nativeConversationHeadRef: null,
++    status: "idle",
++    firstRunOrdinal: 1,
++    lastRunOrdinal: 1,
++    handoffIds: [],
++    forkedFrom: null,
++    pendingBackgroundTasks: [],
++    contextUsage: null,
++    nativeMetadata: null,
++    goal: null,
++    createdAt: at,
++    updatedAt: at,
++  };
++  const thread = { ...history, providerThreads: [providerThread] };
++  using _environment = installFakeEnvironment([thread], {
++    acceptCommands: true,
++    settings: { providerInstances: { pi: { driver: "pi", enabled: true, config: {} } } },
++    providers: [
++      {
++        ...CODEX_PROVIDER,
++        instanceId,
++        driver,
++        slashCommands: [{ name: "queue" }, { name: "queue-control" }],
++      },
++    ],
++  });
++  const controls: (typeof ProviderQueueControlInput.Type)["control"][] = [];
++  using _rpc = answerRpc(
++    WS_METHODS.providerQueueControl,
++    (input: typeof ProviderQueueControlInput.Type) => {
++      controls.push(input.control);
++      return Effect.void;
++    },
++  );
++  __setClientSettingsForTests({
++    ...DEFAULT_CLIENT_SETTINGS,
++    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
++  });
++  const router = getRouter(
++    createMemoryHistory({ initialEntries: ["/" + ENVIRONMENT_ID + "/" + thread.id] }),
++  );
++  await router.load();
++  await using screen = await render(<AppRoot router={router} />, { router: false });
++  await expect.element(page.getByText("Answer 0 for " + thread.id + ".")).toBeVisible();
++  const update = (snapshot: OrchestrationV2QueueMessages) =>
++    act(() =>
++      emitThreadEvent(thread.id, {
++        type: "provider-session.attached",
++        payload: {
++          id: providerSessionId,
++          driver,
++          providerInstanceId: instanceId,
++          status: "ready",
++          cwd: "/workspace",
++          model: "gpt-5.4",
++          createdAt: at,
++          updatedAt: at,
++          lastError: null,
++          capabilities: {
++            runtimePolicy: { enforcement: "client-boundary" },
++            sessions: {
++              supportsMultipleProviderThreadsPerSession: false,
++              supportsModelSwitchInSession: true,
++              supportsProviderSwitchingViaHandoff: true,
++              supportsRuntimeModeSwitchInSession: false,
++              pendingRequestsSurviveRestart: false,
++            },
++            threads: {
++              canCreateEmptyThread: true,
++              canReadThreadSnapshot: true,
++              canRollbackThread: true,
++              canForkThread: true,
++              canForkFromTurn: true,
++              canForkFromSubagentThread: false,
++              exposesNativeThreadId: true,
++            },
++            turns: {
++              exposesNativeTurnId: false,
++              emitsTurnStarted: true,
++              emitsTurnCompleted: true,
++              supportsInterrupt: true,
++              supportsNativeResume: false,
++              supportsActiveSteering: true,
++              supportsSteeringByInterruptRestart: false,
++              supportsQueuedMessages: true,
++              terminalStatusQuality: "strong",
++            },
++            streaming: {
++              streamsAssistantText: true,
++              streamsReasoning: true,
++              streamsToolOutput: true,
++              streamsPlanText: false,
++              emitsMessageCompleted: true,
++            },
++            tools: {
++              exposesToolItemIds: true,
++              emitsToolStarted: true,
++              emitsToolCompleted: true,
++              emitsToolOutput: true,
++              supportsMcpTools: true,
++              supportsDynamicToolCallbacks: false,
++            },
++            approvals: {
++              supportsCommandApproval: true,
++              supportsFileReadApproval: false,
++              supportsFileChangeApproval: true,
++              supportsApplyPatchApproval: false,
++              approvalsHaveNativeRequestIds: true,
++              approvalCallbacksAreLiveOnly: true,
++              approvalsCanOriginateFromSubagents: false,
++            },
++            planning: {
++              emitsPlanUpdated: false,
++              emitsTodoList: false,
++              emitsProposedPlan: false,
++              supportsStructuredQuestions: true,
++              planDeltasHaveItemIds: false,
++            },
++            subagents: {
++              supportsSubagents: true,
++              exposesSubagentThreadIds: false,
++              emitsSubagentLifecycle: true,
++              canWaitForSubagents: false,
++              canCloseSubagents: false,
++              canForkSubagentThread: false,
++            },
++            context: {
++              acceptsSystemContext: false,
++              acceptsDeveloperContext: false,
++              acceptsSyntheticUserContext: true,
++              canGenerateSummaries: false,
++              canConsumeHandoffSummaries: true,
++              supportsDeltaHandoff: true,
++              supportsFullThreadHandoff: true,
++              maxRecommendedHandoffChars: null,
++            },
++            checkpointing: {
++              appCanCheckpointFilesystem: true,
++              supportsNestedCheckpointScopes: false,
++              providerCanRollbackConversation: true,
++              providerRollbackReturnsSnapshot: true,
++              providerCanReadConversationSnapshot: true,
++            },
++            identity: {
++              nativeThreadIds: "strong",
++              nativeTurnIds: "weak",
++              nativeItemIds: "strong",
++              nativeRequestIds: "strong",
++            },
++          },
++          extensionStatuses: [
++            { key: "goal", text: summary, goalTasks: goal },
++            { key: "queue", text: "Queue: 2 pending", queueMessages: snapshot },
++          ],
++        },
++      }),
++    );
++  await update(queue);
++  const header = screen.getByRole("button", { name: /Queue.*First message/ });
++  await expect.element(header).toBeVisible();
++  const editor = page.getByTestId("composer-editor");
++  await userEvent.click(editor);
++  await insertText("/que");
++  await expect.element(page.getByRole("option", { name: /^\/queue/ })).toBeVisible();
++  await expect
++    .element(page.getByRole("option", { name: /^\/queue-control/ }))
++    .not.toBeInTheDocument();
++  await userEvent.keyboard("{Tab}");
++  await expect.element(page.getByRole("option", { name: /^add/ })).toBeVisible();
++  await insertText("ad");
++  await userEvent.keyboard("{Tab}");
++  await expect.element(editor).toHaveTextContent("/queue add");
++  await insertText("test");
++  await expect.element(editor).toHaveTextContent("/queue add test");
++  await userEvent.keyboard("{Enter}");
++  await vi.waitFor(() =>
++    expect(controls).toEqual([{ action: "add", text: "test", revision: "v1" }]),
++  );
++  await vi.waitFor(() => expect(editor.element().textContent).toBe(""));
++  await insertText("/queue list");
++  await userEvent.keyboard("{Enter}");
++  await expect
++    .element(screen.getByRole("list", { name: "Queued follow-up messages" }))
++    .toBeVisible();
++  await insertText("/queue remove ");
++  await expect.element(page.getByRole("option", { name: /f-2.*Second message/ })).toBeVisible();
++  await userEvent.keyboard("{Escape}");
++  await expect.element(page.getByRole("option", { name: /f-2/ })).not.toBeInTheDocument();
++  await userEvent.keyboard("{ControlOrMeta>}a{/ControlOrMeta}");
++  await insertText("/queue edit f-1");
++  await expect.element(editor).toHaveTextContent("/queue edit f-1");
++  await expect.element(page.getByText("No matching queued message.")).not.toBeInTheDocument();
++  await userEvent.keyboard("{ControlOrMeta>}a{/ControlOrMeta}");
++  await insertText("/queue edit ");
++  await page.getByRole("option", { name: /f-2.*Second message/ }).click();
++  await expect.element(editor).toHaveTextContent("/queue edit f-2");
++  expect(controls).toHaveLength(1);
++  await userEvent.keyboard("{Enter}");
++  await vi.waitFor(() =>
++    expect(controls[1]).toMatchObject({ action: "begin-edit", id: "f-2", revision: "v1" }),
++  );
++  await update({
++    ...queue,
++    plan: {
++      ...queue.plan!,
++      state: "editing",
++      revision: "v2",
++      editor: { owner: controls[1]!.owner!, id: "f-2", text: "Second message" },
++    },
++  });
++  const draft = screen.getByRole("textbox", { name: "Edit queued follow-up" });
++  await expect.element(draft).toHaveValue("Second message");
++  await draft.fill("Edited");
++  await update({
++    ...queue,
++    items: [queue.items[0]!],
++    plan: { ...queue.plan!, revision: "expired" },
++  });
++  await expect.element(draft).toHaveValue("Edited");
++  await update({ ...queue, plan: { ...queue.plan!, revision: "expired" } });
++  await expect.element(draft).toHaveValue("Edited");
++  await screen.getByRole("button", { name: "Reopen" }).click();
++  await vi.waitFor(() =>
++    expect(controls[2]).toMatchObject({ action: "begin-edit", id: "f-2", revision: "expired" }),
++  );
++  expect(controls[2]!.owner).not.toBe(controls[1]!.owner);
++  await update({
++    ...queue,
++    plan: {
++      ...queue.plan!,
++      state: "editing",
++      revision: "reopened",
++      editor: { owner: controls[2]!.owner!, id: "f-2", text: "Second message" },
++    },
++  });
++  await expect.element(draft).toHaveValue("Edited");
++  await screen.getByRole("button", { name: "Save", exact: true }).click();
++  await vi.waitFor(() =>
++    expect(controls[3]).toMatchObject({
++      action: "save-edit",
++      id: "f-2",
++      owner: controls[2]!.owner,
++      text: "Edited",
++      revision: "reopened",
++    }),
++  );
++  await update({ ...queue, plan: { ...queue.plan!, revision: "v3" } });
++  await userEvent.click(editor);
++  await insertText("/queue clear");
++  await userEvent.keyboard("{Enter}");
++  await page.getByRole("button", { name: "Cancel", exact: true }).click();
++  await expect.element(editor).toHaveTextContent("/queue clear");
++  expect(controls).toHaveLength(4);
++  await userEvent.click(editor);
++  await userEvent.keyboard("{Enter}");
++  await expect.element(page.getByText(/Clear all queued follow-ups/)).toBeVisible();
++  await update({ ...queue, plan: { ...queue.plan!, revision: "v4" } });
++  await page.getByRole("button", { name: "Confirm", exact: true }).click();
++  await vi.waitFor(() => expect(controls[4]).toEqual({ action: "clear", revision: "v3" }));
++  await vi.waitFor(() => expect(editor.element().textContent).toBe(""));
++  await screen.getByRole("button", { name: /Queue.*Paused/ }).click();
++  await userEvent.click(editor);
++  await insertText("/queue");
++  await expect.element(page.getByRole("option", { name: /^\/queue/ })).toBeVisible();
++  await userEvent.keyboard("{Enter}");
++  await expect
++    .element(screen.getByRole("list", { name: "Queued follow-up messages" }))
++    .toBeVisible();
++  expect(dispatchedCommands().filter((command) => command.type === "message.dispatch")).toEqual([]);
++}, 20000);
++
++it("edits one queued row in place, grows with the draft and keeps keyboard controls", async () => {
++  using _style = installStyles();
++  await page.viewport(360, 780);
++  const onControl = vi.fn(async (_control: ProviderQueueControl) => {});
++  const ref = createRef<PiQueueControlHandle>();
++  const items = Array.from({ length: 12 }, (_, index) => ({
++    ...queue.items[1]!,
++    id: "f-" + index,
++    text: "Follow-up " + index,
++  }));
++  const last = items.at(-1)!;
++  const banner = (editor: NonNullable<typeof queue.plan>["editor"]) => (
++    <QueueMessageList
++      ref={ref}
++      queue={{ ...queue, items, total: items.length, plan: { ...queue.plan!, editor } }}
++      onControl={onControl}
++    />
++  );
++  await using screen = await render(banner(null));
++  for (const save of [false, true]) {
++    await act(async () => {
++      await ref.current!.edit(last.id);
++    });
++    const owner = onControl.mock.lastCall![0].owner!;
++    await screen.rerender(banner({ owner, id: last.id, text: last.text }));
++    const draft = screen.getByRole("textbox", { name: "Edit queued follow-up" });
++    await expect.element(draft).toHaveFocus();
++    const row = screen.container.querySelector('[data-queue-id="f-11"]')!;
++    expect(row.contains(draft.element())).toBe(true);
++    expect(row.querySelector("[aria-expanded]")).toBeNull();
++    expect(row.textContent).toContain("1 image attachment");
++    const oneLine = draft.element().clientHeight;
++    expect(oneLine).toBeLessThan(40);
++    await draft.fill("first\nsecond\nthird");
++    expect(draft.element().clientHeight).toBeGreaterThan(oneLine);
++    await draft.fill("line\n".repeat(120));
++    expect(draft.element().scrollHeight).toBeGreaterThan(draft.element().clientHeight);
++    const list = screen.getByRole("list", { name: "Queued follow-up messages" }).element();
++    await vi.waitFor(() =>
++      expect(row.getBoundingClientRect().bottom).toBeLessThanOrEqual(
++        list.getBoundingClientRect().bottom + 1,
++      ),
++    );
++    expect(list.scrollWidth).toBeLessThanOrEqual(list.clientWidth + 1);
++    await draft.fill("Updated");
++    await userEvent.keyboard(save ? "{ControlOrMeta>}{Enter}{/ControlOrMeta}" : "{Escape}");
++    await vi.waitFor(() =>
++      expect(onControl).toHaveBeenLastCalledWith({
++        action: save ? "save-edit" : "cancel-edit",
++        id: last.id,
++        owner,
++        revision: "v1",
++        ...(save ? { text: "Updated" } : {}),
++      }),
++    );
++    await screen.rerender(banner(null));
++    await expect.element(draft).not.toBeInTheDocument();
++  }
++  expect(onControl).toHaveBeenCalledTimes(4);
++});
++
++it("shows only clipped Goal headings in the shared tooltip without growing the row", async () => {
++  using _style = installStyles();
++  await page.viewport(360, 780);
++  const title = "Review the storage CLI and Rust TUI for consistent behavior and reports";
++  const task = "Compare the saved configuration with the active device settings";
++  const banner = (heading: string) => (
++    <SharedTooltipProvider>
++      <ComposerBannerStack
++        detached
++        items={extensionStatusBannerItems([
++          {
++            key: "goal",
++            text: summary,
++            goalTasks: {
++              ...goal,
++              title: heading,
++              tasks: goal.tasks.map((item) =>
++                item.id === goal.currentTaskId ? { ...item, title: task } : item,
++              ),
++            },
++          },
++        ])}
++      />
++    </SharedTooltipProvider>
++  );
++  await using screen = await render(banner(title));
++  const toggle = screen.getByRole("button", { name: /^Goal/ });
++  const tooltip = () => document.querySelector('[data-slot="tooltip-popup"]');
++  const height = toggle.element().getBoundingClientRect().height;
++  await userEvent.keyboard("{Tab}");
++  await expect.element(toggle).toHaveFocus();
++  await vi.waitFor(() => expect(tooltip()?.textContent).toBe(task));
++  await toggle.click();
++  await expect.element(toggle).toHaveAttribute("aria-expanded", "true");
++  const label = toggle.getByText(title).element();
++  expect(label.scrollWidth).toBeGreaterThan(label.clientWidth);
++  expect(getComputedStyle(label).textOverflow).toBe("ellipsis");
++  expect(toggle.element().getBoundingClientRect().height).toBe(height);
++  await userEvent.unhover(toggle);
++  await userEvent.hover(toggle);
++  await vi.waitFor(() => expect(tooltip()?.textContent).toBe(title));
++  expect(tooltip()!.getBoundingClientRect().width).toBeLessThan(window.innerWidth);
++  await page.viewport(1200, 780);
++  await vi.waitFor(() => expect(tooltip()).toBeNull());
++  expect(label.scrollWidth).toBe(label.clientWidth);
++  await page.viewport(360, 780);
++  await userEvent.unhover(toggle);
++  await userEvent.hover(toggle);
++  await vi.waitFor(() => expect(tooltip()?.textContent).toBe(title));
++  await screen.rerender(banner("Short"));
++  await expect.element(toggle.getByText("Short")).toBeVisible();
++  await vi.waitFor(() => expect(tooltip()).toBeNull());
++});
++
++it("keeps the current task visible, remembers phases and exposes queue actions at phone width", async () => {
++  using _style = installStyles();
++  await page.viewport(360, 780);
++  const onControl = vi.fn(async () => {});
++  const longText = "x".repeat(180);
++  const banner = (snapshot: OrchestrationV2QueueMessages) => (
++    <div style={{ width: 328 }}>
++      <ComposerBannerStack
++        detached
++        items={extensionStatusBannerItems(
++          [
++            {
++              key: "goal",
++              text: summary.replace("Realistic plan", "Plan " + longText.slice(0, 74) + "…"),
++              goalTasks: {
++                ...goal,
++                title: "Plan " + longText,
++                tasks: [
++                  ...goal.tasks.slice(0, 3),
++                  ...Array.from({ length: 18 }, (_, index) => ({
++                    id: "task-" + index,
++                    title: "Task " + index,
++                    status: "complete" as const,
++                    depth: 1,
++                  })),
++                  ...goal.tasks.slice(3),
++                ],
++              },
++            },
++            { key: "queue", text: "Queue: 2 pending", queueMessages: snapshot },
++          ],
++          <QueueMessageList queue={snapshot} onControl={onControl} />,
++        )}
++      />
++    </div>
++  );
++  await using screen = await render(banner(queue));
++  const goalButton = screen.getByRole("button", { name: /^Goal/ });
++  await expect.element(goalButton.getByText("Verify changes")).toBeVisible();
++  await goalButton.click();
++  await expect
++    .element(screen.getByText(/Reason: Waiting for feedback.*Audit: pending/))
++    .toBeVisible();
++  const tasks = screen.getByRole("list", { name: "Goal tasks" });
++  const current = screen.getByText("Verify changes");
++  await expect.element(current).toBeVisible();
++  expect(current.element().getBoundingClientRect().bottom).toBeLessThanOrEqual(
++    tasks.element().getBoundingClientRect().bottom + 1,
++  );
++  const previous = screen.getByText("Previous task");
++  await expect.element(previous).not.toBeInTheDocument();
++  await screen.getByRole("button", { name: /First phase/ }).click();
++  await expect.element(previous).toBeVisible();
++  await goalButton.click();
++  await expect.element(tasks).not.toBeInTheDocument();
++  await goalButton.click();
++  await expect.element(previous).toBeInTheDocument();
++  const queueButton = screen.getByRole("button", { name: /^Queue/ });
++  await expect.element(queueButton).toHaveAttribute("aria-expanded", "false");
++  await screen.getByRole("button", { name: "Resume queue" }).click();
++  expect(onControl).toHaveBeenCalledWith({ action: "pause", paused: false, revision: "v1" });
++  await screen.rerender(
++    banner({
++      ...queue,
++      paused: false,
++      items: [{ ...queue.items[0]!, text: longText }, queue.items[1]!],
++      plan: { ...queue.plan!, state: "after-run", revision: "v2" },
++    }),
++  );
++  await expect.element(screen.getByRole("button", { name: "Pause queue" })).toBeVisible();
++  await queueButton.click();
++  const messages = screen.getByRole("list", { name: "Queued follow-up messages" });
++  await expect.element(messages).toBeVisible();
++  await screen.getByText(longText, { exact: true }).click();
++  for (const element of [goalButton, tasks, queueButton, messages]) {
++    const node = element.element();
++    expect(node.scrollWidth).toBeLessThanOrEqual(node.clientWidth + 1);
++    expect(node.getBoundingClientRect().right).toBeLessThanOrEqual(window.innerWidth);
++  }
++  await screen.getByRole("button", { name: "Actions for queued message 2" }).click();
++  await page.getByRole("menuitem", { name: "Move up" }).click();
++  expect(onControl).toHaveBeenLastCalledWith({
++    action: "move",
++    id: "f-2",
++    direction: -1,
++    revision: "v2",
++  });
++});
+diff --git a/apps/web/src/components/chat/QueueMessageControl.tsx b/apps/web/src/components/chat/QueueMessageControl.tsx
+--- a/apps/web/src/components/chat/QueueMessageControl.tsx
++++ b/apps/web/src/components/chat/QueueMessageControl.tsx
+@@ -1,7 +1,14 @@
+-import type { EnvironmentId, OrchestrationV2QueueMessages, ProviderThreadId, ThreadId } from "@t3tools/contracts";
+-import { isAtomCommandInterrupted, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+-import { PauseIcon, PlayIcon } from "lucide-react";
+-import { useState, type Ref } from "react";
++import type {
++  EnvironmentId,
++  OrchestrationV2QueueMessages,
++  ProviderThreadId,
++  ThreadId,
++} from "@t3tools/contracts";
++import {
++  isAtomCommandInterrupted,
++  squashAtomCommandFailure,
++} from "@t3tools/client-runtime/state/runtime";
++import type { Ref } from "react";
+ import { threadEnvironment } from "../../state/threads";
+ import { useAtomCommand } from "../../state/use-atom-command";
+ import { QueueMessageList, type PiQueueControlHandle } from "./QueueMessageList";
+@@ -13,53 +20,44 @@
+   enabled: boolean;
+ }
+ 
+-export function QueueMessageControl({ queue, options, ref }: { queue: OrchestrationV2QueueMessages; options: QueueMessageControlOptions; ref?: Ref<PiQueueControlHandle> | undefined }) {
++export function QueueMessageControl({
++  queue,
++  options,
++  ref,
++}: {
++  queue: OrchestrationV2QueueMessages;
++  options: QueueMessageControlOptions;
++  ref?: Ref<PiQueueControlHandle> | undefined;
++}) {
+   const controlQueue = useAtomCommand(threadEnvironment.controlProviderQueue);
+-  return <QueueMessageList queue={queue} ref={ref} onControl={options.enabled ? async control => {
+-    const result = await controlQueue({ environmentId: options.environmentId, input: { threadId: options.threadId, providerThreadId: options.providerThreadId, control } });
+-    if (result._tag === "Failure") {
+-      if (isAtomCommandInterrupted(result)) throw new Error("Queue operation interrupted. Check the delivery plan before retrying.");
+-      const error = squashAtomCommandFailure(result);
+-      throw error instanceof Error ? error : new Error("Could not change the delivery plan.");
+-    }
+-  } : undefined} />;
++  return (
++    <QueueMessageList
++      queue={queue}
++      ref={ref}
++      onControl={
++        options.enabled
++          ? async (control) => {
++              const result = await controlQueue({
++                environmentId: options.environmentId,
++                input: {
++                  threadId: options.threadId,
++                  providerThreadId: options.providerThreadId,
++                  control,
++                },
++              });
++              if (result._tag === "Failure") {
++                if (isAtomCommandInterrupted(result))
++                  throw new Error(
++                    "Queue operation interrupted. Check the delivery plan before retrying.",
++                  );
++                const error = squashAtomCommandFailure(result);
++                throw error instanceof Error
++                  ? error
++                  : new Error("Could not change the delivery plan.");
++              }
++            }
++          : undefined
++      }
++    />
++  );
+ }
+-
+-export function QueueMessagePauseAction({ queue, options }: { queue: OrchestrationV2QueueMessages; options: QueueMessageControlOptions }) {
+-  const controlQueue = useAtomCommand(threadEnvironment.controlProviderQueue);
+-  const [busy, setBusy] = useState(false);
+-  const [error, setError] = useState<string | null>(null);
+-  const paused = queue.paused;
+-  const disabled = !options.enabled || queue.plan === undefined || queue.plan.editor !== null || busy;
+-  const onClick = async () => {
+-    if (disabled || !queue.plan) return;
+-    setBusy(true);
+-    setError(null);
+-    let failure: Error | null = null;
+-    try {
+-      const result = await controlQueue({
+-        environmentId: options.environmentId,
+-        input: {
+-          threadId: options.threadId,
+-          providerThreadId: options.providerThreadId,
+-          control: { action: "pause", paused: !paused, revision: queue.plan.revision },
+-        },
+-      });
+-      if (result._tag === "Failure") {
+-        if (isAtomCommandInterrupted(result)) {
+-          failure = new Error("Queue operation interrupted.");
+-        } else {
+-          const cause = squashAtomCommandFailure(result);
+-          failure = cause instanceof Error ? cause : new Error("Could not change the delivery plan.");
+-        }
+-      }
+-    } catch (cause) {
+-      failure = cause instanceof Error ? cause : new Error("Could not change the delivery plan.");
+-    }
+-    setBusy(false);
+-    if (failure) setError(failure.message);
+-  };
+-  return <button type="button" disabled={disabled} title={error ?? undefined} aria-label={paused ? "Resume queue" : "Pause queue"} onClick={() => void onClick()} className="inline-flex min-h-6 items-center gap-1 rounded px-1.5 text-xs text-muted-foreground hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50">
+-    {paused ? <PlayIcon className="size-3" /> : <PauseIcon className="size-3" />}{paused ? "Resume queue" : "Pause queue"}
+-  </button>;
+-}
+diff --git a/apps/web/src/components/chat/QueueMessageList.test.tsx b/apps/web/src/components/chat/QueueMessageList.test.tsx
+--- a/apps/web/src/components/chat/QueueMessageList.test.tsx
++++ b/apps/web/src/components/chat/QueueMessageList.test.tsx
+@@ -1,7 +1,8 @@
+ import type { OrchestrationV2QueueMessages, OrchestrationV2GoalTasks } from "@t3tools/contracts";
+ import { renderToStaticMarkup } from "react-dom/server";
+ import { describe, expect, it } from "vite-plus/test";
+-import { QueueMessageList } from "./QueueMessageList";
++import { QueueMessageList, QueueRows } from "./QueueMessageList";
++import type { ComposerBannerStackItem } from "./ComposerBannerStack";
+ import { extensionStatusBannerItems } from "./ThreadActivityBanners";
+ 
+ const queue: OrchestrationV2QueueMessages = {
+@@ -32,9 +33,45 @@
+   tasks: [{ id: "task", title: "Goal task", status: "pending", depth: 0 }],
+ };
+ 
++function rows(queue: OrchestrationV2QueueMessages) {
++  return renderToStaticMarkup(
++    <QueueRows
++      queue={queue}
++      locked
++      canControl={false}
++      editingId={undefined}
++      beginEdit={async () => false}
++      perform={async () => false}
++    />,
++  );
++}
++
+ describe("QueueMessageList", () => {
++  it("previews the dispatch head and keeps pause controls outside the collapsed body", () => {
++    const html = renderToStaticMarkup(
++      <QueueMessageList
++        queue={{
++          ...queue,
++          items: [queue.items[0]!, { ...queue.items[1]!, dispatchHead: true }],
++          plan: {
++            revision: "v1",
++            headId: "follow-up-3",
++            mode: "all",
++            state: "paused",
++            editor: null,
++            errorHold: false,
++          },
++        }}
++        onControl={async () => {}}
++      />,
++    );
++    expect(html).toContain('aria-expanded="false"');
++    expect(html).toContain("Resume queue");
++    expect(html).toContain("Then verify");
++    expect(html).not.toContain("先验证");
++  });
+   it("preserves follow-up order, multiline content, held rows and attachment counts", () => {
+-    const html = renderToStaticMarkup(<QueueMessageList queue={queue} />);
++    const html = rows(queue);
+     expect(html).toContain("Queued follow-up messages");
+     expect(html).toContain("先验证\n保留第二行");
+     expect(html.indexOf("follow-up-1")).toBeLessThan(html.indexOf("follow-up-3"));
+@@ -44,15 +81,11 @@
+   });
+ 
+   it("escapes message content and exposes long-message and large-queue limits", () => {
+-    const html = renderToStaticMarkup(
+-      <QueueMessageList
+-        queue={{
+-          ...queue,
+-          total: 3,
+-          items: [{ ...queue.items[0]!, text: "<script>" + "x".repeat(4000), truncated: true }],
+-        }}
+-      />,
+-    );
++    const html = rows({
++      ...queue,
++      total: 3,
++      items: [{ ...queue.items[0]!, text: "<script>" + "x".repeat(4000), truncated: true }],
++    });
+     expect(html).not.toContain("<script>");
+     expect(html).toContain("&lt;script&gt;");
+     expect(html).toContain("x".repeat(4000));
+@@ -62,13 +95,21 @@
+   });
+ 
+   it("renders image-only messages without exposing attachment data", () => {
+-    const html = renderToStaticMarkup(
+-      <QueueMessageList queue={{ ...queue, items: [{ ...queue.items[1]!, text: "" }] }} />,
+-    );
++    const html = rows({ ...queue, items: [{ ...queue.items[1]!, text: "" }] });
+     expect(html).toContain("Image only message");
+     expect(html).toContain("2 image attachments");
+   });
+ });
++
++function renderItems(items: ComposerBannerStackItem[]) {
++  return renderToStaticMarkup(
++    <>
++      {items.map((item) => (
++        <div key={item.id}>{"content" in item ? item.content : item.title}</div>
++      ))}
++    </>,
++  );
++}
+ 
+ describe("Pi extension banners", () => {
+   it("separates Goal, Queue and other statuses with aligned structured bodies", () => {
+@@ -78,20 +119,19 @@
+       { key: "custom", text: "Other status" },
+     ]);
+     expect(items.map((item) => item.id)).toEqual(["pi-goal", "pi-queue", "pi-extension-status"]);
+-    expect(renderToStaticMarkup(<>{items[0]!.title}</>)).not.toContain("Queue mobile preview");
+-    expect(renderToStaticMarkup(<>{items[1]!.title}</>)).toContain("Delivery plan · 2 follow-ups · Paused");
+-    expect(renderToStaticMarkup(<>{items[2]!.title}</>)).toContain("Other status");
+-    for (const item of items.slice(0, 2)) {
+-      const html = renderToStaticMarkup(<>{item.children}</>);
+-      expect(html).toContain("ps-8 sm:ps-7");
+-      expect(html).toContain("pe-2 pb-2");
+-    }
++    const html = renderItems(items);
++    expect(html).not.toContain("Queue mobile preview");
++    expect(html).toContain("Goal title");
++    expect(html).toContain("Paused");
++    expect(html).toContain("先验证 保留第二行");
++    expect(html).toContain("Other status");
++    expect(html.match(/aria-expanded="false"/g)).toHaveLength(2);
+   });
+ 
+   it("supports summary-only extensions and removes emptied queues", () => {
+     const legacy = extensionStatusBannerItems([{ key: "queue", text: "Queue: 1 pending" }]);
+     expect(legacy.map((item) => item.id)).toEqual(["pi-extension-status"]);
+-    expect(renderToStaticMarkup(<>{legacy[0]!.title}</>)).toContain("Queue: 1 pending");
++    expect(renderItems(legacy)).toContain("Queue: 1 pending");
+     expect(extensionStatusBannerItems([])).toEqual([]);
+     expect(
+       extensionStatusBannerItems([{ key: "goal", text: "Goal", goalTasks: goal }]).map(
+diff --git a/apps/web/src/components/chat/QueueMessageList.tsx b/apps/web/src/components/chat/QueueMessageList.tsx
+--- a/apps/web/src/components/chat/QueueMessageList.tsx
++++ b/apps/web/src/components/chat/QueueMessageList.tsx
+@@ -1,11 +1,38 @@
+ import type { OrchestrationV2QueueMessages, ProviderQueueControl } from "@t3tools/contracts";
+-import { ArrowDownIcon, ArrowRightIcon, ArrowUpIcon, Clock3Icon, EllipsisIcon, PauseIcon, PencilIcon, PlayIcon, Trash2Icon } from "lucide-react";
+-import { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
++import {
++  ArrowDownIcon,
++  ArrowRightIcon,
++  ArrowUpIcon,
++  Clock3Icon,
++  EllipsisIcon,
++  ListOrderedIcon,
++  PauseIcon,
++  PencilIcon,
++  PlayIcon,
++  Trash2Icon,
++} from "lucide-react";
++import {
++  useEffect,
++  useImperativeHandle,
++  useLayoutEffect,
++  useRef,
++  useState,
++  type ReactElement,
++  type Ref,
++} from "react";
++import { observeResize } from "~/lib/observeResize";
++import { textDirection } from "~/textDirection";
+ import { Button } from "../ui/button";
+ import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
+-import { randomUUID } from "~/lib/utils";
++import { cn, randomUUID } from "~/lib/utils";
++import { ComposerBanner } from "./ComposerBanner";
++import { queuePreview } from "./piQueueCommands";
+ 
+-export interface PiQueueControlHandle { editLatest: (repeat: boolean) => boolean; }
++export interface PiQueueControlHandle {
++  show: () => void;
++  edit: (id?: string) => Promise<boolean>;
++  editLatest: (repeat: boolean) => boolean;
++}
+ type Action = Omit<ProviderQueueControl, "revision">;
+ type Editor = { id: string; owner: string; text: string };
+ 
+@@ -23,14 +50,17 @@
+   return labels[queue.plan.state];
+ }
+ 
+-export function QueueMessageList({ queue, onControl, ref }: {
++export function QueueMessageList({
++  queue,
++  onControl,
++  ref,
++}: {
+   readonly queue: OrchestrationV2QueueMessages;
+   readonly onControl?: ((control: ProviderQueueControl) => Promise<void>) | undefined;
+   readonly ref?: Ref<PiQueueControlHandle> | undefined;
+ }) {
+-  const [owner, setOwner] = useState(randomUUID);
+-  const [showAll, setShowAll] = useState(false);
+-  const [expandedId, setExpandedId] = useState<string | null>(null);
++  const [owner, setOwner] = useState("");
++  const [open, setOpen] = useState(false);
+   const [busy, setBusy] = useState(false);
+   const [error, setError] = useState<string | null>(null);
+   const [draft, setDraft] = useState<Editor | null>(null);
+@@ -45,88 +75,386 @@
+     setBusy(true);
+     setError(null);
+     let succeeded = false;
+-    try { await onControl({ ...action, revision: queue.plan.revision }); succeeded = true; }
+-    catch (cause) { setError(cause instanceof Error ? cause.message : "Could not change the delivery plan."); }
++    try {
++      await onControl({ ...action, revision: queue.plan.revision });
++      succeeded = true;
++    } catch (cause) {
++      setError(cause instanceof Error ? cause.message : "Could not change the delivery plan.");
++    }
+     setBusy(false);
+     return succeeded;
+   };
+-  const beginEdit = (id: string) => {
++  const beginEdit = (id?: string, reopen = false) => {
++    setOpen(true);
++    const selected = id ?? queue.items.at(-1)?.id;
++    if (busy || !canControl || remoteEditor || (draft && !reopen)) {
++      setError("Editing is unavailable. Check the queue and finish any active edit.");
++      return Promise.resolve(false);
++    }
++    if (!selected || !queue.items.some((item) => item.id === selected)) {
++      setError("This follow-up is no longer in the preview.");
++      return Promise.resolve(false);
++    }
++    if (id === undefined && queue.total > queue.items.length) {
++      setError("The last follow-up is outside this preview. Choose a visible message.");
++      return Promise.resolve(false);
++    }
+     const editOwner = randomUUID();
+     setOwner(editOwner);
+     setDismissedEditor(null);
+-    setDraft(current => current?.id === id ? { ...current, owner: editOwner } : current);
+-    void perform({ action: "begin-edit", id, owner: editOwner });
++    setDraft((current) => (current?.id === selected ? { ...current, owner: editOwner } : current));
++    return perform({ action: "begin-edit", id: selected, owner: editOwner });
+   };
+   useImperativeHandle(ref, () => ({
++    show: () => setOpen(true),
++    edit: beginEdit,
+     editLatest: (repeat) => {
+-      const last = queue.items.at(-1);
+-      if (!canControl || !last) return false;
+-      if (locked) return true;
+-      if (queue.total > queue.items.length) {
+-        setError("The newest message is outside this preview. Choose a visible message from its menu.");
+-        return true;
+-      }
+-      if (!repeat) beginEdit(last.id);
++      if (!canControl || !queue.items.length) return false;
++      if (!locked && !repeat) void beginEdit();
+       return true;
+     },
+   }));
+   const closeEdit = async (save: boolean) => {
+     if (!draft) return false;
+-    if (!ownsEdit && !save) { setDismissedEditor(draft.id); setDraft(null); return true; }
+-    if (await perform({ action: save ? "save-edit" : "cancel-edit", id: draft.id, owner, ...(save ? { text: draft.text } : {}) })) {
+-      setDismissedEditor(draft.id); setDraft(null);
++    if (!ownsEdit && !save) {
++      setDismissedEditor(draft.id);
++      setDraft(null);
++      return true;
++    }
++    if (
++      await perform({
++        action: save ? "save-edit" : "cancel-edit",
++        id: draft.id,
++        owner,
++        ...(save ? { text: draft.text } : {}),
++      })
++    ) {
++      setDismissedEditor(draft.id);
++      setDraft(null);
+       return true;
+     }
+     return false;
+   };
+-  const rows = showAll ? queue.items : queue.items.slice(0, 3);
++  const head =
++    queue.items.find((item) => item.dispatchHead || item.id === queue.plan?.headId) ??
++    queue.items[0];
++  const state = queue.plan?.state;
++  const holdLabel = {
++    paused: "Paused",
++    "row-paused": "Held",
++    editing: "Editing",
++    control: "Waiting",
++    "steer-first": "Steer first",
++    ready: null,
++    "after-run": null,
++  }[state ?? (queue.paused ? "paused" : "ready")];
++  const blocked = holdLabel !== null && state !== "steer-first";
++  const status = queuePlanLabel(queue);
++  const togglePause = queue.paused ? "Resume queue" : "Pause queue";
++  const expanded = open || draft !== null;
+   return (
+-    <section aria-label="Pi delivery plan" className="min-w-0 text-sm">
+-      <ol aria-label="Queued follow-up messages" className="max-h-48 divide-y divide-border/50 overflow-y-auto overscroll-contain pe-1">
+-        {rows.map((item, index) => {
+-          const held = item.paused || item.held || (queue.paused && item.dispatchHead);
+-          const label = item.paused ? "Held" : item.held ? "Held while editing" : item.dispatchHead ? queue.paused ? "Queue paused" : "Next to send" : "Pending";
+-          const detailLabel = item.paused || item.held || (item.dispatchHead && !queue.paused) ? label : null;
+-          return <li key={item.id} data-queue-id={item.id} data-queue-head={item.dispatchHead || undefined} className="group/queue-row flex min-w-0 items-start gap-2 py-1">
+-            <span aria-label={label} className={"mt-0.5 flex size-4 shrink-0 items-center justify-center " + (held ? "text-amber-600 dark:text-amber-400" : item.dispatchHead ? "text-primary" : "text-muted-foreground/60")}>
+-              {held ? <PauseIcon className="size-3.5" /> : item.dispatchHead ? <ArrowRightIcon className="size-3.5" /> : <Clock3Icon className="size-3.5" />}
++    <section aria-label="Delivery plan" className="min-w-0">
++      <div className="flex items-center gap-1">
++        <ComposerBanner.Row
++          render={<button type="button" disabled={draft !== null} />}
++          className="flex-1 pointer-coarse:min-h-10"
++          aria-expanded={expanded}
++          onClick={() => setOpen(!open)}
++        >
++          <ComposerBanner.Icon>
++            <ListOrderedIcon />
++          </ComposerBanner.Icon>
++          <ComposerBanner.Content>
++            <span className="shrink-0 font-medium">Queue</span>
++            <ComposerBanner.Count>{queue.total}</ComposerBanner.Count>
++            {!expanded && holdLabel ? (
++              <span
++                title={status}
++                className={cn(
++                  "max-w-[45%] shrink-0 truncate",
++                  blocked ? "text-warning-foreground" : "text-muted-foreground",
++                )}
++              >
++                {holdLabel}
++              </span>
++            ) : null}
++            <ComposerBanner.Separator />
++            <span
++              className={cn(
++                expanded ? "wrap-anywhere" : "truncate",
++                expanded && blocked ? "text-warning-foreground" : "text-muted-foreground",
++              )}
++              title={status}
++            >
++              {!expanded && head ? queuePreview(head) : status}
+             </span>
+-            <div className="min-w-0 flex-1">
+-              <button type="button" aria-expanded={expandedId === item.id} onClick={() => setExpandedId(expandedId === item.id ? null : item.id)} className="block w-full rounded text-start focus-visible:outline-2 focus-visible:outline-ring">
+-                <span className={"whitespace-pre-wrap wrap-anywhere text-[13px] leading-5 " + (expandedId === item.id ? "block" : "line-clamp-2")}>{item.text || (item.imageCount > 0 ? "(Image only message)" : "(No text)")}</span>
+-              </button>
+-              {detailLabel || item.imageCount > 0 || item.truncated ? <div className="mt-0.5 text-[11px] leading-4 text-muted-foreground wrap-anywhere">
+-                {detailLabel ? <span className="me-2">{detailLabel}</span> : null}
+-                {item.imageCount > 0 ? <span>{item.imageCount} image {item.imageCount === 1 ? "attachment" : "attachments"}</span> : null}
+-                {item.truncated ? <span className="ms-1">Message preview truncated. Open Edit for the full text.</span> : null}
+-              </div> : null}
+-            </div>
+-            {canControl ? <Menu><MenuTrigger disabled={locked} aria-label={"Actions for queued message " + (index + 1)} className="flex size-6 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-40"><EllipsisIcon className="size-4" /></MenuTrigger>
+-              <MenuPopup align="end" side="top">
+-                <p className="px-2 py-1 font-mono text-[10px] text-muted-foreground">{item.id}</p>
+-                <MenuItem onClick={() => beginEdit(item.id)}><PencilIcon />Edit message</MenuItem>
+-                <MenuItem onClick={() => void perform({ action: "row-pause", id: item.id, paused: !item.paused })}>{item.paused ? <PlayIcon /> : <PauseIcon />}{item.paused ? "Resume message" : "Hold message"}</MenuItem>
+-                <MenuItem disabled={index === 0} onClick={() => void perform({ action: "move", id: item.id, direction: -1 })}><ArrowUpIcon />Move up</MenuItem>
+-                <MenuItem disabled={index === queue.total - 1} onClick={() => void perform({ action: "move", id: item.id, direction: 1 })}><ArrowDownIcon />Move down</MenuItem>
+-                <MenuItem variant="destructive" onClick={() => void perform({ action: "remove", id: item.id })}><Trash2Icon />Remove message</MenuItem>
+-              </MenuPopup>
+-            </Menu> : null}
+-          </li>;
+-        })}
+-      </ol>
+-      {queue.items.length > 3 ? <button type="button" onClick={() => setShowAll(!showAll)} className="mt-1 rounded text-xs text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring">{showAll ? "Show fewer messages" : "Show " + (queue.items.length - 3) + " more messages"}</button> : null}
+-      {queue.total > queue.items.length ? <p className="mt-1 text-xs text-muted-foreground">{queue.total - queue.items.length} more queued messages. Use /queue list to view all.</p> : null}
+-      {draft ? <QueueEditor key={draft.id} draft={draft} enabled={ownsEdit} busy={busy} onChange={text => setDraft({ ...draft, text })} onClose={closeEdit} onReopen={() => beginEdit(draft.id)} onControl={onControl} revision={queue.plan?.revision ?? ""} /> : remoteEditor ? <p className="mt-2 text-xs text-muted-foreground">A message is being edited in another view.</p> : null}
+-      {error ? <p role="alert" className="mt-2 text-xs text-destructive-foreground wrap-anywhere">{error}</p> : null}
++          </ComposerBanner.Content>
++          <ComposerBanner.Actions>
++            <ComposerBanner.ToggleIcon expanded={expanded} />
++          </ComposerBanner.Actions>
++        </ComposerBanner.Row>
++        {canControl ? (
++          <Button
++            type="button"
++            variant="ghost-muted"
++            size="icon-xs"
++            className="shrink-0 pointer-coarse:size-10"
++            title={togglePause}
++            aria-label={togglePause}
++            disabled={locked}
++            onClick={() => void perform({ action: "pause", paused: !queue.paused })}
++          >
++            {queue.paused ? <PlayIcon /> : <PauseIcon />}
++          </Button>
++        ) : null}
++      </div>
++      {expanded ? (
++        <ComposerBanner.Body className="pe-2 pb-2">
++          <QueueRows
++            queue={queue}
++            canControl={canControl}
++            locked={locked}
++            editingId={draft?.id}
++            beginEdit={beginEdit}
++            perform={perform}
++            editor={
++              draft ? (
++                <QueueEditor
++                  draft={draft}
++                  imageCount={queue.items.find((item) => item.id === draft.id)?.imageCount ?? 0}
++                  enabled={ownsEdit}
++                  busy={busy}
++                  onChange={(text) => setDraft({ ...draft, text })}
++                  onClose={closeEdit}
++                  onReopen={() => void beginEdit(draft.id, true)}
++                  onControl={onControl}
++                  revision={queue.plan?.revision ?? ""}
++                />
++              ) : null
++            }
++          />
++          {!draft && remoteEditor ? (
++            <p className="mt-2 text-xs text-muted-foreground">
++              A message is being edited in another view.
++            </p>
++          ) : null}
++        </ComposerBanner.Body>
++      ) : null}
++      {error ? (
++        <p role="alert" className="mt-2 text-xs text-destructive-foreground wrap-anywhere">
++          {error}
++        </p>
++      ) : null}
+     </section>
+   );
+ }
+ 
+-function QueueEditor({ draft, enabled, busy, onChange, onClose, onReopen, onControl, revision }: {
+-  draft: Editor; enabled: boolean; busy: boolean; onChange: (text: string) => void;
+-  onClose: (save: boolean) => Promise<boolean>; onReopen: () => void;
+-  onControl: ((control: ProviderQueueControl) => Promise<void>) | undefined; revision: string;
++export function QueueRows({
++  queue,
++  canControl,
++  locked,
++  editingId,
++  editor,
++  beginEdit,
++  perform,
++}: {
++  queue: OrchestrationV2QueueMessages;
++  canControl: boolean;
++  locked: boolean;
++  editingId: string | undefined;
++  editor?: ReactElement | null;
++  beginEdit: (id: string) => Promise<boolean>;
++  perform: (action: Action) => Promise<boolean>;
+ }) {
++  const [expandedId, setExpandedId] = useState<string | null>(null);
++  // Keep the same keyed row and edit session if a refreshed preview drops the draft.
++  const rows =
++    editingId && !queue.items.some((item) => item.id === editingId)
++      ? [...queue.items, null]
++      : queue.items;
++  return (
++    <>
++      <ol
++        aria-label="Queued follow-up messages"
++        className="max-h-[min(14rem,24dvh)] space-y-1 overflow-y-auto overscroll-contain pe-1"
++      >
++        {rows.map((item, index) => {
++          if (!item || item.id === editingId) {
++            return (
++              <li
++                key={editingId}
++                data-queue-id={editingId}
++                data-queue-head={item?.dispatchHead || undefined}
++                aria-current="true"
++              >
++                {editor}
++              </li>
++            );
++          }
++          const held = item.paused || item.held || (queue.paused && item.dispatchHead);
++          const label = item.paused
++            ? "Held"
++            : item.held
++              ? "Held while editing"
++              : item.dispatchHead
++                ? queue.paused
++                  ? "Queue paused"
++                  : "Next to send"
++                : "Pending";
++          const detailLabel =
++            item.paused || item.held || (item.dispatchHead && !queue.paused) ? label : null;
++          return (
++            <li
++              key={item.id}
++              data-queue-id={item.id}
++              data-queue-head={item.dispatchHead || undefined}
++              className="flex min-w-0 items-start gap-2 rounded-2xl border border-dashed border-muted-foreground/40 py-1.5 ps-2 pe-1"
++            >
++              <span
++                aria-label={label}
++                className={
++                  "mt-0.5 flex size-4 shrink-0 items-center justify-center " +
++                  (held
++                    ? "text-warning-foreground"
++                    : item.dispatchHead
++                      ? "text-primary"
++                      : "text-muted-foreground/60")
++                }
++              >
++                {held ? (
++                  <PauseIcon className="size-3.5" />
++                ) : item.dispatchHead ? (
++                  <ArrowRightIcon className="size-3.5" />
++                ) : (
++                  <Clock3Icon className="size-3.5" />
++                )}
++              </span>
++              <div className="min-w-0 flex-1">
++                <button
++                  type="button"
++                  aria-expanded={expandedId === item.id}
++                  onClick={() => setExpandedId(expandedId === item.id ? null : item.id)}
++                  className="block w-full rounded text-start focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:min-h-10"
++                >
++                  <span
++                    className={
++                      "whitespace-pre-wrap wrap-anywhere text-[13px] leading-5 " +
++                      (expandedId === item.id ? "block" : "line-clamp-2")
++                    }
++                  >
++                    {item.text || (item.imageCount > 0 ? "(Image only message)" : "(No text)")}
++                  </span>
++                </button>
++                <div className="mt-0.5 text-[11px] leading-4 text-muted-foreground wrap-anywhere">
++                  <span className="me-2 select-text font-mono">{item.id}</span>
++                  {detailLabel ? <span className="me-2">{detailLabel}</span> : null}
++                  {item.imageCount > 0 ? (
++                    <span>
++                      {item.imageCount} image {item.imageCount === 1 ? "attachment" : "attachments"}
++                    </span>
++                  ) : null}
++                  {item.truncated ? (
++                    <span className="ms-1">
++                      Message preview truncated.{canControl ? " Open Edit for the full text." : ""}
++                    </span>
++                  ) : null}
++                </div>
++              </div>
++              {canControl ? (
++                <Menu>
++                  <MenuTrigger
++                    disabled={locked}
++                    aria-label={"Actions for queued message " + (index + 1)}
++                    className="flex size-6 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-40 pointer-coarse:size-10"
++                  >
++                    <EllipsisIcon className="size-4" />
++                  </MenuTrigger>
++                  <MenuPopup align="end" side="top">
++                    <MenuItem onClick={() => void beginEdit(item.id)}>
++                      <PencilIcon />
++                      Edit message
++                    </MenuItem>
++                    <MenuItem
++                      onClick={() =>
++                        void perform({ action: "row-pause", id: item.id, paused: !item.paused })
++                      }
++                    >
++                      {item.paused ? <PlayIcon /> : <PauseIcon />}
++                      {item.paused ? "Resume message" : "Hold message"}
++                    </MenuItem>
++                    <MenuItem
++                      disabled={index === 0}
++                      onClick={() => void perform({ action: "move", id: item.id, direction: -1 })}
++                    >
++                      <ArrowUpIcon />
++                      Move up
++                    </MenuItem>
++                    <MenuItem
++                      disabled={index === queue.total - 1}
++                      onClick={() => void perform({ action: "move", id: item.id, direction: 1 })}
++                    >
++                      <ArrowDownIcon />
++                      Move down
++                    </MenuItem>
++                    <MenuItem
++                      variant="destructive"
++                      onClick={() => void perform({ action: "remove", id: item.id })}
++                    >
++                      <Trash2Icon />
++                      Remove message
++                    </MenuItem>
++                  </MenuPopup>
++                </Menu>
++              ) : null}
++            </li>
++          );
++        })}
++      </ol>
++      {queue.total > queue.items.length ? (
++        <p className="mt-1 text-xs text-muted-foreground">
++          {queue.total - queue.items.length} more queued messages outside this preview.
++        </p>
++      ) : null}
++    </>
++  );
++}
++
++function QueueEditor({
++  draft,
++  imageCount,
++  enabled,
++  busy,
++  onChange,
++  onClose,
++  onReopen,
++  onControl,
++  revision,
++}: {
++  draft: Editor;
++  imageCount: number;
++  enabled: boolean;
++  busy: boolean;
++  onChange: (text: string) => void;
++  onClose: (save: boolean) => Promise<boolean>;
++  onReopen: () => void;
++  onControl: ((control: ProviderQueueControl) => Promise<void>) | undefined;
++  revision: string;
++}) {
++  const editorRef = useRef<HTMLDivElement>(null);
++  useLayoutEffect(() => {
++    const editor = editorRef.current;
++    const list = editor?.closest("ol");
++    if (!editor || !list) return;
++    const reveal = () => {
++      if (!editor.contains(document.activeElement)) return;
++      const row = editor.getBoundingClientRect();
++      const bounds = list.getBoundingClientRect();
++      if (row.top < bounds.top) list.scrollTop += row.top - bounds.top;
++      else if (row.bottom > bounds.bottom) list.scrollTop += row.bottom - bounds.bottom;
++    };
++    reveal();
++    return observeResize([editor, list], reveal);
++  }, []);
+   const live = useRef(false);
+   const closing = useRef(false);
+   const control = useRef(onControl);
+@@ -138,31 +466,99 @@
+   // The extension holds the same Pi edit session; renew it while this editor is mounted.
+   useEffect(() => {
+     live.current = true;
+-    const send = (action: "renew-edit" | "cancel-edit") => control.current?.({ action, id: draft.id, owner: draft.owner, revision: latestRevision.current }).catch(() => {});
+-    const timer = setInterval(() => { if (enabled) void send("renew-edit"); }, 30000);
++    const send = (action: "renew-edit" | "cancel-edit") =>
++      control
++        .current?.({ action, id: draft.id, owner: draft.owner, revision: latestRevision.current })
++        .catch(() => {});
++    const timer = enabled
++      ? setInterval(() => {
++          if (!closing.current) void send("renew-edit");
++        }, 30000)
++      : undefined;
+     return () => {
+       live.current = false;
+       clearInterval(timer);
+-      queueMicrotask(() => { if (!live.current && !closing.current) void send("cancel-edit"); });
++      queueMicrotask(() => {
++        if (enabled && !live.current && !closing.current) void send("cancel-edit");
++      });
+     };
+   }, [draft.id, draft.owner, enabled]);
+   const close = async (save: boolean) => {
+     closing.current = true;
+-    if (!await onClose(save)) {
++    if (!(await onClose(save))) {
+       closing.current = false;
+-      if (!live.current) void control.current?.({ action: "cancel-edit", id: draft.id, owner: draft.owner, revision: latestRevision.current }).catch(() => {});
++      if (!live.current)
++        void control
++          .current?.({
++            action: "cancel-edit",
++            id: draft.id,
++            owner: draft.owner,
++            revision: latestRevision.current,
++          })
++          .catch(() => {});
+     }
+   };
+-  return <div className="mt-2 overflow-hidden rounded-2xl border border-(--chat-composer-outline) bg-(--chat-composer-glass-surface) shadow-composer dark:shadow-none [--chat-composer-glass-surface:var(--card)] [--chat-composer-outline:rgb(0_0_0/8%)] dark:[--chat-composer-glass-surface:var(--surface-raised)] dark:[--chat-composer-outline:color-mix(in_srgb,var(--color-white)_5%,transparent)]">
+-    <label className="sr-only" htmlFor={"queue-edit-" + draft.owner}>{enabled ? "Edit queued follow-up" : "Edit expired · your draft is preserved"}</label>
+-    <textarea id={"queue-edit-" + draft.owner} aria-label="Edit queued follow-up" autoFocus rows={2} maxLength={65536} value={draft.text} onChange={event => onChange(event.target.value)} onKeyDown={event => {
+-      event.stopPropagation();
+-      if (event.key === "Escape") { event.preventDefault(); if (!busy) void close(false); }
+-      else if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) { event.preventDefault(); if (!busy && enabled) void close(true); }
+-    }} className="h-20 max-h-40 min-h-0 w-full resize-y overflow-y-auto bg-transparent px-4 pb-2 pt-3.5 text-sm leading-6 text-foreground outline-none placeholder:text-placeholder focus-visible:ring-0" />
+-    <div className="flex items-center justify-end gap-2 px-2 pb-2 pt-1">
+-      <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={() => void close(false)}>Cancel</Button>
+-      <Button type="button" size="sm" disabled={busy} onClick={() => enabled ? void close(true) : onReopen()} className="rounded-full bg-message-action text-message-action-foreground shadow-message-action/24 hover:bg-message-action-hover">{busy ? "Working…" : enabled ? "Save" : "Reopen"}</Button>
++  return (
++    <div
++      ref={editorRef}
++      className="rounded-xl border border-input bg-background/40 px-2.5 py-2 focus-within:border-ring/60"
++    >
++      {!enabled ? (
++        <p role="status" className="mb-1 text-xs text-warning-foreground">
++          Edit expired. Your draft is preserved.
++        </p>
++      ) : null}
++      <textarea
++        aria-label="Edit queued follow-up"
++        autoFocus
++        rows={1}
++        dir={textDirection(draft.text)}
++        maxLength={65536}
++        value={draft.text}
++        readOnly={busy}
++        onChange={(event) => onChange(event.target.value)}
++        onKeyDown={(event) => {
++          event.stopPropagation();
++          if (event.nativeEvent.isComposing || event.keyCode === 229) return;
++          if (event.key === "Escape") {
++            event.preventDefault();
++            if (!busy) void close(false);
++          } else if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
++            event.preventDefault();
++            if (!busy && enabled && draft.text) void close(true);
++          }
++        }}
++        className="field-sizing-content block max-h-[min(8rem,14dvh)] min-h-5 w-full resize-none overflow-y-auto bg-transparent text-sm leading-5 text-foreground outline-none wrap-anywhere"
++      />
++      <div className="mt-1.5 flex items-center justify-end gap-1.5">
++        <div className="me-auto min-w-0 truncate text-xs text-muted-foreground">
++          <span className="font-mono text-[11px]">{draft.id}</span>
++          {imageCount > 0 ? (
++            <span className="ms-2">
++              {imageCount} image {imageCount === 1 ? "attachment" : "attachments"}
++            </span>
++          ) : null}
++        </div>
++        <Button
++          type="button"
++          variant="ghost-muted"
++          size="xs"
++          className="pointer-coarse:min-h-10"
++          disabled={busy}
++          onClick={() => void close(false)}
++        >
++          Cancel
++        </Button>
++        <Button
++          type="button"
++          size="xs"
++          disabled={busy || (enabled && !draft.text)}
++          onClick={() => (enabled ? void close(true) : onReopen())}
++          className="pointer-coarse:min-h-10"
++        >
++          {busy ? "Working…" : enabled ? "Save" : "Reopen"}
++        </Button>
++      </div>
+     </div>
+-  </div>;
++  );
+ }
+diff --git a/apps/web/src/components/chat/ThreadActivityBanners.tsx b/apps/web/src/components/chat/ThreadActivityBanners.tsx
+--- a/apps/web/src/components/chat/ThreadActivityBanners.tsx
++++ b/apps/web/src/components/chat/ThreadActivityBanners.tsx
+@@ -21,19 +21,17 @@
+   CircleStopIcon,
+   GitBranchIcon,
+   MessageCircleIcon,
+-  ListOrderedIcon,
+   ShieldQuestionIcon,
+   TargetIcon,
+   TerminalIcon,
+   TriangleAlertIcon,
+ } from "lucide-react";
+-import { Fragment, type ReactNode } from "react";
++import { Fragment, type ReactElement } from "react";
+ import { m, type MessageResolver } from "~/i18n/messages";
+ import { tickTextContent } from "~/lib/tickTextContent";
+ import { BackgroundWorkDetails } from "./BackgroundWorkDetails";
+ import { GoalTaskList } from "./GoalTaskList";
+-import { QueueMessageList, queuePlanLabel } from "./QueueMessageList";
+-import { ComposerBanner } from "./ComposerBanner";
++import { QueueMessageList } from "./QueueMessageList";
+ import { Button, InlineButton } from "../ui/button";
+ import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
+ import type { ComposerBannerStackItem } from "./ComposerBannerStack";
+@@ -42,8 +40,7 @@
+ 
+ export function extensionStatusBannerItems(
+   statuses: NonNullable<OrchestrationV2ProviderSession["extensionStatuses"]>,
+-  queueControl?: ReactNode,
+-  queueActions?: ReactNode,
++  queueControl?: ReactElement,
+ ): ComposerBannerStackItem[] {
+   const items: ComposerBannerStackItem[] = [];
+   const goalStatus = statuses.find(
+@@ -56,32 +53,14 @@
+     items.push({
+       id: "pi-goal",
+       variant: "default",
+-      icon: <TargetIcon className="size-3.5" />,
+-      title: <output>{goalStatus.text}</output>,
+-      children: (
+-        <ComposerBanner.Body className="pe-2 pb-2">
+-          <GoalTaskList key={goalStatus.goalTasks.goalId} goal={goalStatus.goalTasks} />
+-        </ComposerBanner.Body>
+-      ),
++      content: <GoalTaskList key={goalStatus.goalTasks.goalId} goal={goalStatus.goalTasks} summary={goalStatus.text} />,
+     });
+   }
+   if (queueStatus?.queueMessages) {
+-    const queue = queueStatus.queueMessages;
+     items.push({
+       id: "pi-queue",
+       variant: "default",
+-      icon: <ListOrderedIcon className="size-3.5" />,
+-      actions: queueActions,
+-      title: (
+-        <output>
+-          {"Delivery plan · " + queue.total + (queue.total === 1 ? " follow-up · " : " follow-ups · ") + queuePlanLabel(queue)}
+-        </output>
+-      ),
+-      children: (
+-        <ComposerBanner.Body className="pe-2 pb-2">
+-          {queueControl ?? <QueueMessageList queue={queue} />}
+-        </ComposerBanner.Body>
+-      ),
++      content: queueControl ?? <QueueMessageList queue={queueStatus.queueMessages} />,
+     });
+   }
+   const otherStatuses = statuses.filter(
+diff --git a/apps/web/src/components/chat/composerCommandKey.test.ts b/apps/web/src/components/chat/composerCommandKey.test.ts
+--- a/apps/web/src/components/chat/composerCommandKey.test.ts
++++ b/apps/web/src/components/chat/composerCommandKey.test.ts
+@@ -92,6 +92,33 @@
+   });
+ });
+ 
++it("does not complete queue commands during IME composition", () => {
++  const { input } = setup("/queue ad", true);
++  const onKey = composerCommandKeyHandler({
++    ...input,
++    resolveActiveComposerTrigger: () => ({
++      trigger: { kind: "pi-queue", query: "ad", rangeStart: 7, rangeEnd: 9 },
++    }),
++    composerMenuItemsRef: {
++      current: [
++        {
++          type: "pi-queue",
++          id: "pi-queue:add",
++          label: "add",
++          description: "Queue a follow-up",
++          replacement: "add ",
++        },
++      ],
++    },
++  });
++  for (const key of ["Enter", "Tab", "ArrowDown"]) {
++    expect(onKey(key, { ...keyEvent(key, false), isComposing: true })).toBe(false);
++    expect(onKey(key, { ...keyEvent(key, false), keyCode: 229 })).toBe(false);
++  }
++  expect(input.onSelectComposerItem).not.toHaveBeenCalled();
++  expect(input.submitComposer).not.toHaveBeenCalled();
++});
++
+ it("keeps ArrowUp in the editor after a recalled prompt changes outside the editor", () => {
+   const { input } = setup("Edited prompt", true);
+   const load = vi.fn(() => Promise.resolve());
+diff --git a/apps/web/src/components/chat/composerCommandKey.ts b/apps/web/src/components/chat/composerCommandKey.ts
+--- a/apps/web/src/components/chat/composerCommandKey.ts
++++ b/apps/web/src/components/chat/composerCommandKey.ts
+@@ -247,6 +247,7 @@
+     }
+     const { trigger } = resolveActiveComposerTrigger();
+     const menuIsActive = !isLiteralPendingAnswer && trigger !== null;
++    if (trigger?.kind === "pi-queue" && (event.isComposing || event.keyCode === 229)) return false;
+     if (key === "Escape") {
+       if (event.isComposing || event.keyCode === 229) return false;
+       if (!menuIsActive && promptSuggestion !== null && promptRef.current.length === 0) {
+@@ -272,7 +273,15 @@
+         nudgeComposerMenuHighlight("ArrowUp");
+         return true;
+       }
+-      if ((key === "Enter" || key === "Tab") && selectedItem) {
++      // Tab drills down. Enter can submit the bare list or edit command.
++      const submitQueue =
++        key === "Enter" &&
++        ((trigger.kind === "pi-queue" && trigger.query === "edit") ||
++          (selectedItem?.type === "provider-slash-command" &&
++            selectedItem.provider === "pi" &&
++            selectedItem.command.name === "queue" &&
++            promptRef.current === "/queue"));
++      if (!submitQueue && (key === "Enter" || key === "Tab") && selectedItem) {
+         onSelectComposerItem(selectedItem);
+         return true;
+       }
+diff --git a/apps/web/src/components/chat/piQueueCommands.test.ts b/apps/web/src/components/chat/piQueueCommands.test.ts
+new file mode 100644
+--- /dev/null
++++ b/apps/web/src/components/chat/piQueueCommands.test.ts
+@@ -0,0 +1,99 @@
++import type { OrchestrationV2QueueMessages } from "@t3tools/contracts";
++import { describe, expect, it } from "vite-plus/test";
++import { detectComposerTrigger, replaceTextRange } from "../../composer-logic";
++import {
++  parsePiQueueComposerCommand as parse,
++  hasCompleteQueueId,
++  piQueueCompletions,
++} from "./piQueueCommands";
++
++const queue: OrchestrationV2QueueMessages = {
++  version: 1,
++  paused: false,
++  total: 2,
++  activity: null,
++  items: [
++    { id: "f-1", text: "check\nresults", imageCount: 0, paused: true, truncated: false },
++    { id: "f-2", text: "", imageCount: 1, paused: false, truncated: false },
++  ],
++};
++function complete(text: string) {
++  const trigger = detectComposerTrigger(text, text.length, true)!;
++  expect(trigger.kind).toBe("pi-queue");
++  return piQueueCompletions(trigger.query, queue).map(
++    (item) => replaceTextRange(text, trigger.rangeStart, trigger.rangeEnd, item.replacement).text,
++  );
++}
++describe("Pi queue commands", () => {
++  it("continues from slash completion into subcommands and live IDs", () => {
++    expect(complete("/queue ")).toEqual(
++      ["add ", "steer ", "list", "edit ", "remove ", "pause", "resume", "clear"].map(
++        (c) => "/queue " + c,
++      ),
++    );
++    expect(complete("/queue ad")).toEqual(["/queue add "]);
++    expect(complete("/queue  rem")).toEqual(["/queue  remove "]);
++    expect(complete("/queue remove f-")).toEqual(["/queue remove f-1 ", "/queue remove f-2 "]);
++    expect(piQueueCompletions("edit ", queue).map((item) => item.description)).toEqual([
++      "Held · check results",
++      "Image only message",
++    ]);
++    expect(piQueueCompletions("edit ", undefined)).toEqual([]);
++    expect(
++      piQueueCompletions("edit ", { ...queue, items: queue.items.slice(1) }).map(
++        (item) => item.label,
++      ),
++    ).toEqual(["f-2"]);
++  });
++  it("submits an exact ID without completing it to a different message", () => {
++    const snapshot = { ...queue, items: [...queue.items, { ...queue.items[0]!, id: "f-10" }] };
++    expect(hasCompleteQueueId("remove f-1", snapshot)).toBe(true);
++    expect(hasCompleteQueueId("edit f-10", snapshot)).toBe(true);
++    expect(hasCompleteQueueId("edit f-", snapshot)).toBe(false);
++    expect(hasCompleteQueueId("remove f-3", snapshot)).toBe(false);
++  });
++  it("leaves unrelated contexts, complete actions, body mentions and mid-token edits alone", () => {
++    for (const text of ["/queue ", "/queue ad", "/queue remove f"])
++      expect(detectComposerTrigger(text, text.length)).toBeNull();
++    for (const text of [
++      "/queue list",
++      "/queue clear",
++      "/queue add text",
++      "/queue steer 中文",
++      "other /queue ad",
++      "/queue edit f-1 ",
++      "/queue-drain ",
++    ])
++      expect(detectComposerTrigger(text, text.length, true)).toBeNull();
++    expect(detectComposerTrigger("/queue add test", 9, true)).toBeNull();
++    expect(detectComposerTrigger("/queue add @file", 16, true)?.kind).toBe("path");
++    expect(detectComposerTrigger("/queue steer $task", 18, true)?.kind).toBe("skill");
++  });
++  it("accepts a completed command without losing multiline text or inferring a destructive action", () => {
++    expect(parse("/queue")).toEqual({ kind: "list" });
++    expect(parse("/queue list ")).toEqual({ kind: "list" });
++    expect(parse("/queue edit")).toEqual({ kind: "edit" });
++    expect(parse("/queue edit f-1 ")).toEqual({ kind: "edit", id: "f-1" });
++    expect(parse("/queue remove f-2 ")).toEqual({
++      kind: "control",
++      control: { action: "remove", id: "f-2" },
++    });
++    expect(parse("/queue add a\nb ")).toEqual({
++      kind: "control",
++      control: { action: "add", text: "a\nb " },
++    });
++    expect(parse("/queue resume ")).toEqual({
++      kind: "control",
++      control: { action: "pause", paused: false },
++    });
++    for (const text of [
++      "/queue remove",
++      "/queue remove foo bar",
++      "/queue clear now",
++      "/queue add   ",
++      "/queue steer",
++    ])
++      expect(parse(text)?.kind).toBe("unsupported");
++    expect(parse("/queue-drain")).toBeNull();
++  });
++});
+diff --git a/apps/web/src/components/chat/piQueueCommands.ts b/apps/web/src/components/chat/piQueueCommands.ts
+new file mode 100644
+--- /dev/null
++++ b/apps/web/src/components/chat/piQueueCommands.ts
+@@ -0,0 +1,97 @@
++import type { OrchestrationV2QueueMessages, ProviderQueueControl } from "@t3tools/contracts";
++import type { ComposerTrigger } from "../../composer-logic";
++import type { ComposerCommandItem } from "./ComposerCommandMenu";
++
++const commands = [
++  ["add", "Queue a follow-up", " <text>"],
++  ["steer", "Guide the current run before follow-ups", " <text>"],
++  ["list", "Show queued follow-ups", ""],
++  ["edit", "Edit a message or the last follow-up", " [id]"],
++  ["remove", "Remove one follow-up", " <id>"],
++  ["pause", "Pause delivery", ""],
++  ["resume", "Resume delivery", ""],
++  ["clear", "Confirm clearing all pending messages", ""],
++] as const;
++
++// Only complete a command at the start of a prompt, never words in its message body.
++export function piQueueTrigger(text: string, cursor: number): ComposerTrigger | null {
++  if (cursor !== text.length || !text.startsWith("/queue")) return null;
++  const match = /^\/queue[ \t]+((?:edit|remove)[ \t]+\S*|[a-z]*)$/.exec(text);
++  if (!match) return null;
++  const query = match[1]!;
++  if (commands.some(([name, , argument]) => name === query && !argument)) return null;
++  return { kind: "pi-queue", query, rangeStart: cursor - query.length, rangeEnd: cursor };
++}
++
++// An exact ID wins even when it is also a prefix of another ID (e.g. f-1 and f-10).
++export function hasCompleteQueueId(query: string, queue: OrchestrationV2QueueMessages | undefined) {
++  const id = /^(?:edit|remove)[ \t]+(\S+)$/.exec(query)?.[1];
++  return id !== undefined && queue?.items.some((item) => item.id === id) === true;
++}
++
++type QueueItem = OrchestrationV2QueueMessages["items"][number];
++export function queuePreview(item: QueueItem): string {
++  const text = item.text.trim().replace(/\s+/g, " ");
++  return text || (item.imageCount ? "Image only message" : "No text");
++}
++
++export function piQueueCompletions(
++  query: string,
++  queue: OrchestrationV2QueueMessages | undefined,
++): Extract<ComposerCommandItem, { type: "pi-queue" }>[] {
++  const target = /^(edit|remove)[ \t]+(\S*)$/.exec(query);
++  if (target) {
++    const [, action, prefix = ""] = target;
++    return (queue?.items ?? [])
++      .filter((item) => item.id.startsWith(prefix))
++      .map((item) => ({
++        id: "pi-queue:" + action + ":" + item.id,
++        type: "pi-queue",
++        label: item.id,
++        description: (item.paused ? "Held · " : "") + queuePreview(item).slice(0, 160),
++        replacement: action + " " + item.id + " ",
++      }));
++  }
++  return commands
++    .filter(([name]) => name.startsWith(query))
++    .map(([name, description, argument]) => ({
++      id: "pi-queue:" + name,
++      type: "pi-queue",
++      label: name + argument,
++      description,
++      replacement: name + (argument ? " " : ""),
++    }));
++}
++
++type PiQueueComposerCommand =
++  | { readonly kind: "control"; readonly control: Omit<ProviderQueueControl, "revision"> }
++  | { readonly kind: "list" }
++  | { readonly kind: "edit"; readonly id?: string }
++  | { readonly kind: "unsupported"; readonly message: string };
++
++export function parsePiQueueComposerCommand(prompt: string): PiQueueComposerCommand | null {
++  if (prompt.trimEnd() === "/pause")
++    return { kind: "control", control: { action: "pause", paused: true } };
++  const match = /^\/queue(?:[ \t]+([\s\S]*))?$/.exec(prompt);
++  if (!match) return null;
++  const args = match[1] ?? "";
++  const action = args.trim();
++  if (!action || action === "list") return { kind: "list" };
++  const message = /^(add|steer)(?:[ \t]+([\s\S]*))?$/.exec(args);
++  if (message) {
++    const name = message[1] === "add" ? "add" : "steer";
++    if (!message[2]?.trim())
++      return { kind: "unsupported", message: "/queue " + name + " requires message text." };
++    return { kind: "control", control: { action: name, text: message[2] } };
++  }
++  if (action === "pause" || action === "resume")
++    return { kind: "control", control: { action: "pause", paused: action === "pause" } };
++  if (action === "clear") return { kind: "control", control: { action: "clear" } };
++  if (action === "edit") return { kind: "edit" };
++  const row = /^(edit|remove)[ \t]+(\S+)$/.exec(action);
++  if (row)
++    return row[1] === "edit"
++      ? { kind: "edit", id: row[2]! }
++      : { kind: "control", control: { action: "remove", id: row[2]! } };
++  return { kind: "unsupported", message: "Use /queue and Tab to choose an action or message ID." };
++}
+diff --git a/apps/web/src/components/chat/useComposerMenuItems.ts b/apps/web/src/components/chat/useComposerMenuItems.ts
+--- a/apps/web/src/components/chat/useComposerMenuItems.ts
++++ b/apps/web/src/components/chat/useComposerMenuItems.ts
+@@ -12,6 +12,7 @@
+ import { useState } from "react";
+ import type {
+   EnvironmentId,
++  OrchestrationV2QueueMessages,
+   ProjectId,
+   ProviderDriverKind,
+   ProviderInstanceId,
+@@ -50,6 +51,7 @@
+   rankPullRequestMatches,
+ } from "../pullRequest/pullRequestList.logic";
+ import type { ComposerCommandItem } from "./ComposerCommandMenu";
++import { piQueueCompletions } from "./piQueueCommands";
+ import { matchComposerModelItems } from "./composerModelMentions";
+ import type { ModelEsque } from "./providerIconUtils";
+ import type { ProviderInstanceEntry } from "../../providerInstances";
+@@ -66,6 +68,7 @@
+ /** Builds the @, /, $ and # suggestion lists, running the searches each trigger needs. */
+ export function useComposerMenuItems({
+   composerTrigger,
++  piQueueMessages,
+   environmentId,
+   linkedEnvironments,
+   gitCwd,
+@@ -86,6 +89,7 @@
+   modelMentions,
+ }: {
+   readonly composerTrigger: ComposerTrigger | null;
++  readonly piQueueMessages?: OrchestrationV2QueueMessages | undefined;
+   readonly environmentId: EnvironmentId;
+   readonly linkedEnvironments: ReadonlyMap<EnvironmentId, string>;
+   readonly gitCwd: string | null;
+@@ -212,6 +216,9 @@
+ 
+   const items = ((): ComposerCommandItem[] => {
+     if (!composerTrigger) return [];
++    if (composerTrigger.kind === "pi-queue") {
++      return piQueueCompletions(composerTrigger.query, piQueueMessages);
++    }
+     if (composerTrigger.kind === "path") {
+       return [
+         ...matchComposerThreadItems(
+@@ -333,6 +340,7 @@
+       // T3's `/clear` replaces the provider's, which would clear a session T3 still treats as live.
+       const visibleProviderSlashCommandItems = providerSlashCommandItems.filter(
+         (item) =>
++          !(selectedProvider === "pi" && item.command.name === "queue-control") &&
+           (item.command.name !== "compact" || compactSlashCommandAvailable) &&
+           (item.command.name !== "clear" || !freshSessionAvailable),
+       );
+@@ -438,6 +446,11 @@
+         pullRequestTriggerNumber !== debouncedPullRequestNumber ||
+         exactPullRequestLookup.isPending));
+   const emptyState = (() => {
++    if (composerTrigger?.kind === "pi-queue" && /^(edit|remove)\s/.test(composerTrigger.query)) {
++      return piQueueMessages?.items.length
++        ? gt`No matching queued message.`
++        : gt`No queued follow-ups.`;
++    }
+     if (composerTriggerKind === "skill") {
+       return gt`No skills found. Try / to browse provider commands.`;
+     }
+diff --git a/apps/web/src/components/chat/useComposerSend.ts b/apps/web/src/components/chat/useComposerSend.ts
+--- a/apps/web/src/components/chat/useComposerSend.ts
++++ b/apps/web/src/components/chat/useComposerSend.ts
+@@ -30,7 +30,6 @@
+   type ModelSelection,
+   type OrchestrationV2QueueMessages,
+   type PreviewAnnotationPayload,
+-  type ProviderQueueControl,
+   type ProviderThreadId,
+   type ResponseContextRecord,
+   type ScopedThreadRef,
+@@ -172,6 +171,9 @@
+ import type { useLocalDispatchState } from "./useLocalDispatchState";
+ import type { usePendingThreadRequests } from "./usePendingThreadRequests";
+ import type { useQueuedRunEdit } from "./useQueuedRunEdit";
++import { requestConfirmDialog } from "~/confirmDialog";
++import type { PiQueueControlHandle } from "./QueueMessageList";
++import { parsePiQueueComposerCommand } from "./piQueueCommands";
+ import type { useTimelineFollow } from "./useTimelineFollow";
+ import type { useUsageLimitsPanel } from "./useUsageLimitsPanel";
+ import type { useWorktreeSetup } from "./useWorktreeSetup";
+@@ -213,36 +215,6 @@
+   return draft ? composerDraftHasUserContent({ ...draft, prompt: "" }) : false;
+ }
+ 
+-type PiQueueComposerCommand =
+-  | { readonly kind: "control"; readonly control: Omit<ProviderQueueControl, "revision"> }
+-  | { readonly kind: "noop" }
+-  | { readonly kind: "unsupported"; readonly message: string };
+-
+-function parsePiQueueComposerCommand(prompt: string): PiQueueComposerCommand | null {
+-  if (prompt === "/pause") return { kind: "control", control: { action: "pause", paused: true } };
+-  const match = /^\/queue(?:[ \t]+([\s\S]*))?$/.exec(prompt);
+-  if (!match) return null;
+-  const args = match[1] ?? "";
+-  if (args === "" || args === "list") return { kind: "noop" };
+-  const textMatch = /^(add|steer)(?:[ \t]+([\s\S]*))?$/.exec(args);
+-  if (textMatch) {
+-    const queueAction = textMatch[1] === "add" ? "add" : "steer";
+-    if (!textMatch[2]) {
+-      return { kind: "unsupported", message: "/queue " + queueAction + " requires message text." };
+-    }
+-    return { kind: "control", control: { action: queueAction, text: textMatch[2] } };
+-  }
+-  const action = args.trim();
+-  if (action === "pause") return { kind: "control", control: { action: "pause", paused: true } };
+-  if (action === "resume") return { kind: "control", control: { action: "pause", paused: false } };
+-  if (action === "clear") return { kind: "control", control: { action: "clear" } };
+-  const removeMatch = /^remove[ \t]+(\S+)$/.exec(args);
+-  if (removeMatch) return { kind: "control", control: { action: "remove", id: removeMatch[1] } };
+-  if (action === "edit" || action.startsWith("edit ")) {
+-    return { kind: "unsupported", message: "Edit queued messages from the Delivery plan controls." };
+-  }
+-  return { kind: "unsupported", message: "Unknown Pi queue command. Use /queue list for the available delivery plan." };
+-}
+ type PendingThreadRequests = ReturnType<typeof usePendingThreadRequests>;
+ type LocalDispatchState = ReturnType<typeof useLocalDispatchState>;
+ type DraftEnvironmentRouting = ReturnType<typeof useDraftEnvironmentRouting>;
+@@ -260,6 +232,7 @@
+   readonly piQueueAvailable: boolean;
+   readonly piProviderThreadId: ProviderThreadId | null;
+   readonly piQueueMessages: OrchestrationV2QueueMessages | null;
++  readonly piQueueControlRef: { readonly current: PiQueueControlHandle | null };
+   readonly activeThreadKey: string | null;
+   readonly activeThreadBranch: string | null;
+   readonly activeProject: EnvironmentProject | null;
+@@ -368,6 +341,7 @@
+     piQueueAvailable,
+     piProviderThreadId,
+     piQueueMessages,
++    piQueueControlRef,
+     activeThreadKey,
+     activeThreadBranch,
+     activeProject,
+@@ -523,26 +497,24 @@
+       : composerRef.current?.getSendContext();
+     const isCurrentRouteThread = () => currentRouteThreadKeyRef.current === routeThreadKey;
+     const piQueueCommand =
+-      sendCtx && !directAnnotation && !queuedRunEdit.isEditing
++      sendCtx?.selectedProvider === "pi" && !sendCtx.answeringPendingUserInput &&
++      !directAnnotation && !queuedRunEdit.isEditing && !sendCtx.multipleModelSelections
+         ? parsePiQueueComposerCommand(promptAtSend)
+         : null;
+-    if (
+-      piQueueCommand !== null &&
+-      isServerThread &&
+-      activeThread &&
+-      piQueueAvailable &&
+-      piProviderThreadId !== null
+-    ) {
+-      const hasExtraContent =
+-        sendCtx !== undefined &&
+-        (sendCtx.images.length > 0 ||
+-          sendCtx.files.length > 0 ||
+-          sendCtx.terminalContexts.length > 0 ||
+-          sendCtx.previewAnnotations.length > 0 ||
+-          sendCtx.reviewComments.length > 0 ||
+-          sendCtx.threadContexts.length > 0 ||
+-          sendCtx.environmentContexts.length > 0);
+-      if (hasExtraContent) {
++    if (piQueueCommand !== null) {
++      if (sendInFlightRef.current || !isCurrentRouteThread()) return;
++      if (!isServerThread || !activeThread || !piQueueAvailable || piProviderThreadId === null) {
++        toastManager.add(stackedThreadToast({
++          type: "warning",
++          title: m(msg("Start a Pi thread before using queue controls.")),
++        }));
++        return;
++      }
++      if (!readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) return;
++      const hasExtraContent = () =>
++        draftHasNonPromptContent(composerDraftTarget) ||
++        countPreparingComposerImages(composerTargetKey(composerDraftTarget)) > 0;
++      if (hasExtraContent()) {
+         setThreadError(activeThread.id, m(msg("Pi queue controls accept message text without attachments or context.")));
+         return;
+       }
+@@ -551,47 +523,61 @@
+         return;
+       }
+       const clearHandledCommand = () => {
+-        if (!isCurrentRouteThread() || promptRef.current !== promptAtSend) return;
++        if (!isCurrentRouteThread() || promptRef.current !== promptAtSend || hasExtraContent()) return;
++        setThreadError(activeThread.id, null);
+         promptRef.current = "";
+-        clearComposerDraftContent(composerDraftTarget);
++        setComposerDraftPrompt(composerDraftTarget, "");
+         composerRef.current?.resetCursorState();
+       };
+-      if (piQueueCommand.kind === "noop") {
++      if (piQueueCommand.kind === "list") {
++        if (piQueueControlRef.current) piQueueControlRef.current.show();
++        else toastManager.add(stackedThreadToast({
++          type: "info", title: piQueueMessages ? "Queue preview unavailable" : "No queued follow-ups",
++        }));
+         clearHandledCommand();
+         return;
+       }
+-      const revision = piQueueMessages?.plan?.revision;
+-      const canInitializeQueue =
+-        (piQueueCommand.control.action === "add" || piQueueCommand.control.action === "steer") &&
+-        revision === undefined;
+-      if (!revision && !canInitializeQueue) {
+-        setThreadError(activeThread.id, m(msg("Pi delivery controls are unavailable. Add a queued message to create the delivery plan, then try again.")));
+-        return;
+-      }
+-      sendInFlightRef.current = true;
+-      try {
++      const runCommand = async () => {
++        if (piQueueCommand.kind === "edit") {
++          if (!piQueueControlRef.current) {
++            setThreadError(activeThread.id, piQueueMessages ? "Queue preview unavailable." : "No queued follow-ups to edit.");
++            return;
++          }
++          if (await piQueueControlRef.current.edit(piQueueCommand.id)) clearHandledCommand();
++          return;
++        }
++        const { control } = piQueueCommand;
++        const revision = piQueueMessages?.plan?.revision;
++        if (!revision && control.action !== "add" && control.action !== "steer") {
++          setThreadError(activeThread.id, m(msg("Pi delivery controls are unavailable. Add a queued message to create the delivery plan, then try again.")));
++          return;
++        }
++        if (control.action === "clear") {
++          const confirmed = await requestConfirmDialog(
++            "Clear all queued follow-ups and steering messages? The current run will continue.",
++            { variant: "destructive", initialFocus: "cancel" },
++          );
++          if (!confirmed || !isCurrentRouteThread() || promptRef.current !== promptAtSend || hasExtraContent()) return;
++        }
+         const result = await controlProviderQueue({
+           environmentId,
+           input: {
+             threadId: activeThread.id,
+             providerThreadId: piProviderThreadId,
+-            control: revision === undefined
+-              ? piQueueCommand.control
+-              : { ...piQueueCommand.control, revision },
++            control: revision === undefined ? control : { ...control, revision },
+           },
+         });
+-        if (result._tag === "Failure") {
+-          const error = squashAtomCommandFailure(result);
+-          setThreadError(activeThread.id, thrownErrorMessage(error, m) ?? m(msg("Could not change the Pi delivery plan.")));
+-          return;
+-        }
++        if (result._tag === "Failure") throw squashAtomCommandFailure(result);
+         clearHandledCommand();
+-      } finally {
++      };
++      sendInFlightRef.current = true;
++      await runCommand().catch((error: unknown) => {
++        setThreadError(activeThread.id, thrownErrorMessage(error, m) ?? m(msg("Could not change the Pi delivery plan.")));
++      }).finally(() => {
+         sendInFlightRef.current = false;
+-      }
+-      return;
+-    }
+-    // `/side` beats an open question and a plan follow-up, which would send the text to main.
++      });
++      return;
++    }
+     // `/side` beats an open question and a plan follow-up, which would send the text to main.
+     const sideChatCommand =
+       sendCtx && !directAnnotation && !queuedRunEdit.isEditing
+diff --git a/apps/web/src/composer-logic.ts b/apps/web/src/composer-logic.ts
+--- a/apps/web/src/composer-logic.ts
++++ b/apps/web/src/composer-logic.ts
+@@ -25,7 +25,9 @@
+   type ShortcutMatchContext,
+ } from "./keybindings";
+ 
+-export type ComposerTriggerKind = "path" | "pull-request" | "slash-command" | "skill";
++import { piQueueTrigger } from "./components/chat/piQueueCommands";
++
++export type ComposerTriggerKind = "path" | "pull-request" | "slash-command" | "skill" | "pi-queue";
+ export type ComposerSlashCommand = "model" | "side" | "btw" | "clear";
+ export type ComposerSubmissionIntent = "foreground" | "background" | "alternate";
+ 
+@@ -259,8 +261,16 @@
+   return collapsedCursor;
+ }
+ 
+-export function detectComposerTrigger(text: string, cursorInput: number): ComposerTrigger | null {
++export function detectComposerTrigger(
++  text: string,
++  cursorInput: number,
++  piQueue = false,
++): ComposerTrigger | null {
+   const cursor = clampCursor(text, cursorInput);
++  if (piQueue) {
++    const argument = piQueueTrigger(text, cursor);
++    if (argument) return argument;
++  }
+   const tokenStart = tokenStartForCursor(text, cursor);
+   const token = text.slice(tokenStart, cursor);
+   if (token.startsWith("/")) {
+@@ -309,6 +319,7 @@
+ export function composerStateAtPromptEnd(
+   text: string,
+   literalText = false,
++  piQueue = false,
+ ): {
+   cursor: number;
+   trigger: ComposerTrigger | null;
+@@ -318,7 +329,7 @@
+     cursor,
+     trigger: literalText
+       ? null
+-      : detectComposerTrigger(text, expandCollapsedComposerCursor(text, cursor)),
++      : detectComposerTrigger(text, expandCollapsedComposerCursor(text, cursor), piQueue),
+   };
+ }
+ 

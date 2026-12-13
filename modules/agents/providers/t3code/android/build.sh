@@ -11,7 +11,7 @@ while (( $# )); do
     -h|--help)
       echo 'Usage: nix run path:.#t3code-android -- [--variant preview|production] [--output DIR] [--check]'
       echo 'Build an arm64 APK. Preview (default) coexists with the official app.'
-      echo 'Production uses public client settings from a pinned official APK and a separate local key.'
+      echo 'Production requires the envY age key for t3code/android/production in secrets/secrets.yaml.'
       echo 'Production conflicts with the official Android app. Test on a separate device.'
       echo '--check only tests and bundles the frontend without the SDK, Production settings or signing.'
       echo 'After accepting https://developer.android.com/studio/terms set NIXPKGS_ACCEPT_ANDROID_SDK_LICENSE=1.'
@@ -57,8 +57,12 @@ if ! "$check" && [[ ${NIXPKGS_ACCEPT_ANDROID_SDK_LICENSE:-} != 1 ]]; then
   exit 1
 fi
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/envy/t3code-android
-keys=${XDG_DATA_HOME:-$HOME/.local/share}/envy/t3code-android
-if [[ $variant == production ]]; then keys="$keys-production"; fi
+previewKeys=${XDG_DATA_HOME:-$HOME/.local/share}/envy/t3code-android
+if [[ $variant == production && $check == false ]]; then
+  # Fail before SDK setup and keep the credentials out of the frontend and Gradle builds.
+  unset SOPS_AGE_KEY SOPS_AGE_KEY_FILE SOPS_AGE_SSH_PRIVATE_KEY_FILE
+  production_signing
+fi
 mkdir -p "$cache"
 cache=$(realpath "$cache")
 work=$(mktemp -d "$cache/build.XXXXXXXX")

@@ -65,8 +65,11 @@ assert runnerOf baseline != runnerOf changedNetwork;
 assert runnerOf baseline != runnerOf changedPackage;
 assert builtins.head (lib.toList changedNetwork.systemd.user.services.t3code.Service.ExecStart) == runnerOf changedNetwork;
 assert builtins.head (lib.toList changedPackage.systemd.user.services.t3code.Service.ExecStart) == runnerOf changedPackage;
-pkgs.runCommand "envy-t3code-settings" { nativeBuildInputs = [ pkgs.python3 pkgs.nodejs_22 ]; } ''
+pkgs.runCommand "envy-t3code-settings" {
+  nativeBuildInputs = with pkgs; [ python3 nodejs_22 age sops jdk17 openssl ];
+} ''
   export PYTHONDONTWRITEBYTECODE=1
+  bash ${../modules/agents/providers/t3code/tests/signing.sh} ${../modules/agents/providers/t3code/android/signing.sh}
   T3CODE_SERVICE_HELPER=${../modules/agents/providers/t3code/service.mjs} \
     node --test ${../modules/agents/providers/t3code/service-tests/service.test.mjs}
   T3CODE_VERIFY_BUILD=${../modules/agents/providers/t3code/verify_build.py} \

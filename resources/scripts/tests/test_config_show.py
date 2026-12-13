@@ -68,7 +68,11 @@ class ConfigShowTests(unittest.TestCase):
         with patch.object(cli, "machine_manifest", return_value=manifest), patch.object(
             cli, "read_device_metadata", return_value={"machine_id": "test-mac"}
         ), patch.object(
-            secret_store, "read_secrets_yaml", return_value=({"llm_steps_apikey": "top-secret"}, True)
+            secret_store, "read_secrets_yaml", return_value=({
+                "llm_steps_apikey": "top-secret",
+                "t3code_android_production_password": "private-password",
+                "t3code_android_production_keystore": "private-keystore",
+            }, True)
         ), patch.object(cli.log, "console", console):
             cli.cmd_show(refresh=False, json_output=True)
 
@@ -76,6 +80,9 @@ class ConfigShowTests(unittest.TestCase):
         payload = json.loads(rendered)
         self.assertNotIn("top-secret", rendered)
         self.assertTrue(payload["secrets"]["llm/steps/apikey"])
+        for name in ("password", "keystore"):
+            self.assertNotIn(f"private-{name}", rendered)
+            self.assertIs(payload["secrets"][f"t3code/android/production/{name}"], True)
         self.assertEqual(payload["schemaVersion"], 1)
         self.assertEqual(payload["platform"], cli.platform_name())
 

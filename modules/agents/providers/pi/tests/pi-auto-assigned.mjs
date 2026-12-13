@@ -47,7 +47,7 @@ after(async () => {
 
 const usage = { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2,
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
-async function fixture({ main = [], verdicts = [], source = packagePath, ui, codemode = false } = {}) {
+async function fixture({ main = [], verdicts = [], source = packagePath, ui, mode = "tui", codemode = false } = {}) {
   let mainCalls = 0;
   let reviewCalls = 0;
   const requests = [];
@@ -91,12 +91,12 @@ async function fixture({ main = [], verdicts = [], source = packagePath, ui, cod
     sessionManager: host.SessionManager.inMemory(cwd),
   });
   sessions.push(session);
-  await session.bindExtensions(ui ? { mode: "tui", uiContext: { addAutocompleteProvider() {}, ...ui } } : {});
+  await session.bindExtensions(ui ? { mode, uiContext: { addAutocompleteProvider() {}, ...ui } } : {});
   await session.setModel(new host.ModelRegistry(runtime).find("envy-offline", "test"));
   const notices = [];
   const context = Object.create(session.extensionRunner.createCommandContext());
   Object.defineProperties(context, {
-    mode: { value: "tui" }, hasUI: { value: true },
+    mode: { value: mode }, hasUI: { value: true },
     ui: { value: { setStatus() {}, notify: text => notices.push(text) } },
   });
   const command = args => extension.commands.get("auto-assigned").handler(args, context);
@@ -350,6 +350,93 @@ test("questionnaire ask preserves the real human fallback and stops delegation",
   assert.match(h.notices.at(-1), /is off/);
 });
 
+const rpcQuestion = { id: "target", label: "Target", prompt: "Which target?", options: [
+  { value: "dev", label: "Local", description: "Preview only" },
+  { value: "test", label: "Local", description: "Run checks" },
+] };
+const ask = questions => [{ type: "toolCall", id: "ask", name: "questionnaire", arguments: { questions } }];
+
+test("RPC prompts in order and maps choices and typed answers back to the questionnaire", async () => {
+  const dialogs = [];
+  const h = await fixture({ mode: "rpc", ui: {
+    setStatus() {},
+    async select(title, options) {
+      dialogs.push({ title, options });
+      return dialogs.length === 1 ? options[1] : "  Another target  ";
+    },
+    async input(title) { dialogs.push({ title }); return "Nightly"; },
+  }, main: [ask([rpcQuestion, { ...rpcQuestion, id: "other", label: "Backup" },
+    { id: "name", prompt: "What name?", options: [] }]), "Recorded."] });
+  await h.session.prompt("Ask for the targets and name.");
+  const result = h.session.messages.find(m => m.toolName === "questionnaire");
+  assert.equal(dialogs.length, 3, result.content[0].text);
+  assert.match(dialogs[0].title, /Target.*Which target/);
+  assert.match(dialogs[0].options[1], /Local.*Run checks/);
+  assert.match(dialogs[1].title, /Backup/);
+  assert.match(dialogs[2].title, /What name/);
+  assert.equal(result.details.cancelled, false);
+  assert.deepEqual(result.details.answers, [
+    { id: "target", value: "test", label: "Local", index: 2, wasCustom: false },
+    { id: "other", value: "Another target", label: "Another target", wasCustom: true },
+    { id: "name", value: "Nightly", label: "Nightly", wasCustom: true },
+  ]);
+  assert.equal(result.content[0].text, "Target: user selected: 2. Local\nBackup: user wrote: Another target\nQ3: user wrote: Nightly");
+  assert.deepEqual(h.counts(), { main: 2, review: 0 });
+});
+
+test("RPC codemode questionnaire waits for a human when review defers", { timeout: 5000 }, async () => {
+  const shown = Promise.withResolvers();
+  const reply = Promise.withResolvers();
+  const h = await fixture({ mode: "rpc", codemode: true, ui: {
+    setStatus() {}, notify() {}, async select(_title, options) { shown.resolve(options); return reply.promise; },
+  }, main: [[{ type: "toolCall", id: "nested", name: "codemode", arguments: {
+    code: "return await tools.questionnaire(" + JSON.stringify({ questions: [rpcQuestion] }) + ");",
+  } }], "Recorded."], verdicts: [{ decision: "ask", reason: "The user decides." }] });
+  await h.command("on Ask about the target.");
+  const run = h.session.prompt("Choose a target.");
+  const options = await Promise.race([shown.promise, run.then(() => assert.fail("No RPC prompt"))]);
+  assert.deepEqual(h.counts(), { main: 1, review: 1 });
+  reply.resolve(options[0]);
+  await run;
+  assert.deepEqual(h.counts(), { main: 2, review: 1 });
+  const result = h.mainRequests[1].find(m => m.toolName === "codemode");
+  assert.ok(result.content.some(part => part.text === "Target: user selected: 1. Local"));
+  await h.command("status");
+  assert.match(h.notices.at(-1), /is off/);
+});
+
+test("RPC cancellation and unlisted restricted answers never answer or advance", async () => {
+  for (const reply of [undefined, "dev"]) {
+    let dialogs = 0;
+    const h = await fixture({ mode: "rpc", ui: {
+      setStatus() {}, async select() { dialogs++; return reply; },
+    }, main: [ask([{ ...rpcQuestion, allowOther: false }, { ...rpcQuestion, id: "next" }]), "Stopped."] });
+    await h.session.prompt("Ask for a listed option.");
+    const result = h.session.messages.find(m => m.toolName === "questionnaire");
+    assert.equal(dialogs, 1);
+    assert.equal(result.details.cancelled, true);
+    assert.deepEqual(result.details.answers, []);
+    assert.doesNotMatch(result.content[0].text, /user selected|user wrote/);
+  }
+});
+
+test("aborting the session releases an outstanding RPC input", { timeout: 5000 }, async () => {
+  const shown = Promise.withResolvers();
+  const h = await fixture({ mode: "rpc", ui: {
+    setStatus() {}, async input(_title, _placeholder, { signal }) {
+      shown.resolve(signal);
+      return new Promise(resolve => signal.addEventListener("abort", () => resolve(undefined), { once: true }));
+    },
+  }, main: [ask([{ id: "name", prompt: "What name?", options: [] }])] });
+  const run = h.session.prompt("Ask for the name.");
+  const signal = await Promise.race([shown.promise, run.then(() => assert.fail("No RPC input"))]);
+  await h.session.abort();
+  await run;
+  assert.equal(signal.aborted, true);
+  assert.equal(h.session.messages.find(m => m.toolName === "questionnaire").details.cancelled, true);
+  assert.deepEqual(h.counts(), { main: 1, review: 0 });
+});
+
 test("missing user information and out-of-scope work stop automatic continuation", async () => {
   const h = await fixture({ main: ["I need your preferred production account."], verdicts: [{ decision: "ask", reason: "The user must supply their account preference." }] });
   await h.command("on Make a local change without deployment.");
@@ -420,11 +507,12 @@ test("user cancellation during review aborts it and prevents continuation", { ti
 
 test("review timeout stops even when a provider ignores its abort signal", { timeout: 5000 }, async () => {
   const timeoutPackage = path.join(root, "timeout-extension");
-  fs.cpSync(packagePath, timeoutPackage, { recursive: true });
+  // Copy files into a writable directory; Nix store directories are read-only.
+  fs.mkdirSync(timeoutPackage);
+  fs.copyFileSync(path.join(packagePath, "questionnaire.ts"), path.join(timeoutPackage, "questionnaire.ts"));
   const entry = path.join(timeoutPackage, "index.ts");
-  const source = fs.readFileSync(entry, "utf8");
+  const source = fs.readFileSync(path.join(packagePath, "index.ts"), "utf8");
   assert.equal(source.split("const REVIEW_TIMEOUT_MS = 20_000;").length, 2);
-  fs.chmodSync(entry, 0o600);
   fs.writeFileSync(entry, source.replace("const REVIEW_TIMEOUT_MS = 20_000;", "const REVIEW_TIMEOUT_MS = 30;"));
   const h = await fixture({ source: timeoutPackage, main: ["Plan awaiting approval."], verdicts: [output => output] });
   await h.command("on Make a local change.");

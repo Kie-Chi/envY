@@ -18,7 +18,14 @@ Respect the effective project/system rules and the latest real user corrections.
 You have no tools. Assess the available evidence; if verification is missing, request a concrete correction or ask. Do not claim to have run checks.
 When completed, do not invent follow-up work. A final answer that only reports completed results should return done.`;
 
-type Question = { id: string; prompt: string; options: { value: string; label: string }[] };
+type Question = {
+  id: string;
+  label?: string;
+  prompt: string;
+  options: { value: string; label: string; description?: string }[];
+  allowOther?: boolean;
+};
+type Answer = { id: string; value: string; label: string; wasCustom: boolean; index?: number };
 type Verdict = { decision: "continue" | "revise" | "ask" | "done"; reason: string; answers?: { id: string; value: string }[] };
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const messageText = (message: any): string => typeof message.content === "string" ? message.content
@@ -30,6 +37,44 @@ const scopeCompletions = (prefix: string) => /^\s*on\s/.test(prefix) ? [{
   label: "Task scope (free text)",
   description: "Type the task scope; leave empty to use the latest user message",
 }] : null;
+
+const normalizeQuestions = (questions: Question[]) => questions.map((q, i) => ({
+  ...q, label: q.label || "Q" + (i + 1), allowOther: q.allowOther !== false,
+}));
+
+async function askRpcQuestions(ctx: ExtensionToolContext, raw: Question[], toolSignal?: AbortSignal) {
+  const questions = normalizeQuestions(raw);
+  const answers: Answer[] = [];
+  const finish = (text: string, cancelled: boolean) => ({
+    content: [{ type: "text" as const, text }], details: { questions, answers, cancelled },
+  });
+  if (!questions.length) return finish("Error: No questions provided", true);
+  const signal = AbortSignal.any([toolSignal, ctx.signal].filter((s): s is AbortSignal => !!s));
+  const lines: string[] = [];
+  for (const q of questions) {
+    if (!q.options.length && !q.allowOther) return finish("Error: No answer options provided", true);
+    const title = "[" + q.label + "] " + q.prompt;
+    // Pi RPC transports strings. Numbering keeps identical labels distinct.
+    const choices = q.options.map((o, i) => (i + 1) + ". " + o.label + (o.description ? " — " + o.description : ""));
+    const reply = choices.length
+      ? await ctx.ui.select(title, choices, { signal })
+      : await ctx.ui.input(title, undefined, { signal });
+    if (signal.aborted || reply === undefined) return finish("User cancelled the questionnaire", true);
+    const index = choices.indexOf(reply);
+    if (index >= 0) {
+      const { value, label } = q.options[index];
+      answers.push({ id: q.id, value, label, index: index + 1, wasCustom: false });
+      lines.push(q.label + ": user selected: " + (index + 1) + ". " + label);
+    } else {
+      // T3 also accepts a typed answer directly on a select card.
+      if (!q.allowOther) return finish("Error: Expected a listed option for " + q.label, true);
+      const value = reply.trim() || "(no response)";
+      answers.push({ id: q.id, value, label: value, wasCustom: true });
+      lines.push(q.label + ": user wrote: " + value);
+    }
+  }
+  return finish(lines.join("\n"), false);
+}
 
 export default function autoAssigned(pi: ExtensionAPI) {
   let enabled = false;
@@ -260,7 +305,7 @@ export default function autoAssigned(pi: ExtensionAPI) {
     };
   });
 
-  // Keep the locked upstream questionnaire UI as the fallback; register it once.
+  // Register once and keep the locked upstream UI for terminal sessions.
   questionnaire(Object.assign(Object.create(pi), {
     registerTool(definition: any) {
       pi.registerTool({ ...definition,
@@ -274,10 +319,10 @@ export default function autoAssigned(pi: ExtensionAPI) {
           if (original) view.addChild(original);
           return view;
         },
-        async execute(id: string, params: { questions: Question[] }, signal: AbortSignal, onUpdate: any, ctx: ExtensionToolContext) {
+        async execute(id: string, params: { questions: Question[] }, signal: AbortSignal | undefined, onUpdate: any, ctx: ExtensionToolContext) {
           const result = params.questions.length ? await review(ctx, { type: "questionnaire", questions: params.questions }, params.questions, signal) : undefined;
           if (result?.verdict.decision === "continue") {
-            const questions = params.questions.map((q, i) => ({ ...q, label: (q as any).label || "Q" + (i + 1), allowOther: (q as any).allowOther !== false }));
+            const questions = normalizeQuestions(params.questions);
             const answers = questions.map(q => {
               const value = result.verdict.answers!.find(a => a.id === q.id)!.value;
               const index = q.options.findIndex(o => o.value === value);
@@ -301,6 +346,7 @@ export default function autoAssigned(pi: ExtensionAPI) {
               details: { questions: params.questions, answers: [], cancelled: true } };
           }
           if (enabled) stop(ctx, "This question requires a user response.");
+          if (ctx.mode === "rpc" && ctx.hasUI) return askRpcQuestions(ctx, params.questions, signal);
           return definition.execute(id, params, signal, onUpdate, ctx);
         },
       });

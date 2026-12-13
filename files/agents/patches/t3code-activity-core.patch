@@ -16,12 +16,13 @@ diff --git a/packages/client-runtime/src/work-log/turnActivity.ts b/packages/cli
 new file mode 100644
 --- /dev/null
 +++ b/packages/client-runtime/src/work-log/turnActivity.ts
-@@ -0,0 +1,218 @@
+@@ -0,0 +1,377 @@
 +import * as DateTime from "effect/DateTime";
 +import type { OrchestrationV2ProjectedTurnItem, RunId } from "@t3tools/contracts";
 +import { collectToolFilePaths } from "@t3tools/shared/toolActivity";
 +import { commandDisplayText } from "./commandLabel.ts";
 +import {
++  liveThoughtLine,
 +  toolGroupAction,
 +  workEntryDisplayIndicatesToolFailure,
 +  type WorkLogPresentationEntry,
@@ -46,7 +47,13 @@ new file mode 100644
 +  failures: number;
 +  running: number;
 +  preview?: ActivityWork;
++  overflow?: number;
 +  waiting: boolean;
++  terminalFailure?: boolean;
++  updates?: { count: number; earlier: number; expanded: boolean };
++  recent?: PreviewRow[];
++  retrying?: boolean;
++  responding?: boolean;
 +  failuresOnly?: boolean;
 +}
 +
@@ -69,8 +76,117 @@ new file mode 100644
 +  return source(entry)?.id ?? entry.id;
 +}
 +
++export function activityStartedAt(work: ActivityWork) {
++  const started = source(work)?.startedAt;
++  return started ? DateTime.formatIso(started) : work.createdAt;
++}
++
++export function activityThought(work: ActivityWork) {
++  const item = source(work);
++  const title = item?.type === "reasoning" ? item.title?.trim() : undefined;
++  const text = title && !/^(thinking|thought|reasoning)[.…]*$/i.test(title) ? title : work.detail;
++  const line = liveThoughtLine((text ?? "").slice(0, 1024));
++  if (/^(thinking|thought|reasoning)[.…]*$/i.test(line)) return "";
++  return line.length > 180 ? line.slice(0, 179) + "…" : line;
++}
++
++interface PreviewRow {
++  work: ActivityWork;
++  branch?: Branch;
++  more?: { id: string; count: number; expanded: boolean };
++}
++
++interface PreviewOptions {
++  roots: number;
++  children: number;
++  expanded?: ReadonlySet<string> | undefined;
++}
++
++function recentActivity(entries: readonly ActivityWork[], options: PreviewOptions, activeParents: Set<string>) {
++  const items = entries.filter((work) => isActivityTool(work) || work.itemType === "reasoning");
++  const branches = activityBranches(items.filter(isActivityTool));
++  const groups = new Map<string, ActivityWork[]>();
++  const byId = new Map(items.map((work) => [work.id, work]));
++  const roots = new Map<string, ActivityWork>();
++  const focus = new Map<string, ActivityWork>();
++  const active = new Set<string>();
++  for (const work of items) {
++    const parent = branches.get(work.id)?.parentId;
++    const root = (parent && roots.get(parent)) || work;
++    roots.set(work.id, root);
++    if (parent) {
++      const children = groups.get(parent) ?? [];
++      children.push(work);
++      groups.set(parent, children);
++    } else {
++      focus.set(root.id, root);
++    }
++    if (work.toolLifecycleStatus !== "inProgress") continue;
++    active.add(root.id);
++    // In deeper trees show the running leaf with its immediate parent, still only two levels.
++    if (parent && !activeParents.has(itemKey(work))) {
++      focus.set(root.id, byId.get(parent) ?? root);
++    }
++  }
++  const selected = new Set([...focus.keys()].filter((id) => active.has(id)).slice(-options.roots));
++  const latest = [...focus.keys()].reverse();
++  for (const id of latest) {
++    if (selected.size === options.roots) break;
++    selected.add(id);
++  }
++  const recent: PreviewRow[] = [];
++  let hidden = 0;
++  for (const [id, work] of focus) {
++    if (!selected.has(id)) {
++      if (active.has(id)) hidden++;
++      continue;
++    }
++    const children = groups.get(work.id);
++    if (!children?.length) {
++      recent.push({ work });
++      continue;
++    }
++    const branch = branches.get(work.id)!;
++    recent.push({ work, branch: { children: branch.children, failed: branch.failed, depth: 0, nested: false, last: false } });
++    const moreId = "activity-more:" + (work.runId ?? source(work)?.runId ?? "") + ":" + work.id;
++    const expanded = options.expanded?.has(moreId) ?? false;
++    const extra = children.length - options.children;
++    let shown = children;
++    if (extra > 0 && !expanded) {
++      const running: ActivityWork[] = [];
++      const failed: ActivityWork[] = [];
++      const settled: ActivityWork[] = [];
++      for (const child of children) {
++        if (child.toolLifecycleStatus === "inProgress" || activeParents.has(itemKey(child))) running.push(child);
++        else if (workEntryDisplayIndicatesToolFailure(child) || branches.get(child.id)?.failed) failed.push(child);
++        else settled.push(child);
++      }
++      const end = (child: ActivityWork) => {
++        const done = source(child)?.completedAt;
++        return done ? DateTime.toEpochMillis(done) : Date.parse(child.createdAt);
++      };
++      const visible = new Set([...running, ...failed].slice(0, options.children));
++      if (visible.size < options.children) {
++        settled.sort((a, b) => end(a) - end(b));
++        for (const child of settled.slice(visible.size - options.children)) visible.add(child);
++      }
++      // Choose by urgency, then render the chosen items in their original order.
++      shown = children.filter((child) => visible.has(child));
++    }
++    for (const child of shown) {
++      const tail = child === shown.at(-1);
++      recent.push({
++        work: child,
++        branch: { children: 0, failed: 0, depth: 1, nested: true, parentId: work.id, last: tail && extra <= 0 },
++        ...(tail && extra > 0 ? { more: { id: moreId, count: extra, expanded } } : {}),
++      });
++    }
++  }
++  return { recent, hidden };
++}
++
 +// A parent can finish successfully after one of its child tools failed.
-+export function activitySummary(entries: readonly ActivityWork[], live: boolean): TurnActivity {
++export function activitySummary(entries: readonly ActivityWork[], live: boolean, options: PreviewOptions): TurnActivity {
 +  const parents = new Set<string>();
 +  for (const entry of entries) {
 +    if (!isActivityTool(entry)) continue;
@@ -88,6 +204,31 @@ new file mode 100644
 +    waiting: false,
 +  };
 +  const paths = new Set<string>();
++  // Count leaf operations, but fall back to a wrapper that is still running
++  // after its children settle. Propagate active descendants through all levels.
++  const activeParents = new Set<string>();
++  if (live) {
++    for (let i = entries.length - 1; i >= 0; i--) {
++      const work = entries[i]!;
++      const item = source(work);
++      if (i === entries.length - 1 && item?.type === "error" && item.retry && item.status === "running") {
++        result.retrying = true;
++      }
++      if (work.itemType === "reasoning" && work.toolLifecycleStatus === "inProgress") result.running++;
++      if (!isActivityTool(work)) continue;
++      const nested = activeParents.has(itemKey(work));
++      if (!nested && work.toolLifecycleStatus !== "inProgress") continue;
++      const parent = parentKey(work);
++      if (parent) activeParents.add(parent);
++      if (!nested) {
++        result.running++;
++        result.preview ??= work;
++      }
++    }
++    const { recent, hidden } = recentActivity(entries, options, activeParents);
++    result.recent = recent;
++    if (hidden) result.overflow = hidden;
++  }
 +  for (const work of entries) {
 +    const item = source(work);
 +    if (item?.type === "subagent") {
@@ -96,17 +237,13 @@ new file mode 100644
 +      continue;
 +    }
 +    if (
-+      work.itemType === "approval_request" &&
++      (work.itemType === "approval_request" || work.itemType === "user_input_request") &&
 +      (item?.status === "pending" || item?.status === "waiting")
 +    )
 +      result.waiting = true;
 +    if (!isActivityTool(work)) continue;
 +    if (workEntryDisplayIndicatesToolFailure(work)) result.failures++;
 +    if (parents.has(itemKey(work))) continue;
-+    if (live && work.toolLifecycleStatus === "inProgress") {
-+      result.running++;
-+      result.preview = work;
-+    }
 +    if (work.itemType === "command_execution" || work.command) result.commands++;
 +    else if (work.changedFiles?.length) for (const path of work.changedFiles) paths.add(path);
 +    else if (toolGroupAction(work) === "read") {
@@ -118,6 +255,28 @@ new file mode 100644
 +  }
 +  result.files += paths.size;
 +  return result;
++}
++
++export function updatesId(runId: string) {
++  return "turn-updates:" + runId;
++}
++
++// Keep the original message rows and anchors. Opening updates never opens tools.
++export function visibleUpdates(
++  activity: TurnActivity,
++  ids: string[],
++  expanded: boolean,
++  limit: number,
++) {
++  const earlier = Math.max(0, ids.length - (activity.live ? limit : 0));
++  if (ids.length) {
++    activity.updates = { count: ids.length, earlier, expanded };
++  }
++  return ids.slice(expanded ? 0 : earlier);
++}
++
++export function showActivityStatus(activity: TurnActivity) {
++  return !activity.waiting && !activity.retrying && !activity.responding;
 +}
 +
 +export function failureFilterId(runId: string) {

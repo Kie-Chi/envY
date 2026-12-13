@@ -2,7 +2,7 @@ diff --git a/apps/mobile/src/features/threads/PiQueue.tsx b/apps/mobile/src/feat
 new file mode 100644
 --- /dev/null
 +++ b/apps/mobile/src/features/threads/PiQueue.tsx
-@@ -0,0 +1,293 @@
+@@ -0,0 +1,288 @@
 +import type { OrchestrationV2QueueMessages, ProviderQueueControl } from "@t3tools/contracts";
 +import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 +import {
@@ -161,12 +161,7 @@ new file mode 100644
 +export function PiQueue({ model }: { model: ReturnType<typeof usePiQueue> }) {
 +  const { queue, locked, mine, perform, readOnly, busy } = model;
 +  const [expanded, setExpanded] = useState<string | null>(null);
-+  if (!queue)
-+    return (
-+      <Text className="text-foreground-muted">
-+        No Pi queue reported. Use /queue add to enqueue a follow-up.
-+      </Text>
-+    );
++  if (!queue?.total) return null;
 +  return (
 +    <View className="gap-3">
 +      <View className="flex-row items-center justify-between gap-2">
@@ -475,7 +470,7 @@ diff --git a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx b/apps/mobi
  import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
  import { useOpenThreadInspector } from "./thread-inspector-navigation";
  import { useSidebarWorkspaceTabs } from "../layout/workspace/useSystemWorkspaceTabBar";
-@@ -779,20 +784,27 @@
+@@ -779,20 +784,28 @@
      props.selectedThread.pendingBackgroundTasks,
      messages,
    );
@@ -489,7 +484,7 @@ diff --git a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx b/apps/mobi
 +  const pi = usePiQueue(props.selectedThread, queue, props.canOperateThread);
 +  const currentTask = goalTasks?.tasks.find((task) => task.id === goalTasks.currentTaskId);
 +  const summary = [
-+    queue ? (queue.paused ? "Paused " : "Queue ") + queue.total : null,
++    queue?.total ? (queue.paused ? "Paused " : "Queue ") + queue.total : null,
 +    context?.tokens != null && context.contextWindow
 +      ? Math.round((100 * context.tokens) / context.contextWindow) + "%"
 +      : null,
@@ -499,7 +494,9 @@ diff --git a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx b/apps/mobi
 +  ]
 +    .filter(Boolean)
 +    .join(" · ");
-   const extensionStatus = props.extensionStatuses?.length
+-  const extensionStatus = props.extensionStatuses?.length
++  const statuses = props.extensionStatuses?.filter((status) => status.queueMessages?.total !== 0);
++  const extensionStatus = statuses?.length
      ? {
 -        label: `Pi · ${props.extensionStatuses.map((status) => status.text).join(" · ")}`,
 -        onPress: () =>
@@ -510,12 +507,12 @@ diff --git a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx b/apps/mobi
 -                props.extensionStatuses?.map((status) => status.text).join("\n\n"),
 -              ),
 +        label:
-+          "Pi · " + (summary || props.extensionStatuses.map((status) => status.text).join(" · ")),
++          "Pi · " + (summary || statuses.map((status) => status.text).join(" · ")),
 +        onPress: pi.show,
        }
      : null;
    const backgroundLine = ((): ThreadStatusLineModel | null => {
-@@ -2022,6 +2034,8 @@
+@@ -2022,6 +2035,8 @@
                          }
                          serverConfig={props.serverConfig}
                          queueCount={props.selectedThreadQueueCount}
@@ -524,7 +521,7 @@ diff --git a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx b/apps/mobi
                          activeThreadBusy={props.activeThreadBusy}
                          redirectsApproval={
                            props.activePendingApprovals.length > 0 &&
-@@ -2083,12 +2097,33 @@
+@@ -2083,12 +2098,33 @@
            </ComposerPopoverHost>
          </KeyboardStickyView>
        ) : null}

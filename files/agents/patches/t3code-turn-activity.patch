@@ -1,10 +1,163 @@
 diff --git a/apps/web/src/components/chat/MessagesTimeline.browser.test.tsx b/apps/web/src/components/chat/MessagesTimeline.browser.test.tsx
 --- a/apps/web/src/components/chat/MessagesTimeline.browser.test.tsx
 +++ b/apps/web/src/components/chat/MessagesTimeline.browser.test.tsx
-@@ -400,6 +400,138 @@
-       expect(screen.text()).toContain(command);
+@@ -401,6 +401,307 @@
      },
    );
+
++  it("opens live calls and summaries without unfolding the entire run", async () => {
++    setup();
++    const runId = RunId.make("run-1");
++    const render = (children: Entry[]) => (
++      <MessagesTimeline
++        {...baseProps()}
++        timelineEntries={[message("Check the build", { runId }, "prompt"), ...children]}
++        isWorking runningRunId={runId}
++      />
++    );
++    const parent = work("parent", {
++      runId, label: "Codemode", itemType: "dynamic_tool", tone: "tool", toolLifecycleStatus: "inProgress",
++      projectedItem: v2Item("dynamic_tool", {
++        id: "parent", toolName: "codemode", input: { code: "inspectBuild()" }, status: "running",
++      }),
++    });
++    const child = (id: string, result?: string) => work(id, {
++      runId, label: id, itemType: "command_execution", command: "nix build " + id, tone: "tool",
++      toolLifecycleStatus: result ? "completed" : "inProgress",
++      projectedItem: v2Item("command_execution", {
++        id, title: "bash", input: "nix build " + id, parentItemId: "parent",
++        status: result ? "completed" : "running", output: result,
++      }),
++    });
++    await using screen = await renderElement(render([parent, child("one"), child("two"), child("three"), child("four")]));
++    const query = (selector: string) => screen.container.querySelector<HTMLElement>(selector)!;
++    const header = () => query("[data-turn-activity] button");
++    const status = () => query("[data-turn-status]");
++    const toggle = (id: string) => query('[data-turn-status] [data-work-entry-id="' + id + '"] [role="button"]');
++    expect(header().getAttribute("aria-expanded")).toBe("false");
++    expect(status().querySelectorAll('[data-live-branch="child"]')).toHaveLength(3);
++    expect(status().querySelectorAll(".live-tool-shine")).toHaveLength(4);
++    expect(status().textContent).toContain("+1 more");
++    expect(status().textContent).not.toContain("Working…");
++    const more = () => status().querySelector<HTMLButtonElement>('[data-live-branch="child"] button[aria-expanded]')!;
++    await click(more());
++    await vi.waitFor(() => expect(status().querySelectorAll('[data-live-branch="child"]')).toHaveLength(4));
++    expect(more().textContent).toBe("Show less");
++    expect(status().textContent).toContain("nix build four");
++    expect(header().getAttribute("aria-expanded")).toBe("false");
++    await click(more());
++    await vi.waitFor(() => expect(status().textContent).toContain("+1 more"));
++    expect(status().textContent).toContain("nix build one");
++    expect(status().textContent).not.toContain("Bash ·");
++    const fold = () => status().querySelector<HTMLButtonElement>("[data-activity-branch=parent] button")!;
++    expect(fold().textContent).toContain("4 Tool calls");
++    expect(fold().querySelector("svg")).toBeTruthy();
++    await click(fold());
++    await vi.waitFor(() => expect(fold().getAttribute("aria-expanded")).toBe("false"));
++    expect(status().textContent).not.toContain("nix build one");
++    expect(status().textContent).not.toContain("+1 more");
++    await click(fold());
++    await vi.waitFor(() => expect(toggle("one")).toBeTruthy());
++    await click(toggle("parent"));
++    await vi.waitFor(() => expect(status().textContent).toContain("inspectBuild"));
++    await click(toggle("one"));
++    await vi.waitFor(() => expect(toggle("one").getAttribute("aria-expanded")).toBe("true"));
++    await screen.rerender(render([parent, child("one", "Build succeeded"), child("two")]));
++    await vi.waitFor(() => expect(status().textContent).toContain("Build succeeded"));
++    expect(status().querySelectorAll(".live-tool-shine")).toHaveLength(2);
++    expect(header().getAttribute("aria-expanded")).toBe("false");
++    await click(toggle("one"));
++    expect(status().textContent).not.toContain("Build succeeded");
++    const reasoning = (detail: string) => render([child("done", "Complete"), work("summary", {
++      runId, label: "Thinking", detail: "**Checking build results**\n" + detail,
++      itemType: "reasoning", tone: "thinking", toolLifecycleStatus: "inProgress",
++    })]);
++    await screen.rerender(reasoning("First public detail"));
++    await vi.waitFor(() => expect(status().textContent).toContain("Checking build results"));
++    expect(status().textContent).not.toContain("Thinking");
++    expect(status().querySelector(".activity-working-loader")).toBeNull();
++    expect(status().querySelector(".activity-live-icon svg")).toBeTruthy();
++    expect(status().textContent).not.toContain("Working…");
++    expect(status().textContent).not.toContain("First public detail");
++    await click(toggle("summary"));
++    await vi.waitFor(() => expect(status().textContent).toContain("First public detail"));
++    expect(status().textContent).not.toContain("Thinking");
++    await screen.rerender(reasoning("Updated public detail"));
++    await vi.waitFor(() => expect(status().textContent).toContain("Updated public detail"));
++    await click(toggle("summary"));
++    expect(status().textContent).not.toContain("Updated public detail");
++    expect(header().getAttribute("aria-expanded")).toBe("false");
++  });
++
++  it("retains the last Codemode tree until a public summary arrives", async () => {
++    setup();
++    const runId = RunId.make("run-1");
++    const entries = [
++      message("Check output", { runId }, "user"),
++      message("Checking progress", { role: "assistant", runId }, "progress"),
++      work("parent", {
++        runId, label: "Codemode", itemType: "dynamic_tool", tone: "tool", toolLifecycleStatus: "completed",
++        projectedItem: v2Item("dynamic_tool", { id: "parent", toolName: "codemode", input: { code: "check()" } }),
++      }),
++      work("child", {
++        runId, label: "Check", itemType: "command_execution", tone: "tool", toolLifecycleStatus: "completed",
++        command: "nix build test", projectedItem: v2Item("command_execution", {
++          id: "child", title: "bash", parentItemId: "parent", input: "nix build test", exitCode: 0,
++        }),
++      }),
++    ];
++    const timeline = (items: Entry[]) => (
++      <MessagesTimeline {...baseProps()} timelineEntries={items} isWorking runningRunId={runId} />
++    );
++    await using screen = await renderElement(timeline(entries));
++    const status = () => screen.container.querySelector<HTMLElement>("[data-turn-status]")!;
++    expect(status().textContent).toContain("Codemode");
++    expect(status().textContent).toContain("1 Tool call");
++    expect(status().textContent).toContain("nix build test");
++    expect(status().textContent).toContain("Working…");
++    expect(status().querySelectorAll(".activity-working-loader path")).toHaveLength(8);
++    expect(status().querySelector(".activity-live-icon")).toBeNull();
++    const thought = (detail: string) => work("summary", {
++      runId, label: "Thinking", detail, itemType: "reasoning", tone: "thinking", toolLifecycleStatus: "inProgress",
++    });
++    await screen.rerender(timeline([...entries, thought("")]));
++    expect(status().textContent).toContain("Codemode");
++    await screen.rerender(timeline([...entries, thought("**Checking the result**\nDetails")]));
++    await vi.waitFor(() => expect(status().textContent).toContain("Checking the result"));
++    expect(status().textContent).toContain("Codemode");
++    expect(status().textContent!.indexOf("Codemode")).toBeLessThan(status().textContent!.indexOf("Checking the result"));
++    expect(status().textContent).not.toContain("Working…");
++    await screen.rerender(timeline([...entries, thought("Checking the result"), work("next", {
++      runId, itemType: "command_execution", command: "git status", label: "Bash", tone: "tool", toolLifecycleStatus: "completed",
++    })]));
++    await vi.waitFor(() => expect(status().textContent).toContain("Working…"));
++    expect(status().textContent).toContain("Checking the result");
++    expect(status().textContent).not.toContain("Thinking");
++    expect(status().querySelectorAll(".activity-working-loader")).toHaveLength(1);
++    expect(status().querySelector(".activity-live-icon")).toBeNull();
++    expect(status().querySelectorAll('[data-live-branch="root"]')).toHaveLength(3);
++  });
++
++  it("shows one working timer during automatic context compaction", async () => {
++    setup();
++    const runId = RunId.make("run-1");
++    const entries = [
++      message("Check output", { runId }, "user"),
++      work("call", { runId, label: "Check", command: "ls", tone: "tool", itemType: "command_execution", toolLifecycleStatus: "completed" }),
++      work("compact", {
++        runId, label: "Compacting context", itemType: "compaction", sourceActivityKind: "context-compaction",
++        tone: "info", toolLifecycleStatus: "inProgress",
++        projectedItem: v2Item("compaction", { status: "running", driver: null }),
++      }),
++    ];
++    await using screen = await renderElement(
++      <MessagesTimeline {...baseProps()} timelineEntries={entries} isWorking runningRunId={runId} activeTurnStartedAt={CREATED_AT} />,
++    );
++    expect(screen.text()).toContain("Compacting context");
++    expect(screen.container.querySelector("[data-turn-activity]")?.textContent).toContain("Working for");
++    expect(screen.text().match(/Working for/g)).toHaveLength(1);
++    expect(screen.container.querySelector("[data-turn-status]")).toBeNull();
++  });
 +
 +  it("keeps provider errors visible beside live and settled activity", async () => {
 +    setup();
@@ -47,7 +200,22 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.browser.test.tsx b/ap
 +      screen.container.querySelector<HTMLElement>("[data-turn-activity] button")!;
 +    expect(header().textContent).toContain("Working for");
 +    expect(screen.text()).toContain("API error (502)");
-+    expect(screen.text()).not.toContain("before-retry");
++    const status = screen.container.querySelector("[data-turn-status]");
++    expect(status?.textContent).toContain("after-retry");
++    expect(status?.textContent).toContain("Working…");
++    expect(status?.querySelectorAll("svg").length).toBeGreaterThanOrEqual(2);
++    expect(screen.text().indexOf("after-retry")).toBeGreaterThan(screen.text().indexOf("API error (502)"));
++    await screen.rerender(
++      <MessagesTimeline
++        {...props}
++        timelineEntries={[...entries, work("reasoning", {
++          runId, label: "Thinking", detail: "**Checking mobile output**\nDetails",
++          itemType: "reasoning", tone: "thinking", toolLifecycleStatus: "inProgress",
++        })]}
++        isWorking runningRunId={runId}
++      />,
++    );
++    await vi.waitFor(() => expect(screen.container.querySelector("[data-turn-status]")?.textContent).toContain("Checking mobile output"));
 +    await screen.rerender(
 +      <MessagesTimeline
 +        {...props}
@@ -106,8 +274,8 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.browser.test.tsx b/ap
 +    const header = () =>
 +      screen.container.querySelector<HTMLElement>("[data-turn-activity] button")!;
 +    expect(header().getAttribute("aria-expanded")).toBe("false");
-+    expect(header().textContent).toContain("Failed");
-+    expect(screen.text()).not.toContain("Checking examples");
++    expect(screen.text()).toContain("Failed");
++    expect(screen.text()).toContain("Checking examples");
 +    await click(header());
 +    const children = () => screen.container.querySelectorAll('[data-activity-branch="child"]');
 +    await vi.waitFor(() => expect(children()).toHaveLength(3));
@@ -137,24 +305,28 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.browser.test.tsx b/ap
 +    expect(screen.text()).not.toContain("pnpm run fonts");
 +    expect(screen.text()).toContain("Finished rendering");
 +  });
- 
++
    it.each([13, 20])("only scrolls groups well above the height cap (%i tools)", async (count) => {
      await using screen = await renderTimeline(
+       Array.from({ length: count }, (_, index) =>
 diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/src/components/chat/MessagesTimeline.logic.ts
 --- a/apps/web/src/components/chat/MessagesTimeline.logic.ts
 +++ b/apps/web/src/components/chat/MessagesTimeline.logic.ts
-@@ -1,4 +1,10 @@
+@@ -1,4 +1,13 @@
  import * as DateTime from "effect/DateTime";
 +import {
 +  activitySummary,
 +  failureFilterId,
++  updatesId,
++  visibleUpdates,
++  showActivityStatus,
 +  isActivityTool,
 +  type TurnActivity,
 +} from "./turnActivity";
  import { msg, plural, part } from "gt-react";
  import {
    selectRetainedTurnFoldAssistantIds,
-@@ -572,6 +578,7 @@
+@@ -572,6 +581,7 @@
        createdAt: string;
        groupedEntries: WorkLogEntry[];
        isExpandedToolGroup: boolean;
@@ -162,7 +334,15 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/s
        displayLabel?: string;
      }
    | {
-@@ -624,6 +631,7 @@
+@@ -594,6 +604,7 @@
+     }
+   | {
+       kind: "thinking";
++      activity?: TurnActivity;
+       id: string;
+       createdAt: string | null;
+       /** Replaces "Thinking" while the run has done nothing since launching children that still run. */
+@@ -624,6 +635,7 @@
      }
    | {
        kind: "turn-fold";
@@ -170,18 +350,18 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/s
        deferredWorkItemIds?: ReadonlyArray<string>;
        id: string;
        createdAt: string;
-@@ -797,6 +805,7 @@
+@@ -797,6 +809,7 @@
  }
- 
+
  interface TurnFold {
 +  activity?: TurnActivity;
    runId: RunId;
    anchorEntryId: string;
    createdAt: string;
-@@ -1275,11 +1284,26 @@
+@@ -1275,11 +1288,27 @@
    return retained;
  }
- 
+
 +function staysOutsideActivity(work: WorkLogEntry) {
 +  return (
 +    work.itemType === "error" ||
@@ -196,6 +376,7 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/s
 +
  function deriveTurnFolds(input: {
 +  activityMode: boolean;
++  expandedWorkGroupIds?: ReadonlySet<string> | undefined;
 +  liveRunId: RunId | null;
    timelineEntries: ReadonlyArray<TimelineEntry>;
    terminalAssistantMessageIds: ReadonlySet<string>;
@@ -206,8 +387,8 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/s
    runlessWorkActive: boolean;
    liveSubagentEntryIds: ReadonlySet<string>;
    retainedAssistantReplyEntryIds: ReadonlySet<string>;
-@@ -1300,17 +1324,25 @@
- 
+@@ -1300,17 +1329,25 @@
+
    const foldsByAnchorEntryId = new Map<string, TurnFold>();
    for (const [runId, group] of groupsByRunId) {
 +    const activityMode =
@@ -235,7 +416,7 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/s
        continue;
      }
      const hiddenEntryIds = new Set<string>();
-@@ -1321,18 +1353,37 @@
+@@ -1321,18 +1358,37 @@
      const terminalEntryIndex = terminalEntry
        ? group.entries.indexOf(terminalEntry)
        : group.entries.length;
@@ -247,6 +428,7 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/s
      const visibleCompactionId = group.entries.findLast(timelineEntryIsCompaction)?.id;
      for (const [index, entry] of group.entries.entries()) {
 -      if (entry === terminalEntry) {
+-        continue;
 +      if (!activityMode && entry === terminalEntry) continue;
 +      if (activityMode && entry.kind === "message") {
 +        const item = entry.projectedItem?.item;
@@ -255,17 +437,16 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/s
 +          entry.message.streaming ||
 +          phase === "final_answer" ||
 +          entry.message.attachments?.length ||
-+          (entry === terminalEntry && (!live || (phase !== "commentary" && index >= lastToolIndex)))
++          (entry === terminalEntry && phase !== "commentary" && (!live || index >= lastToolIndex))
 +        )
 +          continue;
-+      }
+       }
 +      if (
 +        activityMode &&
 +        entry.kind === "work" &&
 +        (staysOutsideActivity(entry.entry) || entry.entry.viewedImagePath)
 +      )
-         continue;
--      }
++        continue;
        const isCompaction = timelineEntryIsCompaction(entry);
        const isFoldableTrailingActivity =
          entry.kind === "work" &&
@@ -276,7 +457,7 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/s
          continue;
        }
        if (
-@@ -1403,14 +1454,18 @@
+@@ -1403,14 +1459,18 @@
      const segmentHiddenIds = (entries: ReadonlyArray<TimelineEntry>) =>
        new Set(entries.flatMap((entry) => (hiddenEntryIds.has(entry.id) ? [entry.id] : [])));
      const firstSegment = group.entries.slice(0, group.steerSegments[0]?.startIndex);
@@ -289,7 +470,7 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/s
 -      label,
 -    });
 +    const activity = (entries: TimelineEntry[], active: boolean) =>
-+      activityMode ? { activity: activitySummary(entries, active) } : {};
++      activityMode ? { activity: activitySummary(entries, active, input.expandedWorkGroupIds) } : {};
 +    if (!activityMode || hidesNonCompactionWork(firstSegment))
 +      foldsByAnchorEntryId.set(group.anchorEntryId, {
 +        ...activity(firstSegment, live && !group.steerSegments.length),
@@ -303,7 +484,7 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/s
      for (const [index, { startIndex, steer }] of group.steerSegments.entries()) {
        const entries = group.entries.slice(startIndex, group.steerSegments[index + 1]?.startIndex);
        const anchorEntry = entries[0];
-@@ -1423,6 +1478,7 @@
+@@ -1423,6 +1483,7 @@
            .reduce<string | null>(maxIsoTimestamp, null) ?? steer.createdAt,
        );
        foldsByAnchorEntryId.set(anchorEntry.id, {
@@ -311,7 +492,7 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/s
          runId: RunId.make(`${runId}:steer:${steer.id}`),
          anchorEntryId: anchorEntry.id,
          createdAt: steer.createdAt,
-@@ -1732,10 +1788,13 @@
+@@ -1732,10 +1793,13 @@
      isWorking: input.isWorking,
    });
    return deriveTurnFolds({
@@ -326,11 +507,12 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/s
      runlessWorkActive: input.isWorking && input.runlessWorkActive === true,
      liveSubagentEntryIds: liveSubagentCardEntryIds(timelineEntries),
      retainedAssistantReplyEntryIds: new Set([
-@@ -1826,10 +1885,13 @@
+@@ -1826,10 +1890,14 @@
      input.toolCallVisibility === "zen"
        ? new Map<string, TurnFold>()
        : deriveTurnFolds({
 +          activityMode: input.toolCallVisibility === "showAll",
++          expandedWorkGroupIds: input.expandedWorkGroupIds,
 +          liveRunId: input.isWorking ? unsettledRunId : null,
            timelineEntries: timelineEntries,
            terminalAssistantMessageIds,
@@ -341,13 +523,14 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/s
            runlessWorkActive,
            liveSubagentEntryIds,
            retainedAssistantReplyEntryIds: new Set([
-@@ -1841,7 +1903,19 @@
+@@ -1841,11 +1909,37 @@
    const timelineEntryById = new Map(timelineEntries.map((entry) => [entry.id, entry]));
    const collapsedEntryIds = new Set<string>();
    const collapsedFoldMemberIds = new Set<string>();
 +  const activityEntryIds = new Set<string>();
 +  const failuresOnlyIds = new Set<string>();
 +  let hasLiveActivity = false;
++  let collapsedLive: TurnActivity | undefined;
    for (const fold of foldsByAnchorEntryId.values()) {
 +    if (fold.activity) {
 +      hasLiveActivity ||= fold.activity.live;
@@ -361,25 +544,42 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/s
      if (!input.expandedRunIds?.has(fold.runId)) {
        for (const entryId of fold.hiddenEntryIds) {
          collapsedEntryIds.add(entryId);
-@@ -1879,7 +1953,7 @@
+       }
++      if (fold.activity) {
++        const updates: string[] = [];
++        for (const id of fold.hiddenEntryIds) {
++          const entry = timelineEntryById.get(id);
++          if (entry?.kind === "message" && entry.message.role === "assistant" && entry.message.text.trim())
++            updates.push(id);
++        }
++        const shown = visibleUpdates(
++          fold.activity, updates, input.expandedWorkGroupIds?.has(updatesId(fold.runId)) === true, 2,
++        );
++        for (const id of shown) collapsedEntryIds.delete(id);
++        if (fold.activity.live) collapsedLive = fold.activity;
++      }
+       for (const entryId of fold.entryIds) {
+         collapsedFoldMemberIds.add(entryId);
+       }
+@@ -1879,7 +1973,7 @@
      : timelineEntries.length;
- 
+
    const activeToolEntries: Array<Extract<TimelineEntry, { kind: "work" }>> = [];
 -  if (input.isWorking && (unsettledRunId !== null || runlessWorkActive)) {
 +  if (!hasLiveActivity && input.isWorking && (unsettledRunId !== null || runlessWorkActive)) {
      let tailAttemptId: string | null | undefined;
      for (let index = timelineEntries.length - 1; index >= activeTurnHeaderIndex; index -= 1) {
        const entry = timelineEntries[index]!;
-@@ -2038,7 +2112,7 @@
+@@ -2038,7 +2132,7 @@
      zenAnswerLanded ||
      (runningCompactionRunId !== null && activeCompactionRunId === null);
    const appendWorkingRow = () => {
 -    if (workingRowSuppressed) return;
-+    if (workingRowSuppressed || (hasLiveActivity && !hasActiveCompaction)) return;
++    if (workingRowSuppressed || hasLiveActivity) return;
      nextRows.push({
        kind: "working",
        id: "working-indicator-row",
-@@ -2049,7 +2123,7 @@
+@@ -2049,7 +2143,7 @@
        ...(activeCompactionRunId !== null ? { compacting: true as const } : {}),
      });
    };
@@ -388,7 +588,7 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/s
    const hasActiveCompaction =
      activeCompactionEntry !== undefined || (activeRunIsCompaction && !compactionRunFinished);
    const appendActiveWorkRows = () => {
-@@ -2102,6 +2176,16 @@
+@@ -2102,6 +2196,17 @@
        nextRows.push({
          kind: "turn-fold",
          id: `turn-fold:${turnFold.runId}`,
@@ -396,6 +596,7 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/s
 +          ? {
 +              activity: {
 +                ...turnFold.activity,
++                terminalFailure: input.latestRun?.status === "failed" && input.latestRun.runId === turnFold.runId,
 +                failuresOnly:
 +                  turnFold.activity.failures > 0 &&
 +                  input.expandedWorkGroupIds?.has(failureFilterId(turnFold.runId)) === true,
@@ -405,8 +606,8 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/s
          ...(deferredWorkItemIds.length > 0 ? { deferredWorkItemIds } : {}),
          createdAt: turnFold.createdAt,
          historyEndOrdinal: expanded
-@@ -2213,8 +2297,11 @@
- 
+@@ -2213,8 +2318,11 @@
+
      if (timelineEntry.kind === "work") {
        if (
 +        (input.toolCallVisibility === "showAll" && staysOutsideActivity(timelineEntry.entry)) ||
@@ -418,7 +619,7 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/s
          (timelineEntry.entry.itemType === "error" &&
            timelineEntry.entry.toolLifecycleStatus === "failed") ||
          timelineEntry.entry.tone === "error" ||
-@@ -2240,6 +2327,8 @@
+@@ -2240,6 +2348,8 @@
          if (
            !nextEntry ||
            nextEntry.kind !== "work" ||
@@ -427,7 +628,7 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/s
            nextEntry.entry.sourceActivityKind === "context-compaction" ||
            (nextEntry.entry.itemType === "error" &&
              nextEntry.entry.toolLifecycleStatus === "failed") ||
-@@ -2268,7 +2357,19 @@
+@@ -2268,7 +2378,19 @@
        );
        if (visibleGroupedEntries.length > 0) {
          const activeInProgressToolEntries = visibleGroupedEntries.filter(workEntryIsInActiveRun);
@@ -448,7 +649,34 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/s
            const groupId = workGroupId(timelineEntry.id);
            const expanded = input.expandedWorkGroupIds?.has(groupId) ?? false;
            const latestActiveToolEntry = activeInProgressToolEntries.at(-1)!;
-@@ -2988,6 +3089,12 @@
+@@ -2574,7 +2696,9 @@
+     !setupOwnsWorkingSlot &&
+     !hasActiveCompaction &&
+     !compactionOnlyRunFinished &&
+-    (latestToolFailed || (!hasActivityRow && !input.pendingApprovalRequestIds?.size))
++    (latestToolFailed ||
++      ((!hasActivityRow || (collapsedLive && showActivityStatus(collapsedLive))) &&
++        !input.pendingApprovalRequestIds?.size))
+   ) {
+     const failedGroupAnchor = latestToolFailed ? activeWorkAnchor : undefined;
+     if (failedGroupAnchor) {
+@@ -2601,6 +2725,7 @@
+         kind: "thinking",
+         id: LIVE_ACTIVITY_ROW_ID,
+         createdAt: input.activeTurnStartedAt ?? null,
++        ...(collapsedLive ? { activity: collapsedLive } : {}),
+         ...(waitingOn > 0 ? { label: waitingOnSubagentsLabel(waitingOn, resolve) } : {}),
+       });
+     }
+@@ -2964,6 +3089,7 @@
+       const bt = b as typeof a;
+       return (
+         a.createdAt === bt.createdAt &&
++        Equal.equals(a.activity, bt.activity) &&
+         a.groupId === bt.groupId &&
+         a.expanded === bt.expanded &&
+         a.label === bt.label
+@@ -2988,6 +3114,12 @@
      case "attempt-fold":
      case "turn-fold": {
        const bf = b as typeof a;
@@ -461,7 +689,7 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/s
        const anchors = a.deferredWorkItemIds ?? [];
        const nextAnchors = bf.deferredWorkItemIds ?? [];
        return (
-@@ -3057,6 +3164,7 @@
+@@ -3057,6 +3189,7 @@
        const bw = b as typeof a;
        return (
          a.isExpandedToolGroup === bw.isExpandedToolGroup &&
@@ -502,7 +730,7 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.tsx b/apps/web/src/co
    );
 +  if (row.activity)
 +    return <TurnActivityHeader row={row} activity={row.activity} onToggle={toggle} />;
- 
+
    return (
      <div className="group/timeline-row border-b border-border/60 pb-2 pe-0.5 pt-1">
 diff --git a/apps/web/src/components/chat/TimelineV2EventRow.tsx b/apps/web/src/components/chat/TimelineV2EventRow.tsx
@@ -525,16 +753,36 @@ diff --git a/apps/web/src/components/chat/TimelineWorkEntryRow.tsx b/apps/web/sr
  import { useLinkedEnvironments } from "../../state/peerLinks";
  import { useEnvironmentQuerySelector } from "../../state/query";
 +import { formatDiffCount } from "@t3tools/client-runtime/diff-count";
-+import { Spinner } from "../ui/spinner";
-+import { activityCommandLabel, activityDuration } from "./turnActivity";
++import { observeVisibleAnimation } from "../../lib/visibleAnimation";
++import { activityCommandLabel, activityDuration, activityThought } from "./turnActivity";
  import { workEntryDisplayLabel, workEntryReadOutput } from "./MessagesTimeline.logic";
  import { cn } from "~/lib/utils";
  import type { MessageResolver } from "~/i18n/messages";
-@@ -396,7 +399,11 @@
-       ? workEntry.toolLifecycleStatus === "inProgress"
-         ? gt`Thinking`
-         : gt`Thought`
+@@ -297,6 +300,8 @@
+   workspaceRoot: string | undefined;
+   displayLabel?: string | undefined;
+   groupAnchorKey?: string;
++  activityPreview?: boolean;
++  timer?: import("react").ReactNode;
+ };
+
+ export const SimpleWorkEntryRow = memo(function SimpleWorkEntryRow(props: WorkEntryRowProps) {
+@@ -391,12 +396,17 @@
+   const questionHeading = workEntry.questionAnswer
+     ? getQuestionTextPreview(workEntry.questionAnswer)
+     : "";
+-  const previewText =
+-    isReasoning && expanded
+-      ? workEntry.toolLifecycleStatus === "inProgress"
+-        ? gt`Thinking`
+-        : gt`Thought`
 -      : questionHeading || (displayLabel ?? workEntryDisplayLabel(workEntry, workspaceRoot, m));
++  const payloadItem = workEntry.projectedItem?.item;
++  const recovered = payloadItem?.type === "error" && payloadItem.retry && payloadItem.status === "completed";
++  const previewText = recovered
++    ? "✓ " + workEntry.label
++    : isReasoning && expanded
++      ? displayLabel ?? (activityThought(workEntry) || gt`Thought`)
 +      : questionHeading ||
 +        (displayLabel ??
 +          (workEntry.command?.trim() && !expanded
@@ -543,15 +791,79 @@ diff --git a/apps/web/src/components/chat/TimelineWorkEntryRow.tsx b/apps/web/sr
    const item = workEntry.projectedItem?.item;
    const labelOnly = item !== undefined && inspectorRepeatsLabel(item, previewText);
    const labelRef = useRef<HTMLSpanElement>(null);
-@@ -493,6 +500,7 @@
+@@ -493,6 +503,8 @@
      );
    }
    const iconConfig = workToneIcon(workEntry.tone);
-+  const elapsed = activityDuration(workEntry);
++  const running = workEntry.toolLifecycleStatus === "inProgress" && (isReasoning || workEntry.tone === "tool");
++  const elapsed = running ? null : activityDuration(workEntry);
    const showWarningIndicator = workEntry.sourceActivityKind === "runtime.warning";
    const showFailedIndicator =
      !showWarningIndicator && workEntryDisplayIndicatesToolFailure(workEntry);
-@@ -712,6 +720,34 @@
+@@ -501,7 +513,9 @@
+     showFailedIndicator &&
+     (workEntrySignalsSevereFailure(workEntry) || !workLogEntryIsToolLike(workEntry));
+   const entryIconName =
+-    showWarningIndicator || showDestructiveRowStyle ? "circle-alert" : workEntryIconName(workEntry);
++    showWarningIndicator || showDestructiveRowStyle ? "circle-alert"
++      : payloadItem?.type === "dynamic_tool" && payloadItem.toolName === "codemode" ? "code"
++      : workEntryIconName(workEntry);
+   const entryToolIcon =
+     showWarningIndicator || showDestructiveRowStyle
+       ? undefined
+@@ -587,16 +601,15 @@
+           ? Boolean(workEntry.detail?.trim())
+           : Boolean(viewedImage || workEntry.questionAnswer || inspectorHasDetail(item));
+   const iconWrapperClass = cn(
+-    "flex size-4 items-center justify-center",
++    "relative flex size-4 items-center justify-center",
++    running && "activity-live-icon",
+     showWarningIndicator
+       ? "text-warning"
+       : showDestructiveRowStyle
+         ? "text-destructive"
+         : showFailedIndicator
+           ? failedToolIconClassName
+-          : workEntry.tone === "tool"
+-            ? "text-icon-muted"
+-            : iconConfig.className,
++          : running ? "text-info-foreground" : workEntry.tone === "tool" ? "text-icon-muted" : iconConfig.className,
+   );
+   const headingClass = showWarningIndicator
+     ? "font-medium text-warning"
+@@ -645,13 +658,13 @@
+             icon={entryToolIcon}
+             fallbackName={entryIconName}
+             className="block size-4 shrink-0 stroke-2"
+-            muted
++            muted={!running}
+           />
+         </span>
+       }
+       label={
+         <div className="min-w-0 flex-1 overflow-hidden">
+-          <p className="flex min-w-0 w-full items-baseline gap-1.5 text-sm leading-relaxed">
++          <p ref={running ? observeVisibleAnimation : undefined} className="flex min-w-0 w-full items-baseline gap-1.5 text-sm leading-relaxed">
+             <span
+               ref={labelRef}
+               onClick={
+@@ -669,12 +682,13 @@
+                   : undefined
+               }
+               className={cn(
+-                answerPreview || mcpSignIn ? "min-w-0" : "min-w-0 flex-1",
++                answerPreview || mcpSignIn || running ? "min-w-0" : "min-w-0 flex-1",
+                 wrapLabel ? "whitespace-pre-wrap select-text! wrap-anywhere" : "truncate",
+                 headingClass,
++                running && "live-tool-shine max-w-full font-medium text-foreground",
+               )}
+             >
+-              {isReasoning && !expanded ? (
++              {isReasoning && !expanded && !props.activityPreview ? (
+                 <ChatMarkdown
+                   inline
+                   text={sliceThoughtPreviewSource(workEntry.detail ?? previewText)}
+@@ -712,8 +726,36 @@
        }
        trailing={
          <>
@@ -567,8 +879,8 @@ diff --git a/apps/web/src/components/chat/TimelineWorkEntryRow.tsx b/apps/web/sr
 +                )}
 +              </span>
 +            )}
-+          {workEntry.toolLifecycleStatus === "inProgress" && workEntry.tone === "tool" && (
-+            <Spinner size="xs" aria-label={gt`Running`} />
++          {props.timer && (
++            <span className="shrink-0 text-xs font-medium text-info-foreground tabular-nums">{props.timer}</span>
 +          )}
 +          {showFailedIndicator && !showDestructiveRowStyle && (
 +            <span className="shrink-0 text-xs text-destructive">
@@ -578,23 +890,27 @@ diff --git a/apps/web/src/components/chat/TimelineWorkEntryRow.tsx b/apps/web/sr
 +                : ""}
 +            </span>
 +          )}
-+          {elapsed && workEntry.tone === "tool" && (
-+            <span className="shrink-0 text-xs text-muted-foreground tabular-nums max-sm:hidden">
++          {elapsed && (props.activityPreview || workEntry.tone === "tool") && (
++            <span className={cn("shrink-0 text-xs text-muted-foreground tabular-nums", !props.activityPreview && "max-sm:hidden")}>
 +              {elapsed}
 +            </span>
 +          )}
            {/* Notices skip the timestamp so hovering never moves Sign in. */}
-           {item?.type !== "system_notice" ? (
+-          {item?.type !== "system_notice" ? (
++          {!props.activityPreview && item?.type !== "system_notice" ? (
              <TimelineRowTimestamp
+               createdAt={workEntry.createdAt}
+               timestampFormat={timestampFormat}
 diff --git a/apps/web/src/components/chat/TimelineWorkGroupRows.tsx b/apps/web/src/components/chat/TimelineWorkGroupRows.tsx
 --- a/apps/web/src/components/chat/TimelineWorkGroupRows.tsx
 +++ b/apps/web/src/components/chat/TimelineWorkGroupRows.tsx
-@@ -18,7 +18,25 @@
+@@ -18,7 +18,29 @@
  import { workEntryDisplayIndicatesToolFailure } from "../../session-logic";
  import ChatMarkdown from "../ChatMarkdown";
  import { assetMediaActionsSource } from "./ChatMarkdownMedia";
 -import { Minimize2Icon, XIcon } from "lucide-react";
 +import {
++  LoaderIcon,
 +  Minimize2Icon,
 +  XIcon,
 +  FileTextIcon,
@@ -609,14 +925,17 @@ diff --git a/apps/web/src/components/chat/TimelineWorkGroupRows.tsx b/apps/web/s
 +import {
 +  activityBranches,
 +  activityRows,
-+  activityCommandLabel,
++  type Branch,
++  activityThought,
++  activityStartedAt,
 +  failureFilterId,
++  updatesId,
 +  type TurnActivity,
 +} from "./turnActivity";
  import { Button } from "../ui/button";
  import { getVirtualizedScrollFadeClassName } from "../ui/scroll-area";
  import {
-@@ -68,11 +86,13 @@
+@@ -68,11 +90,13 @@
    anchorKey,
    groupedEntries,
    isExpandedToolGroup,
@@ -630,7 +949,7 @@ diff --git a/apps/web/src/components/chat/TimelineWorkGroupRows.tsx b/apps/web/s
    displayLabel?: string | undefined;
  }) {
    const { workspaceRoot, routeThreadKey, pendingApprovals } = use(TimelineRowCtx);
-@@ -95,6 +115,7 @@
+@@ -95,6 +119,7 @@
          key={`${routeThreadKey}:${anchorKey}`}
          anchorKey={anchorKey}
          entries={nonEmptyEntries}
@@ -638,11 +957,10 @@ diff --git a/apps/web/src/components/chat/TimelineWorkGroupRows.tsx b/apps/web/s
          groupedEntries={groupedEntries}
          workspaceRoot={workspaceRoot}
        />
-@@ -115,6 +136,112 @@
-     </section>
+@@ -116,6 +141,113 @@
    );
  });
-+
+
 +export function TurnActivityHeader({
 +  row,
 +  activity,
@@ -652,25 +970,16 @@ diff --git a/apps/web/src/components/chat/TimelineWorkGroupRows.tsx b/apps/web/s
 +  activity: TurnActivity;
 +  onToggle: () => void;
 +}) {
-+  const { timestampFormat, workspaceRoot, onToggleWorkGroup } = use(TimelineRowCtx);
++  const { timestampFormat, onToggleWorkGroup } = use(TimelineRowCtx);
 +  const gt = useGT();
-+  const m = useMessages();
 +  const totals = [
 +    [activity.files, activity.files === 1 ? gt`File` : gt`Files`, FileTextIcon],
 +    [activity.commands, activity.commands === 1 ? gt`Command` : gt`Commands`, TerminalIcon],
 +    [activity.tools, activity.tools === 1 ? gt`Tool` : gt`Tools`, WrenchIcon],
 +    [activity.agents, activity.agents === 1 ? gt`Agent` : gt`Agents`, BotIcon],
 +  ] as const;
-+  const current = activity.preview;
-+  const preview = activity.waiting
-+    ? gt`Waiting for approval`
-+    : activity.running > 1
-+      ? gt`Running` + " × " + activity.running
-+      : current
-+        ? current.command
-+          ? activityCommandLabel(current.command)
-+          : liveWorkEntryLabel(current, workspaceRoot, true, m)
-+        : null;
++  const updates = activity.updates;
++  const filtered = row.expanded && activity.failuresOnly;
 +  return (
 +    <div
 +      data-turn-activity
@@ -685,7 +994,7 @@ diff --git a/apps/web/src/components/chat/TimelineWorkGroupRows.tsx b/apps/web/s
 +          className="flex min-w-0 flex-1 cursor-pointer flex-col gap-1 rounded-md px-1 text-left text-sm leading-relaxed text-muted-foreground tabular-nums hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
 +        >
 +          <span className="flex w-full flex-wrap items-center gap-x-3 gap-y-1">
-+            <span className="inline-flex items-center gap-1 whitespace-nowrap text-foreground/90">
++            <span className="inline-flex items-center gap-1 whitespace-nowrap text-muted-foreground">
 +              {activity.live ? (
 +                <T>
 +                  Working for <WorkingTimer createdAt={row.createdAt} />
@@ -708,29 +1017,23 @@ diff --git a/apps/web/src/components/chat/TimelineWorkGroupRows.tsx b/apps/web/s
 +                </span>
 +              ) : null,
 +            )}
-+            {activity.failures > 0 && !row.expanded && (
-+              <span className="inline-flex items-center gap-1 whitespace-nowrap text-destructive">
-+                <CircleAlertIcon className="size-3.5" />
-+                {activity.failures} {gt`Failed`}
-+              </span>
-+            )}
 +          </span>
-+          {activity.live && preview && !row.expanded && (
-+            <span className="flex w-full min-w-0 items-center gap-2 ps-0.5">
-+              <Spinner size="sm" className="shrink-0" aria-hidden />
-+              <span className="truncate text-secondary-label">{preview}</span>
-+            </span>
-+          )}
 +        </button>
-+        {activity.failures > 0 && row.expanded && (
++        {activity.failures > 0 && (
 +          <button
 +            type="button"
-+            aria-pressed={activity.failuresOnly}
-+            onClick={() => onToggleWorkGroup(failureFilterId(row.runId), row.id)}
-+            className="inline-flex min-h-6 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-md px-1 text-sm text-destructive hover:bg-destructive/10 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
++            aria-pressed={filtered}
++            onClick={() => {
++              if (!row.expanded) onToggle();
++              if (row.expanded || !activity.failuresOnly) onToggleWorkGroup(failureFilterId(row.runId), row.id);
++            }}
++            className={cn(
++              "inline-flex min-h-6 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-md px-1 text-sm hover:bg-muted focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
++              activity.terminalFailure ? "text-destructive" : "text-warning-foreground",
++            )}
 +          >
 +            <CircleAlertIcon className="size-3.5" />
-+            {activity.failuresOnly ? (
++            {filtered ? (
 +              gt`Show all`
 +            ) : (
 +              <>
@@ -745,36 +1048,36 @@ diff --git a/apps/web/src/components/chat/TimelineWorkGroupRows.tsx b/apps/web/s
 +          className="ms-auto"
 +        />
 +      </div>
++      {!row.expanded && updates && updates.earlier > 0 && (
++        <button
++          type="button"
++          data-turn-updates
++          aria-expanded={updates.expanded}
++          onClick={() => onToggleWorkGroup(updatesId(row.runId), row.id)}
++          className="mt-1 inline-flex min-h-6 cursor-pointer items-center gap-1 rounded-md px-1 text-sm text-secondary-label hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
++        >
++          {updates.expanded ? <ChevronDownIcon className="size-3.5" /> : <ChevronRightIcon className="size-3.5" />}
++          {updates.expanded
++            ? gt`Hide updates`
++            : activity.live
++              ? updates.earlier + " " + (updates.earlier === 1 ? gt`earlier update` : gt`earlier updates`)
++              : updates.count + " " + (updates.count === 1 ? gt`update` : gt`updates`)}
++        </button>
++      )}
 +    </div>
 +  );
 +}
- 
++
  function WorkingTimer({ createdAt }: { createdAt: string }) {
    const { activeThreadEnvironmentId } = use(TimelineRowCtx);
-@@ -175,6 +302,7 @@
+   return (
+@@ -174,7 +306,135 @@
+   });
  }
- 
- function ExpandedWorkGroupEntries({
-+  failuresOnly,
-   anchorKey,
-   entries,
-   groupedEntries,
-@@ -182,13 +310,33 @@
- }: {
-   anchorKey: string;
-   entries: TimelineWorkEntry[];
-+  failuresOnly: boolean | undefined;
-   groupedEntries: ReadonlyArray<TimelineWorkEntry>;
-   workspaceRoot: string | undefined;
- }) {
-   const { workGroupViewState: viewState, onToggleWorkEntry } = use(TimelineRowCtx);
-+  const branches = failuresOnly === undefined ? undefined : activityBranches(entries);
+
++function useActivityBranches(anchorKey: string) {
++  const { workGroupViewState: viewState, onToggleWorkEntry } = use(TimelineRowCtx);
 +  const [collapsed, setCollapsed] = useState(() => new Set(viewState.collapsedBranches));
-+  const filter = failuresOnly === true;
-+  const visible =
-+    branches?.size || filter
-+      ? activityRows(entries, filter ? new Set<string>() : collapsed, filter, branches)
-+      : entries;
 +  const toggleBranch = (id: string) => {
 +    onToggleWorkEntry(anchorKey);
 +    const next = new Set(collapsed);
@@ -787,6 +1090,139 @@ diff --git a/apps/web/src/components/chat/TimelineWorkGroupRows.tsx b/apps/web/s
 +    }
 +    setCollapsed(next);
 +  };
++  return { collapsed, toggleBranch };
++}
++
++function ActivityBranchRow({ item, branch, closed, filter = false, toggleBranch, children: entry }: {
++  item: TimelineWorkEntry;
++  branch: Branch | undefined;
++  closed: boolean;
++  filter?: boolean;
++  toggleBranch: (id: string) => void;
++  children: ReactNode;
++}) {
++  const gt = useGT();
++  if (!branch) return entry;
++  return (
++    <div
++      key={item.id}
++      data-activity-branch={branch.nested ? "child" : "parent"}
++      className={cn(
++        "relative",
++        branch.nested &&
++          "ps-6 before:absolute before:start-[13px] before:top-0 before:h-3 before:w-2 before:rounded-bl-md before:border-s before:border-b before:border-icon-muted/40",
++        branch.nested &&
++          !branch.last &&
++          "after:absolute after:start-[13px] after:inset-y-0 after:border-s after:border-icon-muted/40",
++      )}
++    >
++      {branch.children ? (
++        <div className="flex min-w-0 flex-wrap items-start gap-1">
++          <button
++            type="button"
++            aria-expanded={!closed}
++            disabled={filter}
++            onClick={() => toggleBranch(item.id)}
++            className={cn(
++              "inline-flex min-h-6 shrink-0 cursor-pointer items-center gap-1 rounded-md px-1 text-sm tabular-nums hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
++              item.toolLifecycleStatus === "inProgress" ? "font-medium text-info-foreground" : "text-secondary-label",
++            )}
++          >
++            <GitForkIcon className="mx-0.5 size-4" />
++            {branch.children} {branch.children === 1 ? gt`Tool call` : gt`Tool calls`}
++            {closed && branch.failed > 0 && (
++              <span className="text-destructive">
++                · {branch.failed} {gt`Failed`}
++              </span>
++            )}
++            {closed ? (
++              <ChevronRightIcon className="size-3.5" />
++            ) : (
++              <ChevronDownIcon className="size-3.5" />
++            )}
++          </button>
++          <div className="min-w-24 flex-1">{entry}</div>
++        </div>
++      ) : (
++        entry
++      )}
++    </div>
++  );
++}
++
++function ActivityStatus({ activity, anchorKey, label }: {
++  activity: TurnActivity;
++  anchorKey: string;
++  label: string | undefined;
++}) {
++  const gt = useGT();
++  const { workspaceRoot, onToggleWorkGroup } = use(TimelineRowCtx);
++  const { collapsed, toggleBranch } = useActivityBranches(anchorKey);
++  const rows = activity.recent ?? [];
++  return (
++    <div data-turn-status className="min-w-0 text-sm leading-6">
++      <WorkLogList>
++        {rows.map(({ work, branch, more }) => {
++          if (branch?.parentId && collapsed.has(branch.parentId)) return null;
++          const running = work.toolLifecycleStatus === "inProgress";
++          const thought = work.itemType === "reasoning" ? activityThought(work) || gt`Thinking` : undefined;
++          return (
++            <div key={work.id} data-live-branch={branch?.nested ? "child" : "root"}>
++              <ActivityBranchRow item={work} branch={branch} closed={collapsed.has(work.id)} toggleBranch={toggleBranch}>
++                <SimpleWorkEntryRow
++                  workEntry={work}
++                  workspaceRoot={workspaceRoot}
++                  groupAnchorKey={anchorKey}
++                  displayLabel={thought}
++                  activityPreview
++                  timer={running ? <WorkingTimer createdAt={activityStartedAt(work)} /> : null}
++                />
++              </ActivityBranchRow>
++              {more ? (
++                <div className="relative ps-8 before:absolute before:start-[13px] before:top-0 before:h-3 before:w-2 before:rounded-bl-md before:border-s before:border-b before:border-icon-muted/40">
++                  <button
++                    type="button"
++                    aria-expanded={more.expanded}
++                    onClick={() => onToggleWorkGroup(more.id, anchorKey)}
++                    className="min-h-6 cursor-pointer rounded px-1 text-xs text-secondary-label hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
++                  >
++                    {more.expanded ? gt`Show less` : gt`+${{ count: more.count }} more`}
++                  </button>
++                </div>
++              ) : null}
++            </div>
++          );
++        })}
++      </WorkLogList>
++      {activity.overflow ? <div className="ps-1 text-xs text-muted-foreground">+{activity.overflow} {gt`running`}</div> : null}
++      {(!activity.running || label) && (
++        <LiveActivityRow label={label ?? gt`Working…`} iconName={label ? "bot" : "working"} active shimmer />
++      )}
++    </div>
++  );
++}
++
+ function ExpandedWorkGroupEntries({
++  failuresOnly,
+   anchorKey,
+   entries,
+   groupedEntries,
+@@ -182,13 +442,21 @@
+ }: {
+   anchorKey: string;
+   entries: TimelineWorkEntry[];
++  failuresOnly: boolean | undefined;
+   groupedEntries: ReadonlyArray<TimelineWorkEntry>;
+   workspaceRoot: string | undefined;
+ }) {
+   const { workGroupViewState: viewState, onToggleWorkEntry } = use(TimelineRowCtx);
++  const branches = failuresOnly === undefined ? undefined : activityBranches(entries);
++  const { collapsed, toggleBranch } = useActivityBranches(anchorKey);
++  const filter = failuresOnly === true;
++  const visible =
++    branches?.size || filter
++      ? activityRows(entries, filter ? new Set<string>() : collapsed, filter, branches)
++      : entries;
    const gt = useGT();
    const [initialScrollIndex] = useState(() =>
 -    resolveWorkGroupScrollIndex(entries, viewState.scrollPositions.get(anchorKey)),
@@ -794,67 +1230,25 @@ diff --git a/apps/web/src/components/chat/TimelineWorkGroupRows.tsx b/apps/web/s
    );
    const [restoringPosition, setRestoringPosition] = useState(initialScrollIndex !== undefined);
    const listRef = useRef<LegendListRef>(null);
-@@ -274,9 +422,56 @@
-     return observeResize(content ? [element, content] : element, updateLayout);
+@@ -275,7 +543,16 @@
    }, [fitsWithAllowance, updateScrollFades]);
- 
--  const renderEntry = ({ item }: { item: TimelineWorkEntry }) => (
+
+   const renderEntry = ({ item }: { item: TimelineWorkEntry }) => (
 -    <SimpleWorkEntryRow key={item.id} workEntry={item} workspaceRoot={workspaceRoot} />
--  );
-+  const renderEntry = ({ item }: { item: TimelineWorkEntry }) => {
-+    const branch = branches?.get(item.id);
-+    const entry = (
-+      <SimpleWorkEntryRow key={item.id} workEntry={item} workspaceRoot={workspaceRoot} />
-+    );
-+    if (!branch) return entry;
-+    const closed = !filter && collapsed.has(item.id);
-+    return (
-+      <div
-+        key={item.id}
-+        data-activity-branch={branch.nested ? "child" : "parent"}
-+        className={cn(
-+          "relative",
-+          branch.nested &&
-+            "ps-6 before:absolute before:start-[13px] before:top-0 before:h-3 before:w-2 before:rounded-bl-md before:border-s before:border-b before:border-icon-muted/40",
-+          branch.nested &&
-+            !branch.last &&
-+            "after:absolute after:start-[13px] after:inset-y-0 after:border-s after:border-icon-muted/40",
-+        )}
-+      >
-+        {branch.children ? (
-+          <div className="flex min-w-0 flex-wrap items-start gap-1">
-+            <button
-+              type="button"
-+              aria-expanded={!closed}
-+              disabled={filter}
-+              onClick={() => toggleBranch(item.id)}
-+              className="inline-flex min-h-6 shrink-0 cursor-pointer items-center gap-1 rounded-md px-1 text-sm text-secondary-label tabular-nums hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-+            >
-+              <GitForkIcon className="mx-0.5 size-4 text-icon-muted" />
-+              {branch.children} {branch.children === 1 ? gt`Tool call` : gt`Tool calls`}
-+              {closed && branch.failed > 0 && (
-+                <span className="text-destructive">
-+                  · {branch.failed} {gt`Failed`}
-+                </span>
-+              )}
-+              {closed ? (
-+                <ChevronRightIcon className="size-3.5" />
-+              ) : (
-+                <ChevronDownIcon className="size-3.5" />
-+              )}
-+            </button>
-+            <div className="min-w-24 flex-1">{entry}</div>
-+          </div>
-+        ) : (
-+          entry
-+        )}
-+      </div>
-+    );
-+  };
- 
++    <ActivityBranchRow
++      key={item.id}
++      item={item}
++      branch={branches?.get(item.id)}
++      closed={!filter && collapsed.has(item.id)}
++      filter={filter}
++      toggleBranch={toggleBranch}
++    >
++      <SimpleWorkEntryRow workEntry={item} workspaceRoot={workspaceRoot} />
++    </ActivityBranchRow>
+   );
+
    const updateExpandedContentHeight = () => {
-     const state = listRef.current?.getState();
-@@ -299,8 +494,10 @@
+@@ -299,8 +576,10 @@
        <WorkLogList>
          <LegendList
            ref={listRef}
@@ -867,6 +1261,125 @@ diff --git a/apps/web/src/components/chat/TimelineWorkGroupRows.tsx b/apps/web/s
            keyExtractor={workEntryKey}
            renderItem={renderEntry}
            estimatedItemSize={compactWorkEntryHeight}
+@@ -444,15 +723,18 @@
+   if (isPreparingWorktree || isCompacting) return <WorkLogRow label="" />;
+   // A failed group keeps this disclosure while an approval waits, but nothing is thinking then.
+   const live = ctx.pendingApprovals.size === 0;
++  if (row.activity && live && providerStartingLabel === null) {
++    return <ActivityStatus activity={row.activity} anchorKey={row.id} label={row.label} />;
++  }
+   const activity = (
+     <LiveActivityRow
+       label={
+         (providerStartingLabel === null ? null : m(providerStartingLabel)) ??
+         row.label ??
+         liveAnswerPreview ??
+-        gt`Thinking`
++        gt`Working…`
+       }
+-      iconName="brain"
++      iconName={row.label || providerStarting ? "bot" : liveAnswerPreview ? "brain" : "working"}
+       iconNode={
+         providerStarting === null ? undefined : (
+           <ProviderStartingIcon
+@@ -490,7 +772,7 @@
+   shimmer = false,
+ }: {
+   label: ReactNode;
+-  iconName?: WorkEntryIconName;
++  iconName?: WorkEntryIconName | "working";
+   /** Replaces the named icon. */
+   iconNode?: ReactNode;
+   toolIcon?: ToolActivityIcon | undefined;
+@@ -499,7 +781,7 @@
+   shimmer?: boolean;
+ }) {
+   const animated = active && !failed;
+-  const showShimmer = animated && shimmer;
++  const showShimmer = animated && shimmer && iconName !== "working";
+   return (
+     <div
+       ref={animated ? observeVisibleAnimation : undefined}
+@@ -512,7 +794,7 @@
+         toolIcon={toolIcon}
+         failed={failed}
+         announceFailure={failed}
+-        active={animated && !shimmer}
++        active={animated}
+       />
+       {showShimmer ? (
+         <ActivityShimmerOverlay>
+@@ -540,7 +822,7 @@
+   highlighted = false,
+ }: {
+   label: ReactNode;
+-  iconName: WorkEntryIconName | undefined;
++  iconName: WorkEntryIconName | "working" | undefined;
+   iconNode?: ReactNode;
+   toolIcon?: ToolActivityIcon | undefined;
+   failed?: boolean;
+@@ -555,15 +837,16 @@
+   return (
+     <WorkLogRow
+       icon={
+-        iconName ? (
++        iconName === "working" ? (
++          <LoaderIcon aria-hidden className={cn("size-4 shrink-0", active && "activity-working-loader text-info-foreground")} />
++        ) : iconName ? (
+           <span
+             className={cn(
+-              "flex size-4 items-center justify-center",
++              "relative flex size-4 items-center justify-center",
++              active && "activity-live-icon",
+               failed
+                 ? failedToolIconClassName
+-                : highlighted
+-                  ? "text-foreground"
+-                  : "text-icon-muted",
++                : active ? "text-info-foreground" : highlighted ? "text-foreground" : "text-icon-muted",
+             )}
+             role={announceFailure ? "img" : undefined}
+             aria-label={announceFailure ? gt`Tool call failed` : undefined}
+@@ -575,7 +858,7 @@
+                 icon={toolIcon}
+                 fallbackName={iconName}
+                 className="block size-4 shrink-0 stroke-2"
+-                muted={!highlighted}
++                muted={!highlighted && !active}
+               />
+             )}
+           </span>
+@@ -585,7 +868,7 @@
+         <span
+           className={cn(
+             "block truncate",
+-            highlighted && "text-foreground",
++            (active || highlighted) && "font-medium text-foreground",
+             active && "live-tool-shine",
+           )}
+         >
+@@ -644,7 +927,7 @@
+       aria-expanded={row.expanded}
+       onClick={() => ctx.onToggleWorkGroup(row.groupId, row.id)}
+     >
+-      {thoughtLine ? (
++      {thoughtLine && !thoughtIsStatus ? (
+         <WorkLogRow
+           icon={
+             <span className="flex size-4 items-center justify-center text-icon-muted">
+@@ -673,11 +956,7 @@
+       <LiveActivityRow
+         label={
+           thoughtIsStatus ? (
+-            row.active ? (
+-              gt`Thinking`
+-            ) : (
+-              gt`Thought`
+-            )
++            thoughtLine
+           ) : row.entry.itemType === "reasoning" ? (
+             <ChatMarkdown
+               inline
 diff --git a/apps/web/src/components/chat/timelineRowContext.ts b/apps/web/src/components/chat/timelineRowContext.ts
 --- a/apps/web/src/components/chat/timelineRowContext.ts
 +++ b/apps/web/src/components/chat/timelineRowContext.ts
@@ -876,13 +1389,13 @@ diff --git a/apps/web/src/components/chat/timelineRowContext.ts b/apps/web/src/c
    expandedEntries: Set<string>;
 +  collapsedBranches?: Set<string>;
  }
- 
+
  /** One image the group's agent viewed; `item` is null until its URL resolves. */
 diff --git a/apps/web/src/components/chat/turnActivity.test.ts b/apps/web/src/components/chat/turnActivity.test.ts
 new file mode 100644
 --- /dev/null
 +++ b/apps/web/src/components/chat/turnActivity.test.ts
-@@ -0,0 +1,300 @@
+@@ -0,0 +1,406 @@
 +import { MessageId, RunId, TurnItemId, type OrchestrationV2TurnItem } from "@t3tools/contracts";
 +import { describe, expect, it } from "vite-plus/test";
 +import { deriveTimelineEntriesFromVisibleTurnItems, type TimelineEntry } from "../../session-logic";
@@ -894,9 +1407,11 @@ new file mode 100644
 +import {
 +  activityBranches,
 +  activityRows,
++  activityThought,
 +  activityCommandLabel,
 +  activityDuration,
 +  failureFilterId,
++  updatesId,
 +} from "./turnActivity";
 +
 +const { runId, base, threadId } = makeStreamingTimelineFixture();
@@ -963,7 +1478,7 @@ new file mode 100644
 +      reply("answer"),
 +    );
 +    const rows = render(timelineEntries);
-+    expect(rows.map((row) => row.kind)).toEqual(["turn-fold", "message"]);
++    expect(rows.map((row) => row.kind)).toEqual(["turn-fold", "message", "message", "thinking"]);
 +    expect(rows[0]).toMatchObject({
 +      activity: {
 +        commands: 3,
@@ -974,7 +1489,8 @@ new file mode 100644
 +        preview: { command: "pnpm test c" },
 +      },
 +    });
-+    expect(rows[1]).toMatchObject({ message: { text: "answer" } });
++    expect(rows[1]).toMatchObject({ message: { text: "progress" } });
++    expect(rows[2]).toMatchObject({ message: { text: "answer" } });
 +    expect(
 +      timelineTurnFoldRunIdsByEntryId({ ...live, timelineEntries }).get(timelineEntries[3]!.id),
 +    ).toBe(runId);
@@ -1024,8 +1540,9 @@ new file mode 100644
 +      completedAt: null,
 +    });
 +    const rows = render(timelineEntries);
-+    expect(rows.map((row) => row.kind)).toEqual(["turn-fold", "work"]);
++    expect(rows.map((row) => row.kind)).toEqual(["turn-fold", "work", "thinking"]);
 +    expect(rows[0]).toMatchObject({ activity: { live: true, commands: 2, running: 1 } });
++    expect(rows.at(-1)).toMatchObject({ activity: { preview: { id: "after" } } });
 +    expect(rows[1]).toMatchObject({ groupedEntries: [{ detail: "API error (502)" }] });
 +    const find = timelineTurnFoldRunIdsByEntryId({ ...live, timelineEntries });
 +    expect(find.get(timelineEntries[2]!.id)).toBe(runId);
@@ -1056,7 +1573,109 @@ new file mode 100644
 +      { kind: "turn-fold", runId, activity: { live: false } },
 +      { kind: "work", groupedEntries: [{ detail: "API error (502)" }] },
 +      { kind: "turn-fold", runId: retry, activity: { live: true } },
++      { kind: "thinking", id: "live-activity-row" },
 +    ]);
++  });
++  it("keeps two updates and opens earlier messages without revealing tools", () => {
++    const timeline = entries(reply("one", "commentary"), tool("a"), reply("two", "commentary"),
++      tool("b"), reply("three", "commentary"), tool("c"));
++    const messages = (rows: ReturnType<typeof render>) =>
++      rows.flatMap((row) => row.kind === "message" ? [row.message.text] : []);
++    const toggle = { expandedWorkGroupIds: new Set([updatesId(runId)]) };
++    expect(messages(render(timeline))).toEqual(["two", "three"]);
++    const opened = render(timeline, toggle);
++    expect(messages(opened)).toEqual(["one", "two", "three"]);
++    expect(opened.some((row) => row.kind === "work")).toBe(false);
++    expect(messages(render(timeline, settled))).toEqual([]);
++    expect(messages(render(timeline, { ...settled, ...toggle }))).toEqual(["one", "two", "three"]);
++  });
++  it("keeps one status anchor through nested tools, recovery and thinking", () => {
++    const active = { ...parent, status: "running" as const, completedAt: null };
++    const child = { ...tool("child", "parent"), status: "running" as const, completedAt: null };
++    const status = { kind: "thinking", id: "live-activity-row" };
++    expect(render(entries(active, child)).at(-1)).toMatchObject({
++      ...status, activity: { running: 1, preview: { id: "child" } },
++    });
++    expect(render(entries(active, tool("done", "parent"))).at(-1)).toMatchObject({
++      ...status, activity: { running: 1, preview: { id: "parent" } },
++    });
++    const timeline = entries(tool("a"), tool("b"), tool("c"), {
++      ...providerError, status: "completed", retry: { attempt: 1, maxAttempts: 3, retryDelayMs: null },
++    });
++    expect(render(timeline).at(-1)).toMatchObject({
++      ...status, activity: { running: 0, recent: [{ work: { id: "a" } }, { work: { id: "b" } }, { work: { id: "c" } }] },
++    });
++    expect(render(timeline, expanded).some((row) => row.kind === "thinking")).toBe(false);
++    expect(render(timeline, settled).some((row) => row.kind === "thinking")).toBe(false);
++  });
++  it("caps parallel previews, keeps failures and never attaches unrelated commands", () => {
++    const active = { ...parent, status: "running" as const, completedAt: null };
++    const run = (id: string) => ({ ...tool(id, "parent"), status: "running" as const, completedAt: null });
++    const running = entries(active, tool("old"), run("a"), run("b"), run("c"), run("d"));
++    expect(render(running).at(-1)).toMatchObject({
++      activity: { recent: [
++        { work: { id: "parent" }, branch: { children: 4 } },
++        { work: { id: "a" } }, { work: { id: "b" } }, { work: { id: "c" }, more: { count: 1, expanded: false } }, { work: { id: "old" } },
++      ] },
++    });
++    const partial = entries(active, tool("old"), tool("bad", "parent", true), run("b"));
++    expect(render(partial).at(-1)).toMatchObject({
++      activity: { recent: [
++        { work: { id: "parent" }, branch: { children: 2, failed: 1 } },
++        { work: { id: "bad", toolLifecycleStatus: "failed" } }, { work: { id: "b" } }, { work: { id: "old" } },
++      ] },
++    });
++    const deep = entries(active, { ...tool("wrapper", "parent"), status: "running", completedAt: null },
++      { ...tool("deep", "wrapper"), status: "running", completedAt: null });
++    expect(render(deep).at(-1)).toMatchObject({
++      activity: { recent: [{ work: { id: "wrapper" } }, { work: { id: "deep" } }], running: 1 },
++    });
++  });
++  it("keeps three roots across updates without counting children against the limit", () => {
++    const result = render(entries(tool("expired"), tool("old"), reply("progress", "commentary"),
++      { ...base("thought", runId, 4), type: "reasoning", streaming: false, text: "Checking." },
++      { ...base("read", runId, 5), type: "dynamic_tool", toolName: "read", input: { path: "src/main.ts" } },
++      parent, tool("leaf", "parent"),
++    ));
++    expect(result.at(-1)).toMatchObject({ activity: { running: 0, recent: [
++      { work: { id: "thought" } }, { work: { id: "read" } },
++      { work: { id: "parent" } }, { work: { id: "leaf" }, branch: { nested: true } },
++    ] } });
++  });
++  it("keeps public reasoning after completion and stops its timer when a tool supersedes it", () => {
++    const thought: OrchestrationV2TurnItem = {
++      ...base("reasoning", runId, 3), type: "reasoning", streaming: true,
++      text: "**Checking mobile output**\nDetails", status: "running", completedAt: null,
++    };
++    const initial = entries(tool("before"), thought);
++    expect(activityThought(work(initial)[1]!)).toBe("Checking mobile output");
++    expect(activityThought(work(entries({ ...thought, text: "分析结果。下一步。" }))[0]!)).toBe("分析结果。");
++    expect(render(initial).at(-1)).toMatchObject({ kind: "thinking", activity: { running: 1 } });
++    expect(render(entries(tool("before"), { ...thought, streaming: false, status: "completed" })).at(-1)).toMatchObject({
++      activity: { running: 0, recent: [{ work: { id: "before" } }, { work: { id: "reasoning" } }] },
++    });
++    expect(render(entries(tool("before"), thought, tool("done"))).at(-1)).toMatchObject({
++      activity: { running: 0, recent: [{ work: { id: "before" } },
++        { work: { id: "reasoning", toolLifecycleStatus: "completed" } }, { work: { id: "done" } }] },
++    });
++  });
++  it("prioritizes running and failed children and expands just the chosen group", () => {
++    const timeline = entries(parent, tool("bad", "parent", true), tool("old", "parent"),
++      { ...tool("live", "parent"), status: "running", completedAt: null },
++      tool("ok", "parent"), tool("last", "parent"), tool("other"));
++    const preview = (expandedWorkGroupIds?: Set<string>) => {
++      const row = render(timeline, expandedWorkGroupIds ? { expandedWorkGroupIds } : {}).at(-1);
++      if (row?.kind !== "thinking" || !row.activity?.recent) throw new Error("Missing recent activity");
++      return row.activity.recent;
++    };
++    const initial = preview();
++    expect(initial.map(({ work }) => work.id)).toEqual(["parent", "bad", "live", "last", "other"]);
++    const more = initial[3]!.more!;
++    expect(more).toMatchObject({ count: 2, expanded: false });
++    const all = preview(new Set([more.id]));
++    expect(all.map(({ work }) => work.id)).toEqual(["parent", "bad", "old", "live", "ok", "last", "other"]);
++    expect(all[5]!.more).toEqual({ ...more, expanded: true });
++    expect(preview()).toEqual(initial);
 +  });
 +  it("keeps explicit final answers, approvals and user input in the outer timeline", () => {
 +    const timelineEntries = entries(
@@ -1187,14 +1806,18 @@ diff --git a/apps/web/src/components/chat/turnActivity.ts b/apps/web/src/compone
 new file mode 100644
 --- /dev/null
 +++ b/apps/web/src/components/chat/turnActivity.ts
-@@ -0,0 +1,22 @@
+@@ -0,0 +1,32 @@
 +import { activitySummary as summarizeWork } from "@t3tools/client-runtime/work-log/turn-activity";
 +import type { TimelineEntry, WorkLogEntry } from "../../session-logic";
 +
 +export * from "@t3tools/client-runtime/work-log/turn-activity";
 +
 +// Web renders subagents as standalone events instead of work entries.
-+export function activitySummary(entries: readonly TimelineEntry[], live: boolean) {
++export function activitySummary(
++  entries: readonly TimelineEntry[],
++  live: boolean,
++  expanded?: ReadonlySet<string>,
++) {
 +  const work: WorkLogEntry[] = [];
 +  let agents = 0;
 +  let failures = 0;
@@ -1205,8 +1828,84 @@ new file mode 100644
 +      if (entry.projectedItem.item.status === "failed") failures++;
 +    }
 +  }
-+  const summary = summarizeWork(work, live);
++  const summary = summarizeWork(work, live, { roots: 3, children: 3, expanded });
++  const last = entries.at(-1);
++  if (last?.kind === "message" && last.message.role === "assistant") {
++    const item = last.projectedItem?.item;
++    if (last.message.streaming || (item?.type === "assistant_message" && item.phase === "final_answer"))
++      summary.responding = true;
++  }
 +  summary.agents += agents;
 +  summary.failures += failures;
 +  return summary;
 +}
+diff --git a/apps/web/src/index.css b/apps/web/src/index.css
+--- a/apps/web/src/index.css
++++ b/apps/web/src/index.css
+@@ -596,18 +596,63 @@
+   }
+ }
+
++@keyframes activity-pulse {
++  50% {
++    opacity: 0.5;
++    transform: scale(0.8);
++  }
++}
++
++@keyframes activity-spoke {
++  from { opacity: 1; }
++  to { opacity: 0.18; }
++}
++
++@utility activity-working-loader {
++  @media (prefers-reduced-motion: no-preference) {
++    & > path {
++      animation: activity-spoke 1s linear infinite;
++      animation-play-state: var(--visible-animation-state, paused);
++    }
++    & > path:nth-child(2) { animation-delay: -875ms; }
++    & > path:nth-child(3) { animation-delay: -750ms; }
++    & > path:nth-child(4) { animation-delay: -625ms; }
++    & > path:nth-child(5) { animation-delay: -500ms; }
++    & > path:nth-child(6) { animation-delay: -375ms; }
++    & > path:nth-child(7) { animation-delay: -250ms; }
++    & > path:nth-child(8) { animation-delay: -125ms; }
++  }
++}
++
++@utility activity-live-icon {
++  &::after {
++    content: "";
++    position: absolute;
++    inset-inline-end: -3px;
++    bottom: -1px;
++    width: 6px;
++    height: 6px;
++    border-radius: 50%;
++    background: var(--info-foreground);
++    box-shadow: 0 0 0 1px var(--background);
++    @media (prefers-reduced-motion: no-preference) {
++      animation: activity-pulse 1.6s ease-in-out infinite;
++    }
++  }
++}
++
+ @utility live-tool-shine {
+   @media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+     color: transparent;
+     background-image:
+-      linear-gradient(to right, transparent, var(--contrast-foreground), transparent),
+-      linear-gradient(var(--contrast-secondary-label), var(--contrast-secondary-label));
++      linear-gradient(to right, transparent, var(--info-foreground), transparent),
++      linear-gradient(var(--contrast-foreground), var(--contrast-foreground));
+     background-size:
+       4.5rem 100%,
+       100% 100%;
+     background-repeat: no-repeat;
+     background-clip: text;
+-    animation: live-tool-shine 2.2s steps(30) infinite;
++    animation: live-tool-shine 1.9s steps(38) infinite;
+     animation-play-state: var(--visible-animation-state, paused);
+   }
+ }

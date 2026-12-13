@@ -6,7 +6,7 @@ if [[ $variant == production ]]; then
   production_signing "$tools/apksigner" "$work/aligned.apk" "$work/$name"
 else
   name="T3Code-envY-$version-arm64-v8a.apk"
-  keys=$previewKeys
+  keys=${XDG_DATA_HOME:-$originalHome/.local/share}/envy/t3code-android
   # Create a private identity once. Never regenerate one half of a lost key pair.
   if [[ ! -e "$keys" ]]; then
     mkdir -p "$(dirname "$keys")"
@@ -34,7 +34,7 @@ grep -Fxq "native-code: 'arm64-v8a'" manifest-info.txt
 if grep -q 'application-debuggable' manifest-info.txt; then echo 'Unexpected debug build.' >&2; exit 1; fi
 if [[ $variant == production ]]; then
   grep -Fq "package: name='$package' versionCode='$productionCode'" manifest-info.txt
-  production_settings "$work/$name"
+  python3 -I "$productionHelper" "$tools" "$cache/reference" "$work" "$version" "$work/$name"
 fi
 sha256sum "$name" > "$name.sha256"
 mkdir -p "$output"

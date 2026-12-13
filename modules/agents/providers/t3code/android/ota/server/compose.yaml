@@ -1,0 +1,22 @@
+services:
+  ota:
+    image: t3code-ota-python:3.11-slim
+    pull_policy: never
+    user: "1000:1000"
+    restart: unless-stopped
+    network_mode: host
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 64
+    mem_limit: 192m
+    volumes:
+      - ./server:/app:ro
+      - ./data:/data:ro
+      - ./tls:/tls:ro
+    working_dir: /app
+    command: ["python", "-B", "serve.py"]
+    logging:
+      options:
+        max-size: 2m
+        max-file: "2"

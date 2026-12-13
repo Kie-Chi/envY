@@ -171,7 +171,25 @@ def verify(tools, apk, values, extra):
         require(f'"{value}"' in manifest, f"Missing Android manifest entry: {value}")
     with zipfile.ZipFile(apk) as archive:
         config = json.loads(archive.read("assets/app.config"))
-        require(config["updates"]["enabled"] is False, "Unexpected OTA updates.")
+        updates = config["updates"]
+        require(
+            updates["enabled"] is True
+            and updates["url"] == "https://nas.home.xikai.site:9443/manifest"
+            and updates["requestHeaders"] == {"expo-channel-name": "production"}
+            and updates["checkAutomatically"] == "ON_LOAD"
+            and updates["fallbackToCacheTimeout"] == 0
+            and config["runtimeVersion"] == {"policy": "fingerprint"}
+            and "expo.modules.updates.CODE_SIGNING_CERTIFICATE" in manifest
+            and "expo.modules.updates.CODE_SIGNING_METADATA" in manifest
+            and "u.expo.dev" not in manifest,
+            "Unexpected Production update configuration.",
+        )
+        fingerprint = archive.read("assets/fingerprint").decode()
+        require(
+            fingerprint
+            == json.loads((apk.parent / "runtime.json").read_bytes())["runtimeVersion"],
+            "Embedded runtime does not match Expo fingerprint.",
+        )
         bundle = archive.read("assets/index.android.bundle")
         require(
             all(
@@ -188,11 +206,24 @@ def verify(tools, apk, values, extra):
             ),
             "Missing envY enhancements in the application bundle.",
         )
-    print("Verified Production Firebase, Clerk, Relay, notifications and envY bundle.")
+    print(
+        "Verified Production Firebase, Clerk, Relay, notifications, OTA and envY bundle."
+    )
+    return fingerprint
 
 
 if __name__ == "__main__":
     tools, cache, work = map(Path, sys.argv[1:4])
+    baseline = cache / (DIGEST + ".json")
+    if sys.argv[1] == "export":
+        require(
+            sys.argv[4] == VERSION and baseline.is_file(),
+            "Build the Production APK on this machine before publishing.",
+        )
+        config = json.loads(baseline.read_bytes())
+        prepare(work, config["values"], config["extra"])
+        (work / "fingerprint").write_text(config["runtime"])
+        sys.exit(0)
     ref = reference(tools, cache, work, sys.argv[4])
     if len(sys.argv) == 5:
         prepare(work, resources(tools, ref), settings(ref))
@@ -200,4 +231,11 @@ if __name__ == "__main__":
             "Generated temporary Production client settings from verified upstream APK."
         )
     else:
-        verify(tools, Path(sys.argv[5]), resources(tools, ref), settings(ref))
+        values, extra = resources(tools, ref), settings(ref)
+        runtime = verify(tools, Path(sys.argv[5]), values, extra)
+        # Save only public client settings and the verified native runtime for SDK-free exports.
+        tmp = work / "baseline.json"
+        tmp.write_text(
+            json.dumps({"runtime": runtime, "values": values, "extra": extra})
+        )
+        tmp.replace(baseline)

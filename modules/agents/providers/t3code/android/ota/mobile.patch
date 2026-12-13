@@ -1,0 +1,65 @@
+diff --git a/apps/mobile/app.config.ts b/apps/mobile/app.config.ts
+--- a/apps/mobile/app.config.ts
++++ b/apps/mobile/app.config.ts
+@@ -253,8 +253,13 @@
+   icon: variant.assets.appIcon,
+   userInterfaceStyle: "automatic",
+   updates: {
+-    enabled: repoEnv.T3CODE_MOBILE_UPDATES_ENABLED !== "0",
+-    url: "https://u.expo.dev/d763fcb8-d37c-41ea-a773-b54a0ab4a454",
++    enabled: APP_VARIANT === "production",
++    ...(APP_VARIANT === "production" ? {
++      url: "https://nas.home.xikai.site:9443/manifest",
++      requestHeaders: { "expo-channel-name": "production" },
++      codeSigningCertificate: "./ota-signing.pem",
++      codeSigningMetadata: { keyid: "main", alg: "rsa-v1_5-sha256" as const },
++    } : {}),
+     checkAutomatically: "ON_LOAD",
+     fallbackToCacheTimeout: 0,
+   },
+@@ -307,6 +312,7 @@
+   android: {
+     icon: variant.assets.appIcon,
+     package: variant.androidPackage,
++    ...(APP_VARIANT === "production" ? { versionCode: 3 } : {}),
+     ...(repoEnv.T3CODE_ANDROID_GOOGLE_SERVICES_FILE
+       ? { googleServicesFile: repoEnv.T3CODE_ANDROID_GOOGLE_SERVICES_FILE }
+       : {}),
+diff --git a/apps/mobile/plugins/withAndroidNetworkSecurityConfig.cjs b/apps/mobile/plugins/withAndroidNetworkSecurityConfig.cjs
+--- a/apps/mobile/plugins/withAndroidNetworkSecurityConfig.cjs
++++ b/apps/mobile/plugins/withAndroidNetworkSecurityConfig.cjs
+@@ -5,6 +5,6 @@
+ // Environments behind a private CA installed in the user store must work like they do in Chrome.
+ // Android ignores usesCleartextTraffic once a network security config exists, so permit it here.
+-const NETWORK_SECURITY_CONFIG = `<?xml version="1.0" encoding="utf-8"?>
++const networkSecurityConfig = (production) => `<?xml version="1.0" encoding="utf-8"?>
+ <network-security-config>
+   <base-config cleartextTrafficPermitted="true">
+     <trust-anchors>
+@@ -13,4 +13,11 @@
+     </trust-anchors>
+   </base-config>
++  ${production ? `<domain-config cleartextTrafficPermitted="false">
++    <domain includeSubdomains="false">nas.home.xikai.site</domain>
++    <trust-anchors>
++      <certificates src="system" />
++      <certificates src="@raw/ota_ca" />
++    </trust-anchors>
++  </domain-config>` : ""}
+ </network-security-config>
+ `;
+@@ -45,7 +52,13 @@
+         "xml",
+       );
+       fs.mkdirSync(xmlDir, { recursive: true });
+-      fs.writeFileSync(path.join(xmlDir, "network_security_config.xml"), NETWORK_SECURITY_CONFIG);
++      const production = config.extra?.appVariant === "production";
++      if (production) {
++        const raw = path.join(xmlDir, "..", "raw");
++        fs.mkdirSync(raw, { recursive: true });
++        fs.copyFileSync(path.join(config.modRequest.projectRoot, "ota-ca.pem"), path.join(raw, "ota_ca.pem"));
++      }
++      fs.writeFileSync(path.join(xmlDir, "network_security_config.xml"), networkSecurityConfig(production));
+       return config;
+     },
+   ]);

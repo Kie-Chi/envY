@@ -28,13 +28,15 @@ case "$variant" in
     scheme=t3code-preview ;;
   production)
     package=com.t3tools.t3code
-    productionCode=2
+    productionCode=3
     scheme=t3code
     if [[ -n "$services" ]]; then
       echo 'Unset T3CODE_ANDROID_GOOGLE_SERVICES_FILE. Production uses the pinned APK.' >&2
       exit 2
     fi
-    echo 'Local Production signing conflicts with the official app. Test on a separate device.' >&2 ;;
+    if ! "$publish"; then
+      echo 'Local Production signing conflicts with the official app. Test on a separate device.' >&2
+    fi ;;
   *) echo 'Expected --variant preview or production.' >&2; exit 2 ;;
 esac
 if [[ -n "$services" ]]; then
@@ -52,13 +54,12 @@ if [[ -n "$services" ]]; then
 elif [[ $variant == preview ]]; then
   echo 'No Preview Firebase configuration. This APK will lack background FCM delivery.' >&2
 fi
-if ! "$check" && [[ ${NIXPKGS_ACCEPT_ANDROID_SDK_LICENSE:-} != 1 ]]; then
+if ! "$check" && ! "$publish" && [[ ${NIXPKGS_ACCEPT_ANDROID_SDK_LICENSE:-} != 1 ]]; then
   echo 'Review https://developer.android.com/studio/terms before setting NIXPKGS_ACCEPT_ANDROID_SDK_LICENSE=1, or use --check.' >&2
   exit 1
 fi
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/envy/t3code-android
-previewKeys=${XDG_DATA_HOME:-$HOME/.local/share}/envy/t3code-android
-if [[ $variant == production && $check == false ]]; then
+if [[ $variant == production && $check == false && $publish == false ]]; then
   # Fail before SDK setup and keep the credentials out of the frontend and Gradle builds.
   unset SOPS_AGE_KEY SOPS_AGE_KEY_FILE SOPS_AGE_SSH_PRIVATE_KEY_FILE
   production_signing
@@ -67,7 +68,7 @@ mkdir -p "$cache"
 cache=$(realpath "$cache")
 work=$(mktemp -d "$cache/build.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
-if ! "$check"; then
+if ! "$check" && ! "$publish"; then
   nix build --impure --out-link "$work/sdk" --expr "$sdkExpression"
   ANDROID_HOME=$(realpath "$work/sdk/libexec/android-sdk")
   export ANDROID_HOME ANDROID_SDK_ROOT="$ANDROID_HOME"
@@ -80,14 +81,15 @@ fi
 export HOME="$cache/home" GRADLE_USER_HOME="$cache/gradle" ANDROID_USER_HOME="$cache/android"
 mkdir -p "$HOME" "$ANDROID_USER_HOME"
 export CI=1 EXPO_NO_TELEMETRY=1 EXPO_NO_GIT_STATUS=1 EXPO_OFFLINE=1
-export APP_VARIANT="$variant" T3CODE_MOBILE_UPDATES_ENABLED=0
+export APP_VARIANT="$variant"
+unset MOBILE_VERSION_POLICY EXPO_UPDATES_FINGERPRINT_OVERRIDE EXPO_UPDATES_WORKFLOW_OVERRIDE
 export pnpm_config_store_dir="$cache/pnpm" pnpm_config_pm_on_fail=ignore
 export pnpm_config_verify_deps_before_run=false pnpm_config_package_import_method=clone-or-copy
 export pnpm_config_trust_lockfile=true
 # Avoid an inherited Firebase path or local Expo public overrides in the bundle.
 unset T3CODE_ANDROID_GOOGLE_SERVICES_FILE NODE_ENV
 for name in "${!EXPO_PUBLIC_@}" "${!T3CODE_@}" "${!VITE_@}"; do
-  case "$name" in T3CODE_MOBILE_UPDATES_ENABLED) ;; *) unset "$name" ;; esac
+  unset "$name"
 done
 cp -R "$src" "$work/source"
 cd "$work/source"
@@ -100,29 +102,42 @@ pnpm install --frozen-lockfile --prefer-offline --ignore-scripts \
   --filter=@t3tools/monorepo --filter=@t3tools/mobile... --filter=@t3tools/scripts...
 pnpm exec effect-tsgo tsrs --noEmit -p apps/mobile/tsconfig.json
 cd apps/mobile
-pnpm exec vp test run --project unit app.config.test.ts src/features/agent-awareness/remoteRegistration.test.ts \
+if [[ $variant == production ]]; then
+  cp "$otaDir/signing.pem" ota-signing.pem
+  cp "$otaDir/ca.pem" ota-ca.pem
+fi
+pnpm exec vp test run --project unit app.config.test.ts src/features/updates/app-updates.test.ts src/features/agent-awareness/remoteRegistration.test.ts \
   src/lib/threadActivity.test.ts src/features/threads/thread-feed-scroll-position.test.ts \
   src/features/threads/pending-thread-feed.test.ts src/features/threads/piMobile.test.ts src/features/threads/use-composer-command-menu.test.ts
 pnpm exec vp test run --project unit src/reactCompilerCoverage.test.ts \
   -t 'PiQueue|ThreadComposer|ThreadDetailScreen|ThreadFeed|thread-work-log|GoalTasksSheet|PiContext|use-composer-command-menu'
 export NODE_ENV=production
-production_settings() {
-  python3 -I "$productionHelper" "$tools" "$cache/reference" "$work" "$version" "$@"
-}
-if [[ $variant == production && $check == false ]]; then
-  production_settings
+if "$publish"; then
+  python3 -I "$productionHelper" export "$cache/reference" "$work" "$version"
+  services="$work/google-services.json"
+elif [[ $variant == production && $check == false ]]; then
+  python3 -I "$productionHelper" "$tools" "$cache/reference" "$work" "$version"
   services="$work/google-services.json"
 elif [[ -n "$services" ]]; then
   cp "$services" "$work/google-services.json"
 fi
 if [[ -n "$services" ]]; then
-  export T3CODE_ANDROID_GOOGLE_SERVICES_FILE="$work/google-services.json"
+  cp "$work/google-services.json" google-services.json
+  export T3CODE_ANDROID_GOOGLE_SERVICES_FILE=./google-services.json
 fi
 pnpm exec expo prebuild --platform android --no-install
 manifest=android/app/src/main/AndroidManifest.xml
 grep -Fq 'android:scheme="'"$scheme"'"' "$manifest"
 grep -Fq 'android:host="'"$package"'.hosted-callback"' "$manifest"
-grep -Fq 'android:name="expo.modules.updates.ENABLED" android:value="false"' "$manifest"
+if [[ $variant == production ]]; then
+  grep -Fq 'android:name="expo.modules.updates.ENABLED" android:value="true"' "$manifest"
+  grep -Fq 'https://nas.home.xikai.site:9443/manifest' "$manifest"
+  grep -Fq 'expo.modules.updates.CODE_SIGNING_CERTIFICATE' "$manifest"
+  cmp ota-ca.pem android/app/src/main/res/raw/ota_ca.pem
+else
+  grep -Fq 'android:name="expo.modules.updates.ENABLED" android:value="false"' "$manifest"
+fi
+if grep -Fq 'u.expo.dev' "$manifest"; then exit 1; fi
 grep -Fq 'android.permission.POST_NOTIFICATIONS' "$manifest"
 grep -Fq "applicationId '$package'" android/app/build.gradle
 if [[ $variant == production ]]; then
@@ -132,8 +147,25 @@ if [[ -n "$services" ]]; then
   test -s android/app/google-services.json
   grep -Fq 'com.google.gms.google-services' android/app/build.gradle
 fi
-if "$check"; then
+if [[ $variant == production && $check == false ]]; then
+  pnpm exec expo-updates runtimeversion:resolve --platform android --workflow managed > "$work/runtime.json"
+  runtime=$(jq -er '.runtimeVersion | select(test("^[a-f0-9]{40}$"))' "$work/runtime.json")
+  echo "Android runtime: $runtime"
+  if "$publish"; then
+    if [[ $runtime != "$(<"$work/fingerprint")" ]]; then
+      echo 'Native fingerprint changed. Build and install a new Production APK first.' >&2
+      exit 1
+    fi
+    pnpm exec expo config --type public --json > "$work/config.json"
+  else
+    export EXPO_UPDATES_FINGERPRINT_OVERRIDE="$runtime"
+  fi
+fi
+if "$check" || "$publish"; then
   pnpm exec expo export --platform android --output-dir "$work/export" --max-workers 4
+  if "$publish"; then
+    HOME="$originalHome" SOPS_AGE_KEY_FILE="$signingAgeKey" python3 -B "$otaDir/client.py" publish "$work"
+  fi
   exit 0
 fi
 cd android

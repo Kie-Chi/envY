@@ -19,5 +19,6 @@ in
     ../../../../files/agents/patches/t3code-mobile-queue.patch
     ../../../../files/agents/patches/t3code-mobile-activity.patch
     ../../../../files/agents/patches/t3code-mobile-context.patch
+    ./android/ota/mobile.patch
   ];
 }

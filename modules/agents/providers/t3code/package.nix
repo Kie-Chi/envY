@@ -37,6 +37,7 @@ let
       fi
     done
   '';
+  buildTests = lib.sources.sourceFilesBySuffices ./tests [ ".py" ];
   unwrapped = package.unwrapped.overrideAttrs (old: {
     nativeBuildInputs = (old.nativeBuildInputs or [])
       ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.patchelf ];
@@ -63,7 +64,7 @@ let
     checkPhase = ''
       runHook preCheck
       export PYTHONDONTWRITEBYTECODE=1
-      T3CODE_VERIFY_BUILD=${./verify_build.py} ${pkgs.python3.interpreter} -m unittest discover -s ${./tests} -p 'test_*.py'
+      T3CODE_VERIFY_BUILD=${./verify_build.py} ${pkgs.python3.interpreter} -m unittest discover -s ${buildTests} -p 'test_*.py'
       (
         cd apps/server
         # Demonstrate the regression against upstream in this isolated build tree.

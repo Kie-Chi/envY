@@ -1,0 +1,252 @@
+diff --git a/apps/mobile/src/lib/fontFamilies.ts b/apps/mobile/src/lib/fontFamilies.ts
+--- a/apps/mobile/src/lib/fontFamilies.ts
++++ b/apps/mobile/src/lib/fontFamilies.ts
+@@ -1,7 +1,9 @@
+ import { Platform } from "react-native";
+
+-export type MobileFontId = "system" | "dm-sans";
+-export type MobileMonoFontId = "system" | "meslo";
++export type MobileFontId = "system" | "dm-sans" | "maple-mono";
++export type MobileMonoFontId = "system" | "meslo" | "maple-mono";
++
++export const MAPLE_FAMILY = "MapleMono-NF-CN-Regular";
+
+ export interface MobileFontFamilies {
+   readonly regular: string;
+@@ -16,23 +18,27 @@
+ // MesloLGS NF does too (app.config.ts maps its weights). Keep bundled names aligned with app.config.ts.
+ export const MOBILE_FONT_FAMILIES: Readonly<Record<MobileFontId, MobileFontFamilies>> = {
+   system: { regular: SYSTEM_FAMILY, medium: SYSTEM_FAMILY, bold: SYSTEM_FAMILY },
++  "maple-mono": { regular: MAPLE_FAMILY, medium: MAPLE_FAMILY, bold: MAPLE_FAMILY },
+   "dm-sans": { regular: "DMSans-Regular", medium: "DMSans-Medium", bold: "DMSans-Bold" },
+ };
+
+ export const MOBILE_MONO_FONT_FAMILIES: Readonly<Record<MobileMonoFontId, string>> = {
+   system: SYSTEM_MONO_FAMILY,
+   meslo: "MesloLGS-NF-Regular",
++  "maple-mono": MAPLE_FAMILY,
+ };
+
+ export const DEFAULT_MOBILE_FONT_ID: MobileFontId = Platform.OS === "ios" ? "system" : "dm-sans";
+ export const DEFAULT_MOBILE_MONO_FONT_ID: MobileMonoFontId = "system";
+
+ export function resolveMobileFontId(value: unknown): MobileFontId {
+-  return value === "system" || value === "dm-sans" ? value : DEFAULT_MOBILE_FONT_ID;
++  return value === "system" || value === "dm-sans" || value === "maple-mono"
++    ? value : DEFAULT_MOBILE_FONT_ID;
+ }
+
+ export function resolveMobileMonoFontId(value: unknown): MobileMonoFontId {
+-  return value === "system" || value === "meslo" ? value : DEFAULT_MOBILE_MONO_FONT_ID;
++  return value === "system" || value === "meslo" || value === "maple-mono"
++    ? value : DEFAULT_MOBILE_MONO_FONT_ID;
+ }
+
+ export function resolveFontFamilyVariables(
+diff --git a/apps/mobile/src/persistence/mobile-preferences.ts b/apps/mobile/src/persistence/mobile-preferences.ts
+--- a/apps/mobile/src/persistence/mobile-preferences.ts
++++ b/apps/mobile/src/persistence/mobile-preferences.ts
+@@ -362,8 +362,10 @@
+     preferences.androidNavigationStyle = parsed.androidNavigationStyle;
+   }
+   if (typeof parsed.baseFontSize === "number") preferences.baseFontSize = parsed.baseFontSize;
+-  if (parsed.fontId === "system" || parsed.fontId === "dm-sans") preferences.fontId = parsed.fontId;
+-  if (parsed.monoFontId === "system" || parsed.monoFontId === "meslo") {
++  if (parsed.fontId === "system" || parsed.fontId === "dm-sans" || parsed.fontId === "maple-mono") {
++    preferences.fontId = parsed.fontId;
++  }
++  if (parsed.monoFontId === "system" || parsed.monoFontId === "meslo" || parsed.monoFontId === "maple-mono") {
+     preferences.monoFontId = parsed.monoFontId;
+   }
+   if (typeof parsed.terminalFontSize === "number" || parsed.terminalFontSize === null) {
+diff --git a/apps/mobile/src/features/settings/appearance/AppearancePreferencesProvider.tsx b/apps/mobile/src/features/settings/appearance/AppearancePreferencesProvider.tsx
+--- a/apps/mobile/src/features/settings/appearance/AppearancePreferencesProvider.tsx
++++ b/apps/mobile/src/features/settings/appearance/AppearancePreferencesProvider.tsx
+@@ -2,6 +2,8 @@
+ import { AppState, Appearance, Platform, useColorScheme } from "react-native";
+
+ import { manufacturer } from "expo-device";
++import { loadAsync } from "expo-font";
++import * as Effect from "effect/Effect";
+ import {
+   resolveAndroidNavigationStyle,
+   type AndroidNavigationStyle,
+@@ -18,6 +20,7 @@
+   type ResolvedAppearance,
+ } from "../../../lib/appearancePreferences";
+ import {
++  MAPLE_FAMILY,
+   MOBILE_FONT_FAMILIES,
+   MOBILE_MONO_FONT_FAMILIES,
+   resolveMobileFontId,
+@@ -141,19 +144,30 @@
+   return Appearance.getColorScheme() === "dark" ? "dark" : "light";
+ }
+
+-function runtimeStateFor(stored: Preferences | null): MobileThemeRuntimeState {
++// Register the bundled face only when selected. Uniwind and native Markdown
++// switch together once Expo has registered the family.
++const mapleFontAtom = Atom.make(
++  Effect.tryPromise({
++    try: () => loadAsync(MAPLE_FAMILY, require("../../../../assets/fonts/MapleMono-NF-CN-Regular.ttf")),
++    catch: () => "MapleFontUnavailable" as const,
++  }),
++).pipe(Atom.keepAlive);
++
++function runtimeStateFor(stored: Preferences | null, mapleReady: boolean): MobileThemeRuntimeState {
+   return {
+     baseFontSize: resolveAppearancePreferences(stored).baseFontSize,
+-    fontId: resolveMobileFontId(stored?.fontId),
+-    monoFontId: resolveMobileMonoFontId(stored?.monoFontId),
++    fontId: resolveMobileFontId(!mapleReady && stored?.fontId === "maple-mono" ? undefined : stored?.fontId),
++    monoFontId: resolveMobileMonoFontId(!mapleReady && stored?.monoFontId === "maple-mono" ? undefined : stored?.monoFontId),
+     themeMode: normalizeMobileThemeMode(stored?.themeMode),
+     themeAppearance: resolveThemeAppearance(stored),
+   };
+ }
+
+-const themeRuntimeStateAtom = Atom.make((get) =>
+-  runtimeStateFor(storedPreferencesOf(get(mobilePreferencesAtom))),
+-).pipe(
++const themeRuntimeStateAtom = Atom.make((get) => {
++  const stored = storedPreferencesOf(get(mobilePreferencesAtom));
++  const needsMaple = stored?.fontId === "maple-mono" || stored?.monoFontId === "maple-mono";
++  return runtimeStateFor(stored, !needsMaple || AsyncResult.isSuccess(get(mapleFontAtom)));
++}).pipe(
+   Atom.withEquality(
+     (left: MobileThemeRuntimeState, right: MobileThemeRuntimeState) =>
+       left.baseFontSize === right.baseFontSize &&
+@@ -299,15 +313,16 @@
+     updatePreferences({ baseFontSize: value });
+   };
+
++  const runtime = useAtomValue(themeRuntimeStateAtom);
+   const fontId = resolveMobileFontId(storedPreferences?.fontId);
+   const setFontId = (value: MobileFontId) => {
+-    applyThemeRuntime({ ...currentRuntimeState(), fontId: value });
++    if (value !== "maple-mono") applyThemeRuntime({ ...currentRuntimeState(), fontId: value });
+     updatePreferences({ fontId: value });
+   };
+
+   const monoFontId = resolveMobileMonoFontId(storedPreferences?.monoFontId);
+   const setMonoFontId = (value: MobileMonoFontId) => {
+-    applyThemeRuntime({ ...currentRuntimeState(), monoFontId: value });
++    if (value !== "maple-mono") applyThemeRuntime({ ...currentRuntimeState(), monoFontId: value });
+     updatePreferences({ monoFontId: value });
+   };
+
+@@ -347,10 +362,10 @@
+       setThemeMode,
+       setBaseFontSize,
+       fontId,
+-      fontFamilies: MOBILE_FONT_FAMILIES[fontId],
++      fontFamilies: MOBILE_FONT_FAMILIES[runtime.fontId],
+       setFontId,
+       monoFontId,
+-      monoFontFamily: MOBILE_MONO_FONT_FAMILIES[monoFontId],
++      monoFontFamily: MOBILE_MONO_FONT_FAMILIES[runtime.monoFontId],
+       setMonoFontId,
+       setTerminalFontSize,
+       setCodeFontSize,
+@@ -375,6 +390,7 @@
+       setThemeIdForBothAppearances,
+       setThemeMode,
+       setBaseFontSize,
++      runtime,
+       fontId,
+       setFontId,
+       monoFontId,
+diff --git a/apps/mobile/src/features/settings/appearance/sections/TextAppearanceSection.tsx b/apps/mobile/src/features/settings/appearance/sections/TextAppearanceSection.tsx
+--- a/apps/mobile/src/features/settings/appearance/sections/TextAppearanceSection.tsx
++++ b/apps/mobile/src/features/settings/appearance/sections/TextAppearanceSection.tsx
+@@ -25,6 +25,8 @@
+   readonly detail?: string | Msg;
+ }
+
++const MAPLE_MONO = { id: "maple-mono", label: "Maple Mono NF CN" } as const;
++
+ const FONT_CHOICES: ReadonlyArray<FontChoice<MobileFontId>> = [
+   {
+     id: "system",
+@@ -33,6 +35,7 @@
+     detail: Platform.OS === "ios" ? "SF Pro" : "Roboto",
+   },
+   { id: "dm-sans", label: msg({ context: "font choice: the DM Sans typeface name" })`DM Sans` },
++  MAPLE_MONO,
+ ];
+
+ const MONO_FONT_CHOICES: ReadonlyArray<FontChoice<MobileMonoFontId>> = [
+@@ -48,6 +51,7 @@
+       context: "font choice detail: the font has terminal prompt icons",
+     })`Includes Nerd Font symbols`,
+   },
++  MAPLE_MONO,
+ ];
+
+ function FontMenuRow<Id extends string>(props: {
+diff --git a/apps/mobile/src/lib/mobileThemeRuntime.test.ts b/apps/mobile/src/lib/mobileThemeRuntime.test.ts
+--- a/apps/mobile/src/lib/mobileThemeRuntime.test.ts
++++ b/apps/mobile/src/lib/mobileThemeRuntime.test.ts
+@@ -37,6 +37,23 @@
+     });
+   });
+
++  it("applies the registered Maple Mono family separately to text and code", () => {
++    const text = { ...initialState, fontId: "maple-mono" as const };
++    expect(createMobileThemeRuntimeOperations(initialState, text)[0]).toMatchObject({
++      variables: {
++        "--font-sans": "MapleMono-NF-CN-Regular",
++        "--font-medium": "MapleMono-NF-CN-Regular",
++        "--font-bold": "MapleMono-NF-CN-Regular",
++        "--font-mono": "ui-monospace",
++      },
++    });
++    expect(createMobileThemeRuntimeOperations(text, {
++      ...initialState, monoFontId: "maple-mono",
++    })[0]).toMatchObject({
++      variables: { "--font-sans": "DMSans-Regular", "--font-mono": "MapleMono-NF-CN-Regular" },
++    });
++  });
++
+   it("swaps the mono family variable when the mono font changes", () => {
+     const operations = createMobileThemeRuntimeOperations(initialState, {
+       ...initialState,
+diff --git a/apps/mobile/src/lib/storage.test.ts b/apps/mobile/src/lib/storage.test.ts
+--- a/apps/mobile/src/lib/storage.test.ts
++++ b/apps/mobile/src/lib/storage.test.ts
+@@ -134,6 +134,13 @@
+     });
+   });
+
++  it("restores independent Maple Mono selections", async () => {
++    await savePreferencesPatch({ fontId: "maple-mono", monoFontId: "meslo" });
++    expect(await loadPreferences()).toMatchObject({ fontId: "maple-mono", monoFontId: "meslo" });
++    await savePreferencesPatch({ fontId: "system", monoFontId: "maple-mono" });
++    expect(await loadPreferences()).toMatchObject({ fontId: "system", monoFontId: "maple-mono" });
++  });
++
+   it("loads legacy preferences when SQLite is unavailable", async () => {
+     mocks.setDatabaseFailures(true, true);
+     await mocks.setItemAsync("t3code.preferences", JSON.stringify({ baseFontSize: 17 }));
+diff --git a/third-party-licenses.config.json b/third-party-licenses.config.json
+--- a/third-party-licenses.config.json
++++ b/third-party-licenses.config.json
+@@ -222,6 +222,18 @@
+       ]
+     },
+     {
++      "bundles": ["mobile"],
++      "license": "OFL-1.1",
++      "name": "Maple Mono NF CN",
++      "sourceUrl": "https://github.com/subframe7536/maple-font",
++      "generatedNotices": [
++        {
++          "licenseId": "OFL-1.1",
++          "copyrights": ["Copyright 2022 The Maple Mono Project Authors (https://github.com/subframe7536/maple-font)"]
++        }
++      ]
++    },
++    {
+       "bundles": ["ios", "android", "mobile", "web", "desktop"],
+       "license": "OFL-1.1",
+       "name": "KaTeX mathematical fonts",

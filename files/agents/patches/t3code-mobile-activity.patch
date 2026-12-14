@@ -1,13 +1,106 @@
+diff --git a/apps/mobile/src/lib/layout.ts b/apps/mobile/src/lib/layout.ts
+--- a/apps/mobile/src/lib/layout.ts
++++ b/apps/mobile/src/lib/layout.ts
+@@ -34,6 +34,32 @@
+   };
+ }
+
++export function activityClock(seconds: number) {
++  const value = Math.max(0, Math.floor(seconds));
++  const hours = Math.floor(value / 3600);
++  const mm = String(Math.floor(value / 60) % 60).padStart(2, "0");
++  const ss = String(value % 60).padStart(2, "0");
++  return (hours ? hours + ":" : "") + mm + ":" + ss;
++}
++
++export type ActivityHeaderLayout = "full" | "compact" | "stacked";
++
++// Within one width and text scale a shorter time or a disappearing counter
++// must not move the stats back onto a line they just left.
++export function activityHeaderLayout(
++  previous: ActivityHeaderLayout,
++  available: number,
++  required: { full: number; compact: number },
++): ActivityHeaderLayout {
++  if (previous === "stacked" || available < required.compact) return "stacked";
++  return previous === "compact" || available < required.full ? "compact" : "full";
++}
++
++export function measureActivityPreview(previous: { current: number; minimum: number }, height: number) {
++  if (height === previous.current) return previous;
++  return { current: height, minimum: Math.max(previous.minimum, height) };
++}
++
+ export function deriveThreadWorkLogSizing(input: {
+   readonly baseFontSize: number;
+   readonly fontScale: number;
+diff --git a/apps/mobile/src/lib/layout.test.ts b/apps/mobile/src/lib/layout.test.ts
+--- a/apps/mobile/src/lib/layout.test.ts
++++ b/apps/mobile/src/lib/layout.test.ts
+@@ -1,6 +1,9 @@
+ import { describe, expect, it } from "vite-plus/test";
+
+ import {
++  activityClock,
++  activityHeaderLayout,
++  measureActivityPreview,
+   alignListPaneToHinge,
+   deriveLayout,
+   deriveThreadArrangementSizing,
+@@ -22,6 +25,38 @@
+   });
+ });
+
++describe("turn activity layout", () => {
++  it("keeps a fixed-width clock through second, minute and hour changes", () => {
++    expect([0, 9, 10, 59, 60, 599, 600, 1405, 3599, 3600, 36000, 360000].map(activityClock))
++      .toEqual(["00:00", "00:09", "00:10", "00:59", "01:00", "09:59", "10:00", "23:25",
++        "59:59", "1:00:00", "10:00:00", "100:00:00"]);
++  });
++
++  it("only shortens the label or stacks the counts when the reserved time no longer fits", () => {
++    // Available width is measured after the counters, chevron and failure button.
++    const size = { full: 150, compact: 62 };
++    expect(activityHeaderLayout("full", 150, size)).toBe("full");
++    expect(activityHeaderLayout("full", 149, size)).toBe("compact");
++    expect(activityHeaderLayout("compact", 165, size)).toBe("compact");
++    expect(activityHeaderLayout("compact", 62, size)).toBe("compact");
++    expect(activityHeaderLayout("full", 61, size)).toBe("stacked");
++    expect(activityHeaderLayout("stacked", 320, size)).toBe("stacked");
++    expect(activityHeaderLayout("full", 110, { full: 300, compact: 124 })).toBe("stacked");
++    expect(activityHeaderLayout("full", 320, size)).toBe("full");
++  });
++
++  it("holds the last height while an evicted Codemode tree is replaced", () => {
++    let size = { current: 0, minimum: 0 };
++    const heights = [176, 57, 86, 115, 148].map((height) => {
++      size = measureActivityPreview(size, height);
++      return size.minimum;
++    });
++    expect(heights).toEqual([176, 176, 176, 176, 176]);
++    expect(size.current).toBe(148);
++    expect(measureActivityPreview(size, 204)).toEqual({ current: 204, minimum: 204 });
++  });
++});
++
+ describe("thread work-log text sizing", () => {
+   it.each([
+     { baseFontSize: 16, fontScale: 1.25, estimatedRowHeight: 28 },
 diff --git a/apps/mobile/src/lib/threadActivity.ts b/apps/mobile/src/lib/threadActivity.ts
 --- a/apps/mobile/src/lib/threadActivity.ts
 +++ b/apps/mobile/src/lib/threadActivity.ts
-@@ -1,3 +1,17 @@
+@@ -1,3 +1,22 @@
 +import {
 +  activityCommandLabel,
 +  activityThought,
 +  activityBranches,
 +  activityRows,
 +  activitySummary,
++  addSteerSegment,
++  beforeSteerMs,
++  afterSteerMs,
++  formatSegmentDuration,
++  type SteerSegment,
 +  failureFilterId,
 +  updatesId,
 +  visibleUpdates,
@@ -19,7 +112,7 @@ diff --git a/apps/mobile/src/lib/threadActivity.ts b/apps/mobile/src/lib/threadA
  import type {
    ThreadPendingApproval,
    ThreadPendingUserInput,
-@@ -23,10 +37,7 @@
+@@ -23,10 +42,7 @@
    turnItemHasDetail,
    turnItemNeedsDetailFetch,
  } from "@t3tools/client-runtime/work-log/item-detail";
@@ -31,7 +124,7 @@ diff --git a/apps/mobile/src/lib/threadActivity.ts b/apps/mobile/src/lib/threadA
  import {
    commandlessCommandLabel,
    contextCompactionLabel,
-@@ -39,6 +50,7 @@
+@@ -39,6 +55,7 @@
    summarizeToolGroup,
    toolGroupSummaryKind,
    workEntriesViewedImages,
@@ -39,7 +132,7 @@ diff --git a/apps/mobile/src/lib/threadActivity.ts b/apps/mobile/src/lib/threadA
    type ToolGroupSummaryKind,
    type ViewedImage,
    type WorkLogPresentationEntry,
-@@ -139,6 +151,12 @@
+@@ -139,6 +156,12 @@
    readonly lifecycleStatus: WorkLogToolLifecycleStatus;
    readonly workEntry: WorkLogPresentationEntry;
    readonly groupedToolDetail?: boolean;
@@ -52,17 +145,25 @@ diff --git a/apps/mobile/src/lib/threadActivity.ts b/apps/mobile/src/lib/threadA
    readonly live?: boolean;
    /** Lone calls carry the group header's label and id until a second call joins. */
    readonly groupStandIn?: { readonly groupId: string; readonly label: string };
-@@ -270,7 +288,8 @@
+@@ -146,6 +169,7 @@
+ }
+
+ export interface ThreadFeedMessage {
++  readonly steerAttempt?: OrchestrationV2RunAttempt;
+   readonly context?: import("@t3tools/contracts").OrchestrationMessageContext | undefined;
+   readonly id: MessageId;
+   readonly role: "user" | "assistant";
+@@ -270,7 +294,8 @@
    | {
        readonly type: "run-fold";
        readonly deferredWorkItemIds?: ReadonlyArray<string>;
 -      /** Set while the run works: the row shows a live timer and does not toggle. */
-+      readonly activity?: TurnActivity;
++      readonly activity?: MobileActivity;
 +      /** Only live folds without tool activity are timer-only rows. */
        readonly workingSince?: string;
        readonly id: string;
        readonly createdAt: string;
-@@ -280,6 +299,7 @@
+@@ -280,6 +305,7 @@
      }
    | {
        readonly type: "thinking";
@@ -70,7 +171,7 @@ diff --git a/apps/mobile/src/lib/threadActivity.ts b/apps/mobile/src/lib/threadA
        readonly id: string;
        readonly createdAt: string;
        readonly runId: RunId | null;
-@@ -314,13 +334,17 @@
+@@ -314,13 +340,17 @@
    resolve: MessageResolver = m,
  ): string {
    if (entry.itemType === "fork") return entry.label;
@@ -93,7 +194,15 @@ diff --git a/apps/mobile/src/lib/threadActivity.ts b/apps/mobile/src/lib/threadA
    const commandless = commandlessCommandLabel(
      entry,
      liveActivityToolStatus(entry.toolLifecycleStatus, false),
-@@ -382,10 +406,6 @@
+@@ -373,6 +403,7 @@
+   OrchestrationV2ProjectedTurnItem,
+   {
+     readonly attemptId: RunAttemptId | null;
++    readonly steerAttempt?: OrchestrationV2RunAttempt;
+     readonly locale: string | undefined;
+     readonly entries: ReadonlyArray<RawThreadFeedEntry>;
+   }
+@@ -382,10 +413,6 @@
    Extract<RawThreadFeedEntry, { readonly type: "message" }>
  >();
  const activityGroupsCache = new WeakMap<ThreadFeedActivity, ThreadFeedActivityGroup>();
@@ -104,7 +213,7 @@ diff --git a/apps/mobile/src/lib/threadActivity.ts b/apps/mobile/src/lib/threadA
  const presentedActivityGroupsCache = new WeakMap<
    ThreadFeedActivityGroup,
    {
-@@ -601,6 +621,7 @@
+@@ -601,6 +628,7 @@
      }
    }
    if (item.type === "dynamic_tool") {
@@ -112,7 +221,7 @@ diff --git a/apps/mobile/src/lib/threadActivity.ts b/apps/mobile/src/lib/threadA
      const classified = classifyToolActivity({
        itemType: "dynamic_tool_call",
        data: { toolName: item.toolName ?? undefined, input: item.input },
-@@ -1086,7 +1107,7 @@
+@@ -1086,7 +1114,7 @@
      }
 
      const isStandaloneActivity =
@@ -121,20 +230,61 @@ diff --git a/apps/mobile/src/lib/threadActivity.ts b/apps/mobile/src/lib/threadA
        entry.activity.projectedItem.item.type === "compaction" ||
        entry.activity.projectedItem.item.type === "handoff" ||
        entry.activity.projectedItem.item.type === "notification";
-@@ -1156,7 +1177,12 @@
+@@ -1156,7 +1184,16 @@
    );
  }
 
-+interface MobileActivity extends TurnActivity {
++export interface MobileActivity extends TurnActivity {
++  elapsedSeconds?: number;
++  earlierImages?: number;
 +  previewRows?: ThreadFeedActivity[];
 +}
 +
  interface ThreadFeedRunFold {
++  readonly images?: ReadonlyMap<string, ViewedImage[]>;
++  readonly recentImages?: ReadonlyMap<string, ViewedImage[]>;
 +  readonly activity?: MobileActivity;
    readonly deferredWorkItemIds?: ReadonlyArray<string>;
    readonly runId: RunId;
    readonly createdAt: string;
-@@ -1389,13 +1415,52 @@
+@@ -1295,8 +1332,7 @@
+   /** An imported V1 turn, keyed by its prompt instead of a run. */
+   runless: boolean;
+   startBoundary: string | null;
+-  /** Each steer after the run has output starts a segment at this index into `entries`. */
+-  steerSegments: Array<{ startIndex: number; steer: ThreadFeedEntry }>;
++  steerSegments: SteerSegment[];
+ }
+
+ /** Groups each run's output under the run it folds with. Also returns the last prompt's runless key. */
+@@ -1322,16 +1358,17 @@
+   let pendingUserBoundary: string | null = null;
+   for (const [index, entry] of feed.entries()) {
+     if (entry.type === "message" && entry.message.role === "user") {
+-      const steerGroup =
+-        isSteerMessage(entry.message) && entry.message.runId != null
+-          ? groupsByRunId.get(entry.message.runId)
+-          : undefined;
+-      if (steerGroup && steerGroup.entries.length > 0) {
+-        // Back-to-back steers split once, after the last of them.
+-        if (steerGroup.steerSegments.at(-1)?.startIndex === steerGroup.entries.length) {
+-          steerGroup.steerSegments.pop();
++      if (isSteerMessage(entry.message)) {
++        const runId = entry.message.runId ?? responseKey;
++        if (runId !== null) {
++          let group = groupsByRunId.get(runId);
++          if (!group) {
++            group = { entries: [], runless: runId === runlessKey, startBoundary: null, steerSegments: [] };
++            groupsByRunId.set(runId, group);
++          }
++          addSteerSegment(group.steerSegments, group.entries.length, entry, entry.message.steerAttempt);
+         }
+-        steerGroup.steerSegments.push({ startIndex: steerGroup.entries.length, steer: entry });
++        continue;
+       }
+       pendingUserBoundary = entry.message.createdAt;
+       runlessKey = entry.message.runId == null ? RunId.make(`runless:${entry.id}`) : null;
+@@ -1389,13 +1426,77 @@
    return retained;
  }
 
@@ -143,8 +293,7 @@ diff --git a/apps/mobile/src/lib/threadActivity.ts b/apps/mobile/src/lib/threadA
 +  return (
 +    item.type === "error" ||
 +    item.type === "user_input_request" ||
-+    (item.type === "approval_request" && item.status !== "completed") ||
-+    workEntryViewedImagePath(activity.workEntry) !== null
++    (item.type === "approval_request" && item.status !== "completed")
 +  );
 +}
 +
@@ -154,7 +303,29 @@ diff --git a/apps/mobile/src/lib/threadActivity.ts b/apps/mobile/src/lib/threadA
 +  );
 +}
 +
-+function sameSummary(a: TurnActivity | undefined, b: TurnActivity | undefined) {
++// Deduplicate by the last successful read, including reads before a steer.
++function viewedImagesByEntry(entries: readonly ThreadFeedEntry[]) {
++  const latest = new Map<string, string>();
++  for (const entry of entries) {
++    if (entry.type !== "activity-group" || staysOutOfFold(entry)) continue;
++    for (const row of entry.activities) {
++      if (row.status !== "success") continue;
++      const path = workEntryViewedImagePath(row.workEntry);
++      if (path === null) continue;
++      latest.delete(path);
++      latest.set(path, entry.id);
++    }
++  }
++  const byEntry = new Map<string, ViewedImage[]>();
++  for (const [path, id] of latest) {
++    const images = byEntry.get(id) ?? [];
++    images.push({ path, pending: false });
++    byEntry.set(id, images);
++  }
++  return { byEntry, remaining: latest.size };
++}
++
++function sameSummary(a: MobileActivity | undefined, b: MobileActivity | undefined) {
 +  return (
 +    a === b ||
 +    (!!a &&
@@ -168,6 +339,9 @@ diff --git a/apps/mobile/src/lib/threadActivity.ts b/apps/mobile/src/lib/threadA
 +      a.waiting === b.waiting &&
 +      a.running === b.running &&
 +      a.preview === b.preview &&
++      a.elapsedSeconds === b.elapsedSeconds &&
++      a.earlierImages === b.earlierImages &&
++      a.updates?.earlier === b.updates?.earlier &&
 +      a.updates?.count === b.updates?.count &&
 +      a.updates?.expanded === b.updates?.expanded &&
 +      a.terminalFailure === b.terminalFailure &&
@@ -184,11 +358,12 @@ diff --git a/apps/mobile/src/lib/threadActivity.ts b/apps/mobile/src/lib/threadA
    retainedAnswerIds: ReadonlySet<string>,
 +  showActivity: boolean,
 +  workingRunId: RunId | null,
++  expandedRunIds: ReadonlySet<RunId>,
 +  expandedWorkGroupIds: ReadonlySet<string>,
  ): ReadonlyMap<string, ThreadFeedRunFold> {
    const { groupsByRunId, runlessKey } = groupFeedEntriesByRun(feed);
    const activeRunId = unsettledRunId(latestRun);
-@@ -1408,17 +1473,14 @@
+@@ -1408,17 +1509,14 @@
            entry.activities.some((activity) => matches(activity.projectedItem.item)),
        );
      const stopped = hasItem((item) => item.type === "run_interrupt_result");
@@ -210,7 +385,7 @@ diff --git a/apps/mobile/src/lib/threadActivity.ts b/apps/mobile/src/lib/threadA
      ) {
        continue;
      }
-@@ -1427,17 +1489,24 @@
+@@ -1427,17 +1525,24 @@
      const visibleCompactionId = group.entries.findLast(
        (entry) => entry.type === "activity-group" && isContextCompactionActivityGroup(entry),
      )?.id;
@@ -245,16 +420,78 @@ diff --git a/apps/mobile/src/lib/threadActivity.ts b/apps/mobile/src/lib/threadA
      const firstEntry = group.entries[0];
      const lastEntry = group.entries.at(-1);
      if (!firstEntry || !lastEntry) continue;
-@@ -1503,6 +1572,8 @@
+@@ -1454,8 +1559,11 @@
+     const latestRunMatches = latestRun?.runId === runId;
+     const lastEntryEnd =
+       lastEntry.type === "message" ? lastEntry.message.updatedAt : lastEntry.createdAt;
+-    const elapsedMs =
+-      latestRunMatches && latestRun.startedAt && latestRun.completedAt
++    const firstSteer = group.steerSegments[0];
++    const elapsedMs = firstSteer
++      ? beforeSteerMs(firstSteer, latestRunMatches ? latestRun.startedAt : null,
++          group.startBoundary ?? firstEntry.createdAt)
++      : latestRunMatches && latestRun.startedAt && latestRun.completedAt
+         ? computeElapsedMs(latestRun.startedAt, latestRun.completedAt)
+         : computeElapsedMs(
+             group.startBoundary ?? firstEntry.createdAt,
+@@ -1464,7 +1572,9 @@
+               lastEntryEnd,
+             ) ?? lastEntryEnd,
+           );
+-    const duration = elapsedMs === null ? null : formatDuration(elapsedMs, resolve);
++    const duration = elapsedMs === null ? null : firstSteer
++      ? formatSegmentDuration(elapsedMs, resolve)
++      : formatDuration(elapsedMs, resolve);
+     const interrupted =
+       stopped ||
+       (latestRunMatches &&
+@@ -1476,33 +1586,37 @@
+       : duration
+         ? resolve(msg`Worked for ${{ duration }}`)
+         : resolve(msg("Worked"));
+-    // The top row keeps the whole turn's time. Work after a steer folds under
+-    // its own row below that steer, keyed apart so each segment opens alone.
+     const segments = [
+       {
+         runId,
+         entries: group.entries.slice(0, group.steerSegments[0]?.startIndex),
++        elapsedMs: interrupted ? null : elapsedMs,
+         label,
+       },
+-      ...group.steerSegments.map(({ startIndex, steer }, index) => {
++      ...group.steerSegments.map((segment, index) => {
++        const { startIndex, steer } = segment;
+         const entries = group.entries.slice(startIndex, group.steerSegments[index + 1]?.startIndex);
+-        const segmentMs = computeElapsedMs(
+-          steer.createdAt,
+-          entries
++        const segmentMs = afterSteerMs(
++          segment, group.steerSegments[index + 1], latestRunMatches ? latestRun.completedAt : null,
++          () => entries
+             .map((entry) => (entry.type === "message" ? entry.message.updatedAt : entry.createdAt))
+-            .reduce<string | null>(maxIsoTimestamp, null) ?? steer.createdAt,
++            .reduce<string | null>(maxIsoTimestamp, null),
+         );
+         return {
+           runId: steerFoldRunId(runId, steer.id),
+           entries,
++          elapsedMs: segmentMs,
+           label:
+             segmentMs !== null
+-              ? resolve(msg`Continued for ${{ duration: formatDuration(segmentMs, resolve) }}`)
++              ? resolve(msg`Continued for ${{ duration: formatSegmentDuration(segmentMs, resolve) }}`)
+               : resolve(msg("Continued")),
+         };
        }),
      ];
++    const images = activityMode ? viewedImagesByEntry(group.entries) : null;
      for (const segment of segments) {
 +      // After a steer, keep the earlier tools folded while the next segment starts.
 +      if (live && segment === segments.at(-1) && !segment.entries.some(hasActivityTool)) continue;
        const firstHiddenEntry = segment.entries.find((entry) => hiddenEntryIds.has(entry.id));
        if (!firstHiddenEntry || !hidesNonCompactionWork(segment.entries)) continue;
        const lastHiddenEntry = segment.entries.findLast((entry) => hiddenEntryIds.has(entry.id));
-@@ -1515,7 +1586,52 @@
+@@ -1515,7 +1629,81 @@
              )
            : [],
        );
@@ -270,7 +507,34 @@ diff --git a/apps/mobile/src/lib/threadActivity.ts b/apps/mobile/src/lib/threadA
 +        entry.type === "message" && entry.message.role === "assistant" && entry.message.text.trim() && hiddenEntryIds.has(entry.id)
 +          ? [entry.id] : [],
 +      ) : [];
++      const earlierImages = new Map<string, ViewedImage[]>();
++      const recentImages = new Map<string, ViewedImage[]>();
 +      if (activity) {
++        if (!activity.live && segment.elapsedMs !== null)
++          activity.elapsedSeconds = Math.round(segment.elapsedMs / 1000);
++        const showEarlier = expandedWorkGroupIds.has(updatesId(segment.runId));
++        for (const id of visibleUpdates(activity, updateIds, showEarlier, 1))
++          hiddenEntryIds.delete(id);
++        // Pair recent reads only across hidden entries. An intervening message
++        // or a user steer must keep its position when earlier updates open.
++        if (images?.byEntry.size) {
++          let anchor: string | undefined;
++          for (const entry of segment.entries) {
++            if (expandedRunIds.has(segment.runId) || !hiddenEntryIds.has(entry.id)) anchor = undefined;
++            const batch = images.byEntry.get(entry.id);
++            if (!batch) continue;
++            const split = Math.max(0, Math.min(batch.length, images.remaining - 2));
++            images.remaining -= batch.length;
++            if (split) {
++              earlierImages.set(entry.id, batch.slice(0, split));
++              activity.earlierImages = (activity.earlierImages ?? 0) + split;
++            }
++            if (split < batch.length) {
++              anchor ??= entry.id;
++              recentImages.set(anchor, [...(recentImages.get(anchor) ?? []), ...batch.slice(split)]);
++            }
++          }
++        }
 +        activity.terminalFailure = latestRunMatches && latestRun.status === "failed";
 +        activity.failuresOnly =
 +          activity.failures > 0 && expandedWorkGroupIds.has(failureFilterId(segment.runId));
@@ -280,8 +544,8 @@ diff --git a/apps/mobile/src/lib/threadActivity.ts b/apps/mobile/src/lib/threadA
 +          if (last.message.streaming || (item?.type === "assistant_message" && item.phase === "final_answer"))
 +            activity.responding = true;
 +        }
-+        for (const id of visibleUpdates(activity, updateIds, expandedWorkGroupIds.has(updatesId(segment.runId)), 1))
-+          hiddenEntryIds.delete(id);
++        if (activity.earlierImages && !activity.updates)
++          activity.updates = { count: 0, earlier: 0, expanded: showEarlier };
 +        if (activity.live) {
 +          const byWork = new Map(rows.map((row) => [row.workEntry.id, row]));
 +          const toggleId = (id: string) => "activity-branch:" + byWork.get(id)!.id;
@@ -303,11 +567,13 @@ diff --git a/apps/mobile/src/lib/threadActivity.ts b/apps/mobile/src/lib/threadA
 +        }
 +      }
        foldsByAnchorId.set(firstHiddenEntry.id, {
++        ...(earlierImages.size ? { images: earlierImages } : {}),
++        ...(recentImages.size ? { recentImages } : {}),
 +        ...(activity ? { activity } : {}),
          ...(deferredWorkItemIds.length > 0 ? { deferredWorkItemIds } : {}),
          runId: segment.runId,
          createdAt: firstHiddenEntry.createdAt,
-@@ -1523,7 +1639,7 @@
+@@ -1523,7 +1711,7 @@
          hiddenEntryIds: new Set(
            segment.entries.flatMap((entry) => (hiddenEntryIds.has(entry.id) ? [entry.id] : [])),
          ),
@@ -316,7 +582,7 @@ diff --git a/apps/mobile/src/lib/threadActivity.ts b/apps/mobile/src/lib/threadA
        });
      }
    }
-@@ -1623,7 +1739,7 @@
+@@ -1623,7 +1811,7 @@
        entry.activities.some(
          (activity) =>
            activity.prominent ||
@@ -325,7 +591,24 @@ diff --git a/apps/mobile/src/lib/threadActivity.ts b/apps/mobile/src/lib/threadA
            activity.projectedItem.item.type === "notification" ||
            activity.projectedItem.item.type === "handoff" ||
            // A child still working outlives its settled launching run;
-@@ -1920,7 +2036,6 @@
+@@ -1726,11 +1914,12 @@
+   return group;
+ }
+
++function isSteerIntent(intent: ThreadFeedMessage["inputIntent"]) {
++  return intent === "steer" || intent === "promoted_queued_to_steer";
++}
++
+ function isSteerMessage(message: ThreadFeedMessage): boolean {
+-  return (
+-    message.role === "user" &&
+-    (message.inputIntent === "steer" || message.inputIntent === "promoted_queued_to_steer")
+-  );
++  return message.role === "user" && isSteerIntent(message.inputIntent);
+ }
+
+ function startsResponse(entry: ThreadFeedEntry): boolean {
+@@ -1920,7 +2109,6 @@
    const sourceFeed = retainedFeed.map((entry, index) =>
      settleSupersededReasoning(entry, index === retainedFeed.length - 1),
    );
@@ -333,7 +616,7 @@ diff --git a/apps/mobile/src/lib/threadActivity.ts b/apps/mobile/src/lib/threadA
    const activeTailGroup = sourceFeed.at(-1);
    // A bare `/compact` turn is the compaction itself: its compaction row stands in for the prompt
    // and the live activity row. An answered "compact before continuing?" question folds into the
-@@ -1948,12 +2063,26 @@
+@@ -1948,13 +2136,48 @@
          sourceFeed,
          latestRun,
          isWorking && runlessWorkActive,
@@ -342,39 +625,91 @@ diff --git a/apps/mobile/src/lib/threadActivity.ts b/apps/mobile/src/lib/threadA
          new Set([...finalAnswerIds(sourceFeed), ...foldRetainedAssistantIds]),
 +        toolCallVisibility === "showAll",
 +        isWorking && activeRunId && !compactionCommandRunIds.has(activeRunId) ? activeRunId : null,
++        expandedRunIds,
 +        expandedWorkGroupIds,
        );
    const collapsedEntryIds = new Set<string>();
 +  const expandedActivities = new Map<string, TurnActivity>();
++  const earlierImages = new Map<string, ViewedImage[]>();
++  const recentImages = new Map<string, ViewedImage[]>();
 +  let hasLiveActivity = false;
 +  let collapsedLive: MobileActivity | undefined;
++  const boundary = isWorking && activeRunId !== null
++    ? sourceFeed.findLast((entry) => startsResponse(entry) ||
++        (entry.type === "message" && isSteerMessage(entry.message) &&
++          (entry.message.runId == null || entry.message.runId === activeRunId)))
++    : undefined;
++  const activeSteer = boundary?.type === "message" && isSteerMessage(boundary.message)
++    ? boundary : undefined;
++  const workingSince = activeSteer?.createdAt ?? activeWorkStartedAt;
++  const segmentId = activeRunId && activeSteer ? steerFoldRunId(activeRunId, activeSteer.id) : activeRunId;
 +  let hasActiveFold = false;
    for (const fold of foldsByAnchorId.values()) {
-+    if (fold.runId === activeRunId) hasActiveFold = true;
+-    if (!expandedRunIds.has(fold.runId)) {
++    if (fold.runId === segmentId) hasActiveFold = true;
 +    if (fold.activity?.live) {
 +      hasLiveActivity = true;
 +      if (!expandedRunIds.has(fold.runId)) collapsedLive = fold.activity;
 +    }
-+    if (fold.activity && expandedRunIds.has(fold.runId)) {
++    const expanded = expandedRunIds.has(fold.runId);
++    if (!expanded || !fold.activity?.failuresOnly) {
++      if (fold.images && (expanded || fold.activity?.updates?.expanded)) {
++        for (const [id, images] of fold.images) earlierImages.set(id, images);
++      }
++      if (fold.recentImages) {
++        for (const [id, images] of fold.recentImages) recentImages.set(id, images);
++      }
++    }
++    if (fold.activity && expanded) {
 +      for (const id of fold.hiddenEntryIds) expandedActivities.set(id, fold.activity);
 +    }
-     if (!expandedRunIds.has(fold.runId)) {
++    if (!expanded) {
        for (const entryId of fold.hiddenEntryIds) collapsedEntryIds.add(entryId);
      }
-@@ -1972,6 +2101,8 @@
+   }
+@@ -1966,27 +2189,31 @@
+       ? sourceFeed.findLast((entry) => isUserMessageEntry(entry) && feedEntryRunId(entry) === null)
+       : undefined;
+   const liveRunId =
+-    activeRunId ?? (runlessPrompt ? RunId.make(`runless:${runlessPrompt.id}`) : null);
++    segmentId ?? (runlessPrompt ? RunId.make(`runless:${runlessPrompt.id}`) : null);
+   const liveFold =
+     !zen &&
      isWorking &&
-     activeWorkStartedAt !== null &&
+-    activeWorkStartedAt !== null &&
++    workingSince !== null &&
      liveRunId !== null &&
+-    !compactionCommandRunIds.has(liveRunId)
+-      ? liveRunFoldRow(liveRunId, activeWorkStartedAt, resolve)
 +    !hasLiveActivity &&
 +    !hasActiveFold &&
-     !compactionCommandRunIds.has(liveRunId)
-       ? liveRunFoldRow(liveRunId, activeWorkStartedAt, resolve)
++    !compactionCommandRunIds.has(activeRunId ?? liveRunId)
++      ? liveRunFoldRow(liveRunId, workingSince, resolve)
        : null;
-@@ -2019,12 +2150,18 @@
+   let liveFoldPlaced = false;
+   // Earlier turns can hold the run's own items (a subagent it continued), so wait for its prompt.
+   let liveFoldReady =
+     liveFold !== null &&
+     activeRunId !== null &&
++    !activeSteer &&
+     !sourceFeed.some((entry) => isUserMessageEntry(entry) && feedEntryRunId(entry) === activeRunId);
+   for (let sourceIndex = 0; sourceIndex < sourceFeed.length; sourceIndex += 1) {
+     const entry = sourceFeed[sourceIndex]!;
+     const feedIndex = retainedFeedIndices[sourceIndex]!;
+-    if (liveFold !== null && !liveFoldPlaced && feedEntryRunId(entry) === activeRunId) {
++    if (liveFold !== null && !liveFoldPlaced &&
++        (entry === activeSteer || feedEntryRunId(entry) === activeRunId)) {
+       if (isUserMessageEntry(entry)) {
+-        liveFoldReady = activeRunId !== null || entry === runlessPrompt;
++        liveFoldReady = activeSteer ? entry === activeSteer : activeRunId !== null || entry === runlessPrompt;
+       } else if (
+         liveFoldReady &&
+         !staysOutOfFold(entry) &&
+@@ -2019,12 +2246,16 @@
          row.createdAt !== fold.createdAt ||
          row.historyEndOrdinal !== historyEndOrdinal ||
          row.label !== fold.label ||
-+        row.workingSince !== (fold.activity?.live ? activeWorkStartedAt : undefined) ||
++        row.workingSince !== (fold.activity?.live ? workingSince : undefined) ||
 +        !sameSummary(row.activity, fold.activity) ||
          row.expanded !== expanded ||
          row.deferredWorkItemIds?.join("|") !== fold.deferredWorkItemIds?.join("|")
@@ -383,16 +718,15 @@ diff --git a/apps/mobile/src/lib/threadActivity.ts b/apps/mobile/src/lib/threadA
            type: "run-fold",
            id: `run-fold:${fold.runId}`,
 +          ...(fold.activity ? { activity: fold.activity } : {}),
-+          ...(fold.activity?.live && activeWorkStartedAt
-+            ? { workingSince: activeWorkStartedAt }
-+            : {}),
++          ...(fold.activity?.live && workingSince ? { workingSince } : {}),
            ...(fold.deferredWorkItemIds ? { deferredWorkItemIds: fold.deferredWorkItemIds } : {}),
            createdAt: fold.createdAt,
            historyEndOrdinal,
-@@ -2049,26 +2186,10 @@
+@@ -2048,29 +2279,20 @@
+     ) {
        continue;
      }
-     if (!collapsedEntryIds.has(entry.id)) {
+-    if (!collapsedEntryIds.has(entry.id)) {
 -      if (
 -        entry.type === "activity-group" &&
 -        entry.runId !== null &&
@@ -413,22 +747,46 @@ diff --git a/apps/mobile/src/lib/threadActivity.ts b/apps/mobile/src/lib/threadA
 -          failedActivityGroupsCache.set(entry, rows);
 -        }
 -        result.push(...rows);
-+      const activity = expandedActivities.get(entry.id);
-+      if (activity && entry.type === "activity-group" && !isContextCompactionActivityGroup(entry)) {
+-        continue;
++    const activity = expandedActivities.get(entry.id);
++    if (entry.type === "activity-group" && !isContextCompactionActivityGroup(entry) &&
++        (activity || collapsedEntryIds.has(entry.id))) {
++      if (activity) {
 +        const group = presentActivityTree(entry, activity, expandedWorkGroupIds);
 +        if (group) result.push(group);
-         continue;
        }
++      const earlier = earlierImages.get(entry.id);
++      const recent = recentImages.get(entry.id);
++      if (earlier) appendImageRows(result, entry, entry.id, earlier);
++      if (recent) appendImageRows(result, entry, "recent:" + entry.id, recent);
++      continue;
++    }
++    if (!collapsedEntryIds.has(entry.id)) {
        appendPresentedFeedEntry(
-@@ -2094,6 +2215,7 @@
-     activeWorkStartedAt !== null &&
+         result,
+         entry,
+@@ -2091,9 +2313,10 @@
+     latestRow.message.streaming;
+   if (
+     isWorking &&
+-    activeWorkStartedAt !== null &&
++    workingSince !== null &&
      latestRun?.turnEnded !== true &&
      !replyIsStreaming &&
 +    (!hasLiveActivity || (collapsedLive && showActivityStatus(collapsedLive))) &&
      (activeRunId === null || !compactionCommandRunIds.has(activeRunId)) &&
      !result.some(
        (row) =>
-@@ -2118,6 +2240,7 @@
+@@ -2107,7 +2330,7 @@
+     const waitingOn = activeRunId === null ? 0 : runningSubagentsAtRunTail(feed, activeRunId);
+     result.push(
+       thinkingRow(
+-        activeWorkStartedAt,
++        workingSince,
+         activeRunId,
+         waitingOn > 0
+           ? waitingOnSubagentsLabel(waitingOn, resolve)
+@@ -2118,6 +2341,7 @@
            ? latestRun?.providerStartingLabel
            : resolve(latestRun.providerStartingLabelMsg),
          latestRun?.providerStarting?.driver,
@@ -436,7 +794,7 @@ diff --git a/apps/mobile/src/lib/threadActivity.ts b/apps/mobile/src/lib/threadA
        ),
      );
    }
-@@ -2241,8 +2364,10 @@
+@@ -2241,8 +2465,10 @@
    label: string | null,
    providerStartingLabel: string | undefined,
    providerStartingDriver: string | undefined,
@@ -447,7 +805,7 @@ diff --git a/apps/mobile/src/lib/threadActivity.ts b/apps/mobile/src/lib/threadA
      cachedThinkingRow?.createdAt !== createdAt ||
      cachedThinkingRow.runId !== runId ||
      (cachedThinkingRow.label ?? null) !== label ||
-@@ -2252,6 +2377,7 @@
+@@ -2252,6 +2478,7 @@
      cachedThinkingRow = {
        type: "thinking",
        id: LIVE_ACTIVITY_ROW_ID,
@@ -455,7 +813,7 @@ diff --git a/apps/mobile/src/lib/threadActivity.ts b/apps/mobile/src/lib/threadA
        createdAt,
        runId,
        ...(label === null ? {} : { label }),
-@@ -2264,6 +2390,55 @@
+@@ -2264,6 +2491,55 @@
    return cachedThinkingRow;
  }
 
@@ -511,7 +869,46 @@ diff --git a/apps/mobile/src/lib/threadActivity.ts b/apps/mobile/src/lib/threadA
  function appendPresentedFeedEntry(
    result: ThreadFeedEntry[],
    entry: Exclude<
-@@ -2378,7 +2553,7 @@
+@@ -2320,6 +2596,24 @@
+   }
+ }
+
++function appendImageRows(
++  result: ThreadFeedEntry[],
++  entry: ThreadFeedActivityGroup,
++  key: string,
++  images: readonly ViewedImage[],
++) {
++  // Even interrupted turns without a fold get one virtualized item per pair.
++  for (let i = 0; i < images.length; i += 2) {
++    result.push({
++      type: "viewed-images",
++      id: `${key}:viewed-images:${i}`,
++      createdAt: entry.createdAt,
++      runId: entry.runId,
++      images: images.slice(i, i + 2),
++    });
++  }
++}
++
+ function appendActivityGroupRows(
+   result: ThreadFeedEntry[],
+   entry: ThreadFeedActivityGroup,
+@@ -2365,20 +2659,12 @@
+       resolve,
+     );
+     const images = workEntriesViewedImages(groupableRun.map((activity) => activity.workEntry));
+-    if (images.length > 0) {
+-      result.push({
+-        type: "viewed-images",
+-        id: `${groupId}:viewed-images`,
+-        createdAt: groupableRun[0]!.createdAt,
+-        runId: groupableRun[0]!.runId,
+-        images,
+-      });
+-    }
++    appendImageRows(result, entry, groupId, images);
+     groupableRun = [];
    };
    for (const activity of activities) {
      const item = activity.projectedItem.item;
@@ -519,6 +916,60 @@ diff --git a/apps/mobile/src/lib/threadActivity.ts b/apps/mobile/src/lib/threadA
 +    const severeProviderError = item.type === "error";
      if (!activity.prominent && !severeProviderError && item.type !== "notification") {
        groupableRun.push(activity);
+       continue;
+@@ -2650,18 +2936,18 @@
+     (options?.attempts ?? []).map((attempt) => [attempt.rootNodeId, attempt] as const),
+   );
+   const nodeById = new Map((options?.nodes ?? []).map((node) => [node.id, node] as const));
+-  const resolveAttemptId = (item: OrchestrationV2TurnItem): RunAttemptId | null => {
++  const resolveAttempt = (item: OrchestrationV2TurnItem): OrchestrationV2RunAttempt | null => {
+     if (item.nodeId === null || item.runId === null) return null;
+     let nodeId: OrchestrationV2ExecutionNode["id"] | null = item.nodeId;
+     const visited = new Set<OrchestrationV2ExecutionNode["id"]>();
+     while (nodeId !== null && !visited.has(nodeId)) {
+       visited.add(nodeId);
+       const directAttempt = attemptByRootNodeId.get(nodeId);
+-      if (directAttempt?.runId === item.runId) return directAttempt.id;
++      if (directAttempt?.runId === item.runId) return directAttempt;
+       const node = nodeById.get(nodeId);
+       if (node === undefined) return null;
+       const rootAttempt = attemptByRootNodeId.get(node.rootNodeId);
+-      if (rootAttempt?.runId === item.runId) return rootAttempt.id;
++      if (rootAttempt?.runId === item.runId) return rootAttempt;
+       nodeId = node.parentNodeId;
+     }
+     return null;
+@@ -2745,9 +3031,12 @@
+     ) {
+       continue;
+     }
+-    const attemptId = resolveAttemptId(item);
++    const attempt = resolveAttempt(item);
++    const attemptId = attempt?.id ?? null;
++    const steerAttempt = item.type === "user_message" && isSteerIntent(item.inputIntent)
++      ? attempt ?? undefined : undefined;
+     const cached = projectedEntriesCache.get(row);
+-    if (cached?.attemptId === attemptId && cached.locale === locale) {
++    if (cached?.attemptId === attemptId && cached.steerAttempt === steerAttempt && cached.locale === locale) {
+       for (const entry of cached.entries) {
+         entries.push(entry);
+         entryRows.push(index);
+@@ -2808,6 +3097,7 @@
+           ...(item.type === "user_message"
+             ? {
+                 inputIntent: item.inputIntent,
++                ...(steerAttempt ? { steerAttempt } : {}),
+                 createdBy: item.createdBy,
+                 creationSource: item.creationSource,
+                 ...(item.scheduledTaskId ? { scheduledTaskId: item.scheduledTaskId } : {}),
+@@ -2823,7 +3113,7 @@
+           projectedItem: row,
+         },
+       };
+-      projectedEntriesCache.set(row, { attemptId, locale, entries: [entry] });
++      projectedEntriesCache.set(row, { attemptId, steerAttempt, locale, entries: [entry] });
+       entries.push(entry);
+       entryRows.push(index);
        continue;
 diff --git a/apps/mobile/src/lib/threadActivity.test.ts b/apps/mobile/src/lib/threadActivity.test.ts
 --- a/apps/mobile/src/lib/threadActivity.test.ts
@@ -536,7 +987,7 @@ diff --git a/apps/mobile/src/lib/threadActivity.test.ts b/apps/mobile/src/lib/th
  import { summarizeToolGroup } from "@t3tools/client-runtime/work-log/presentation";
  import * as DateTime from "effect/DateTime";
  import { describe, expect, it } from "vite-plus/test";
-@@ -509,6 +515,378 @@
+@@ -509,6 +515,524 @@
    };
  }
 
@@ -568,6 +1019,87 @@ diff --git a/apps/mobile/src/lib/threadActivity.test.ts b/apps/mobile/src/lib/th
 +    rows.flatMap((row) => (row.type === "activity-group" ? row.activities : []));
 +  const open = new Set([runId]);
 +  const filter = failureFilterId(runId);
++
++  const read = (id: string, path = id + ".png"): OrchestrationV2TurnItem => ({
++    ...base(id, start, 1), type: "dynamic_tool", toolName: "read", input: { path }, viewedImagePath: path,
++  });
++  const galleries = (rows: ThreadFeedEntry[]) => rows.filter((row) => row.type === "viewed-images");
++  const images = (rows: ThreadFeedEntry[]) => galleries(rows).flatMap((row) => row.images.map((image) => image.path));
++
++  it("keeps the latest distinct successful reads together and pages older images with updates", () => {
++    const items = Array.from({ length: 100 }, (_, i) => read("img" + i));
++    const entries = feed([
++      ...items, read("repeat", "img0.png"),
++      { ...read("pending"), status: "running", completedAt: null },
++      { ...read("bad"), status: "failed" },
++    ]);
++    const toggles = new Set([updatesId(runId)]);
++    for (const run of [running, ended]) {
++      const show = (ids = new Set<string>()) =>
++        deriveThreadFeedPresentation(entries, run, new Set(), ids, run === running ? start : null);
++      const collapsed = show();
++      expect(images(collapsed)).toEqual(["img99.png", "img0.png"]);
++      expect(galleries(collapsed)).toHaveLength(1);
++      expect(collapsed[1]).toMatchObject({ type: "run-fold", activity: { earlierImages: 98, updates: { expanded: false } } });
++      const expanded = show(toggles);
++      expect(tools(expanded)).toEqual([]);
++      expect(galleries(expanded)).toHaveLength(50);
++      expect(images(expanded)).toEqual([...items.slice(1).map((_, i) => "img" + (i + 1) + ".png"), "img0.png"]);
++      expect(galleries(expanded).at(-1)?.id).toBe(galleries(collapsed)[0]!.id);
++      expect(new Set(expanded.map((row) => row.id)).size).toBe(expanded.length);
++      expect(images(show())).toEqual(images(collapsed));
++    }
++    expect(images(deriveThreadFeedPresentation(entries, ended, open, new Set([filter])))).toEqual([]);
++    expect(images(deriveThreadFeedPresentation(entries, ended, new Set(), toggles, null, false, undefined,
++      { toolCallVisibility: "hideSuccessful", revealedMessageId: null }))).toEqual([]);
++  });
++
++  it("keeps the recent pair when updates are collapsed and restores image order around commentary", () => {
++    const update = { ...assistantMessage(), phase: "commentary" as const };
++    const entries = feed([read("a"), update, read("b"), read("c")]);
++    const show = (expanded: boolean) => deriveThreadFeedPresentation(
++      entries, ended, new Set(), new Set(expanded ? [updatesId(runId)] : []),
++    );
++    expect(images(show(false))).toEqual(["b.png", "c.png"]);
++    expect(show(false)[1]).toMatchObject({ activity: { earlierImages: 1, updates: { earlier: 1 } } });
++    expect(show(true).map((row) => row.type)).toEqual([
++      "message", "run-fold", "viewed-images", "message", "viewed-images",
++    ]);
++    expect(images(show(true))).toEqual(["a.png", "b.png", "c.png"]);
++    expect(images(deriveThreadFeedPresentation(feed([read("only")]), ended, new Set()))).toEqual(["only.png"]);
++  });
++
++  it("keeps the original position of each read when showing the intervening update", () => {
++    const entries = feed([read("a"), { ...assistantMessage(), phase: "commentary" }, read("b")]);
++    const collapsed = deriveThreadFeedPresentation(entries, ended, new Set());
++    expect(galleries(collapsed)).toHaveLength(1);
++    expect(images(collapsed)).toEqual(["a.png", "b.png"]);
++    for (const shown of [
++      deriveThreadFeedPresentation(entries, ended, new Set(), new Set([updatesId(runId)])),
++      deriveThreadFeedPresentation(entries, ended, open),
++      deriveThreadFeedPresentation(entries, running, new Set(), new Set(), start),
++    ]) {
++      expect(shown.filter((row) => row.type === "message" || row.type === "viewed-images")
++        .map((row) => row.type === "message" ? row.message.role : row.images[0]?.path))
++        .toEqual(["user", "a.png", "assistant", "b.png"]);
++    }
++  });
++
++  it("shares the two-image limit across steers without moving reads past the user", () => {
++    const steer = {
++      ...userMessage(), id: TurnItemId.make("steer"), messageId: MessageId.make("steer"),
++      inputIntent: "steer" as const,
++    };
++    const entries = feed([read("a"), read("b"), read("c"), steer, read("again", "a.png")]);
++    const rows = deriveThreadFeedPresentation(entries, ended, new Set());
++    expect(images(rows)).toEqual(["c.png", "a.png"]);
++    expect(rows.map((row) => row.type)).toEqual([
++      "message", "run-fold", "viewed-images", "message", "run-fold", "viewed-images",
++    ]);
++    expect(rows[1]).toMatchObject({ activity: { earlierImages: 1 } });
++    const expanded = deriveThreadFeedPresentation(entries, ended, new Set(), new Set([updatesId(runId)]));
++    expect(images(expanded)).toEqual(["b.png", "c.png", "a.png"]);
++  });
 +
 +  it("counts leaves, rolls up nested failures and restores folds after filtering", () => {
 +    const entries = feed([
@@ -845,6 +1377,68 @@ diff --git a/apps/mobile/src/lib/threadActivity.test.ts b/apps/mobile/src/lib/th
 +    expect(tools(rows).map((row) => row.workEntry.id)).toEqual(["child"]);
 +  });
 +
++  it("freezes the first clock and keeps the steer clock through pending, tools and history", () => {
++    const startedAt = "2026-12-14T02:56:52.612Z";
++    const at = "2026-12-14T03:16:36.710Z";
++    const completedAt = "2026-12-14T03:18:42.964Z";
++    const nodeId = NodeId.make("root");
++    const steer = {
++      ...userMessage(at), nodeId, inputIntent: "steer" as const,
++      id: TurnItemId.make("steer"), messageId: MessageId.make("steer"),
++    };
++    const items = [
++      userMessage("2026-12-14T02:56:50.900Z"), command("2026-12-14T03:16:20.000Z"), steer,
++      { ...command("2026-12-14T03:17:08.378Z"), id: TurnItemId.make("after") },
++    ].map((item, index) => projected(item, index));
++    const cache = createThreadFeedCache();
++    const present = (count: number) => deriveThreadFeedPresentation(
++      buildThreadFeed(items.slice(0, count), { cache }), { ...running, startedAt },
++      new Set(), new Set(), startedAt, false, cache,
++    ).filter((row) => row.type === "run-fold");
++    expect(present(2)).toMatchObject([{ workingSince: startedAt }]);
++    const first = { label: "Worked for 19m 44s", activity: { live: false, elapsedSeconds: 1184 } };
++    const next = { runId: runId + ":steer:steer", workingSince: at };
++    expect(present(3)).toMatchObject([first, next]);
++    const liveRows = present(4);
++    expect(liveRows).toMatchObject([first, { ...next, activity: { live: true, commands: 1 } }]);
++    const now = Date.parse("2026-12-14T03:17:14.000Z");
++    expect(Math.floor((now - Date.parse(liveRows[1]!.workingSince!)) / 1000)).toBe(37);
++    const last = { label: "Continued for 2m 6s", activity: { live: false, elapsedSeconds: 126 } };
++    const settled = deriveThreadFeedPresentation(
++      buildThreadFeed(items), { ...ended, startedAt, completedAt }, new Set(),
++    );
++    expect(settled.filter((row) => row.type === "run-fold")).toMatchObject([first, last]);
++    const history = buildThreadFeed(items, { attempts: [{
++      runId, rootNodeId: nodeId, id: RunAttemptId.make("first"), attemptOrdinal: 1,
++      reason: "initial", status: "completed", providerTurnId: null,
++      providerInstanceId: ProviderInstanceId.make("provider"),
++      providerThreadId: ProviderThreadId.make("thread"),
++      startedAt: DateTime.makeUnsafe(startedAt), completedAt: DateTime.makeUnsafe(completedAt),
++    }] });
++    expect(deriveThreadFeedPresentation(history, null, new Set())
++      .filter((row) => row.type === "run-fold")).toMatchObject([first, last]);
++  });
++
++  it("freezes at the first steer in a burst and resumes at the last, including before output", () => {
++    const at = (s: number) => new Date(Date.parse(start) + s * 1000).toISOString();
++    const steer = (s: number) => ({
++      ...userMessage(at(s)), id: TurnItemId.make("s" + s), messageId: MessageId.make("s" + s),
++      inputIntent: "promoted_queued_to_steer" as const,
++    });
++    const folds = (items: OrchestrationV2TurnItem[]) => deriveThreadFeedPresentation(
++      feed(items), running, new Set(), new Set(), start,
++    ).filter((row) => row.type === "run-fold");
++    expect(folds([steer(4)])).toMatchObject([{ workingSince: at(4) }]);
++    expect(folds([command(), { ...steer(4), runId: null }])).toMatchObject([
++      { label: "Worked for 4s" }, { workingSince: at(4) },
++    ]);
++    expect(folds([steer(4), command(at(5))])).toMatchObject([{ workingSince: at(4) }]);
++    expect(folds([command(), steer(4), steer(6), { ...call("more"), ...base("more", at(7), 4) }, steer(15)]))
++      .toMatchObject([
++        { label: "Worked for 4s" }, { label: "Continued for 9s" }, { workingSince: at(15) },
++      ]);
++  });
++
 +  it("isolates steers, pending history and visibility preferences", () => {
 +    const steer = {
 +      ...userMessage(),
@@ -859,7 +1453,10 @@ diff --git a/apps/mobile/src/lib/threadActivity.test.ts b/apps/mobile/src/lib/th
 +      new Set(),
 +      start,
 +    );
-+    expect(pending.map((row) => row.type)).toEqual(["message", "run-fold", "message", "thinking"]);
++    expect(pending.map((row) => row.type)).toEqual([
++      "message", "run-fold", "message", "run-fold", "thinking",
++    ]);
++    expect(pending[3]).toMatchObject({ workingSince: start, runId: runId + ":steer:steer" });
 +    const entries = feed([parent("before"), steer, call("after", "before", 1)]);
 +    const rows = deriveThreadFeedPresentation(entries, running, open, new Set([filter]), start);
 +    expect(rows.filter((row) => row.type === "run-fold")).toMatchObject([
@@ -915,7 +1512,7 @@ diff --git a/apps/mobile/src/lib/threadActivity.test.ts b/apps/mobile/src/lib/th
  describe("buildThreadFeed", () => {
    it("hides a withdrawn reply after its replacement completes", () => {
      const reply = assistantMessage();
-@@ -2076,19 +2454,23 @@
+@@ -2076,19 +2600,23 @@
      [first, next],
      [first, steer, next, tool],
    ]) {
@@ -947,7 +1544,7 @@ diff --git a/apps/mobile/src/lib/threadActivity.test.ts b/apps/mobile/src/lib/th
    (failureClass) => {
      const at = "2026-06-20T00:00:03.000Z";
      const error: OrchestrationV2TurnItem = {
-@@ -2124,19 +2506,27 @@
+@@ -2124,19 +2652,27 @@
        { runId: RunId.make("newer-run"), status: "running", startedAt: at, completedAt: null },
        new Set(),
      );
@@ -984,7 +1581,7 @@ diff --git a/apps/mobile/src/lib/threadActivity.test.ts b/apps/mobile/src/lib/th
      expect(activities.at(-1)).toMatchObject({
        detail: error.failure.message,
        createdAt: at,
-@@ -2415,15 +2805,14 @@
+@@ -2415,15 +2951,14 @@
        new Set(),
        at,
      );
@@ -1011,15 +1608,35 @@ diff --git a/apps/mobile/src/lib/threadActivity.test.ts b/apps/mobile/src/lib/th
 diff --git a/apps/mobile/src/features/threads/ThreadFeed.tsx b/apps/mobile/src/features/threads/ThreadFeed.tsx
 --- a/apps/mobile/src/features/threads/ThreadFeed.tsx
 +++ b/apps/mobile/src/features/threads/ThreadFeed.tsx
-@@ -14,6 +14,7 @@
+@@ -14,6 +14,8 @@
  import { ASSISTANT_CITATION_MAX_TEXT_LENGTH, type AssistantCitation } from "@t3tools/contracts";
  import { useOpenPullRequest } from "../../native/useOpenPullRequest";
  import { useWorkspaceSettledContentWidth } from "../layout/workspace-content-width";
-+import { failureFilterId, updatesId, type TurnActivity } from "@t3tools/client-runtime/work-log/turn-activity";
++import { fileBasename } from "@t3tools/shared/path";
++import { failureFilterId, updatesId } from "@t3tools/client-runtime/work-log/turn-activity";
  import { useVisibleSecondClock } from "./use-visible-second-clock";
  import {
    ThreadMarkdownVideo,
-@@ -249,6 +250,7 @@
+@@ -137,6 +139,7 @@
+ import {
+   memo,
+   useCallback,
++  useContext,
+   useEffect,
+   useEffectEvent,
+   useLayoutEffect,
+@@ -235,6 +238,10 @@
+ } from "../review/ReviewCommentCard";
+ import { cn } from "../../lib/cn";
+ import {
++  activityClock,
++  activityHeaderLayout,
++  type ActivityHeaderLayout,
++  measureActivityPreview,
+   deriveCenteredContentHorizontalPadding,
+   deriveThreadWorkLogSizing,
+   type LayoutVariant,
+@@ -249,6 +256,7 @@
  } from "../../lib/markdownLinks";
  import {
    createThreadFeedCache,
@@ -1027,7 +1644,95 @@ diff --git a/apps/mobile/src/features/threads/ThreadFeed.tsx b/apps/mobile/src/f
    feedEntryHistoryEndOrdinal,
    threadFeedCompactionLabels,
    failedFeedRunIds,
-@@ -1927,11 +1929,126 @@
+@@ -260,6 +268,7 @@
+   isFeedbackRequestActivityGroup,
+   isHandoffRequestActivityGroup,
+   isSecretRequestActivityGroup,
++  type MobileActivity,
+   type ThreadFeedEntry,
+   type ThreadFeedLatestRun,
+   messageFoldRunId,
+@@ -349,6 +358,7 @@
+   ThreadMarkdownImage,
+   ThreadMarkdownImageUnavailable,
+   ThreadMarkdownImageView,
++  ViewedImageThumbnailContext,
+ } from "./ThreadMarkdownImage";
+ import { INLINE_SVG_DATA_URL } from "../../lib/svgDataUrl";
+ import { ZoomableImagePressable } from "./ZoomableImagePressable";
+@@ -1261,6 +1271,33 @@
+   );
+ }
+
++function ViewedImageRow({ entry, contentWidth, renderImage }: {
++  entry: Extract<ThreadFeedEntry, { type: "viewed-images" }>;
++  contentWidth: number;
++  renderImage: MarkdownImageRenderer;
++}) {
++  const visible = useContext(ThreadMediaVisibleContext);
++  const width = Math.max(1, Math.floor((contentWidth - VIEWED_IMAGE_GAP) / 2));
++  return (
++    <View className="flex-row pb-2" style={{ gap: VIEWED_IMAGE_GAP }}>
++      {entry.images.map(({ path, pending }) => (
++        <View key={path} style={{ width }} className="gap-1">
++          <Text className="text-xs text-foreground-muted" numberOfLines={1} ellipsizeMode="middle">
++            {fileBasename(path)}
++          </Text>
++          <View className="overflow-hidden rounded-[10px] bg-md-code-bg" style={{ aspectRatio: 1 }}>
++            {visible && !pending && contentWidth > VIEWED_IMAGE_GAP ? (
++              <ViewedImageThumbnailContext value={true}>
++                {renderImage({ href: path, alt: null, title: null })}
++              </ViewedImageThumbnailContext>
++            ) : null}
++          </View>
++        </View>
++      ))}
++    </View>
++  );
++}
++
+ function ThreadMediaVisibility(props: {
+   readonly rowId: string;
+   readonly setRetainedRowId: Dispatch<SetStateAction<string | null>>;
+@@ -1899,15 +1936,23 @@
+   return text.replace(/ (→|tokens)/g, "\u00A0$1").replace(/→ /g, "→\u00A0");
+ }
+
++function useWorkingTimer(environmentId: EnvironmentId, startedAt: string | undefined) {
++  const now = toServerClock(environmentId, useVisibleSecondClock(startedAt !== undefined));
++  const seconds = startedAt ? Math.floor((now - Date.parse(startedAt)) / 1000) : 0;
++  const gt = useGT();
++  const messages = useMessages();
++  const label = gt`Working for ${{
++    duration: seconds > 0 ? formatDuration(seconds * 1000, messages) : gt`${{ seconds: 0 }}s`,
++  }}`;
++  return { seconds: seconds > 0 ? seconds : 0, label };
++}
++
+ function RunFoldWorking(props: {
+   environmentId: EnvironmentId;
+   startedAt: string;
+   rowSizing: ReturnType<typeof deriveThreadWorkLogSizing>;
+ }) {
+-  const nowMs = toServerClock(props.environmentId, useVisibleSecondClock(true));
+-  const seconds = Math.floor((nowMs - Date.parse(props.startedAt)) / 1_000);
+-  const gt = useGT();
+-  const messages = useMessages();
++  const { label } = useWorkingTimer(props.environmentId, props.startedAt);
+   return (
+     <View
+       className="min-h-11 min-w-0 flex-1 flex-row items-center"
+@@ -1918,27 +1963,187 @@
+         numberOfLines={1}
+         className="shrink font-t3-medium text-sm tabular-nums text-foreground-muted"
+       >
+-        {gt`Working for ${{
+-          duration:
+-            seconds > 0 ? formatDuration(seconds * 1_000, messages) : gt`${{ seconds: 0 }}s`,
+-        }}`}
++        {label}
+       </Text>
+     </View>
    );
  }
 
@@ -1038,18 +1743,23 @@ diff --git a/apps/mobile/src/features/threads/ThreadFeed.tsx b/apps/mobile/src/f
 +  onFilter,
 +  onUpdates,
 +  label,
++  startedAt,
++  environmentId,
 +  iconColor,
 +}: {
-+  activity: TurnActivity;
++  activity: MobileActivity;
 +  expanded: boolean;
 +  onToggle: () => void;
 +  onFilter: () => void;
 +  onUpdates: () => void;
-+  label: React.ReactNode;
++  label: string;
++  startedAt: string | undefined;
++  environmentId: EnvironmentId;
 +  iconColor: ColorValue;
 +}) {
 +  const gt = useGT();
 +  const updates = activity.updates;
++  const imageCount = activity.earlierImages ?? 0;
 +  const totals = [
 +    [activity.files, activity.files === 1 ? gt`File` : gt`Files`, "doc.text"],
 +    [activity.commands, activity.commands === 1 ? gt`Command` : gt`Commands`, "terminal"],
@@ -1057,40 +1767,95 @@ diff --git a/apps/mobile/src/features/threads/ThreadFeed.tsx b/apps/mobile/src/f
 +    [activity.agents, activity.agents === 1 ? gt`Agent` : gt`Agents`, "person.2"],
 +  ] as const;
 +  const counts = totals.filter(([count]) => count > 0);
++  const filtered = expanded && activity.failuresOnly;
++  const { seconds, label: liveLabel } = useWorkingTimer(environmentId, startedAt);
++  const messages = useMessages();
++  const fullLabel = startedAt ? liveLabel : label;
++  const elapsed = startedAt ? seconds : activity.elapsedSeconds;
++  const compactLabel = elapsed === undefined ? fullLabel : activityClock(elapsed);
++  // Measure a complete minute/second field in the actual typeface and locale.
++  const reserve = Math.floor(seconds / 3600) * 3600 + 3599;
++  const fullSample = startedAt
++    ? gt`Working for ${{ duration: formatDuration(reserve * 1000, messages) }}`
++    : fullLabel;
++  const compactSample = startedAt ? activityClock(reserve) : compactLabel;
++  const [layout, setLayout] = useState<ActivityHeaderLayout>("full");
++  const [widths, setWidths] = useState({ available: -1, full: 0, compact: 0 });
++  const measure = (field: keyof typeof widths, event: LayoutChangeEvent) => {
++    const width = event.nativeEvent.layout.width;
++    setWidths((old) => old[field] === width ? old : { ...old, [field]: width });
++  };
++  if (widths.available >= 0 && widths.full > 0 && widths.compact > 0) {
++    const next = activityHeaderLayout(layout, widths.available, widths);
++    if (layout !== next) setLayout(next);
++  }
++  const stacked = layout === "stacked";
++  const labelClass = cn("font-t3-medium text-sm tabular-nums", startedAt && "text-foreground-muted");
 +  return (
 +    <View className="min-w-0 flex-1 py-1">
-+      <View className="min-w-0 flex-row items-center gap-1">
++      <View className="min-w-0 flex-row items-start gap-1">
 +        <Pressable
 +          accessibilityRole="button"
 +          accessibilityLabel={[
 +            gt`Turn activity`,
++            fullLabel,
 +            ...counts.map(([count, title]) => count + " " + title),
 +          ]
 +            .filter(Boolean)
 +            .join(", ")}
 +          accessibilityState={{ expanded }}
 +          onPress={onToggle}
-+          className="min-h-11 min-w-0 flex-1 justify-center rounded-md active:bg-subtle"
++          className="min-h-11 min-w-0 flex-1 flex-row items-start gap-1 rounded-md active:bg-subtle"
 +        >
-+          <View className="flex-row items-center gap-1">
++          <View className="min-h-11 justify-center">
 +            <ThreadDisclosureChevron
 +              expanded={expanded}
 +              collapsedDirection="right"
 +              size={14}
 +              tintColor={iconColor}
 +            />
-+            {label}
++          </View>
++          <View className={cn("min-w-0 flex-1", !stacked && "flex-row items-center gap-2")}>
++            <View
++              className={cn("min-h-11 min-w-0 justify-center overflow-hidden", !stacked && "flex-1")}
++              onLayout={(event) => measure("available", event)}
++            >
++              <Text numberOfLines={1} className={labelClass}>
++                {layout === "full" || (stacked && widths.available >= widths.full) ? fullLabel : compactLabel}
++              </Text>
++              <View
++                pointerEvents="none"
++                accessibilityElementsHidden
++                importantForAccessibility="no-hide-descendants"
++                className="absolute start-0 top-0 items-start opacity-0"
++                style={{ width: 2048 }}
++              >
++                <Text className={labelClass} onLayout={(event) => measure("full", event)}>{fullSample}</Text>
++                <Text className={labelClass} onLayout={(event) => measure("compact", event)}>{compactSample}</Text>
++              </View>
++            </View>
++            {counts.length > 0 ? (
++              <View className={cn("flex-row items-center gap-x-2 gap-y-1", stacked && "flex-wrap pb-1")}>
++                {counts.map(([count, , icon]) => (
++                  <View key={icon} className="flex-row items-center gap-1">
++                    <SymbolView name={icon} size={13} tintColor={iconColor} type="monochrome" />
++                    <Text numberOfLines={1} className="text-xs tabular-nums text-foreground-muted">
++                      {count}{activity.live && count < 10 ? "\u2007" : null}
++                    </Text>
++                  </View>
++                ))}
++              </View>
++            ) : null}
 +          </View>
 +        </Pressable>
 +        {activity.failures > 0 ? (
 +          <Pressable
 +            accessibilityRole="button"
-+            accessibilityState={{ selected: activity.failuresOnly === true }}
-+            accessibilityLabel={
-+              activity.failuresOnly ? gt`Show all activity` : gt`Show failed calls only`
-+            }
++            accessibilityState={{ selected: filtered === true }}
++            accessibilityLabel={filtered ? gt`Show all activity` : gt`Show failed calls only`}
++            accessibilityValue={{ text: activity.failures + " " + gt`Failed` }}
 +            onPress={onFilter}
-+            className="min-h-11 flex-row items-center gap-1 rounded-md px-1 active:bg-subtle"
++            className="min-h-11 min-w-11 max-w-[45%] flex-row items-center justify-center gap-1 rounded-md px-1 active:bg-subtle"
 +          >
 +            <SymbolView
 +              name="exclamationmark.circle"
@@ -1099,32 +1864,14 @@ diff --git a/apps/mobile/src/features/threads/ThreadFeed.tsx b/apps/mobile/src/f
 +              type="monochrome"
 +            />
 +            <Text className={activity.terminalFailure
-+              ? "font-t3-medium text-xs tabular-nums text-danger-foreground"
-+              : "font-t3-medium text-xs tabular-nums text-warning-foreground"}>
-+              {expanded && activity.failuresOnly
-+                ? gt`Show all`
-+                : activity.failures + " " + gt`Failed`}
++              ? "shrink font-t3-medium text-xs tabular-nums text-danger-foreground"
++              : "shrink font-t3-medium text-xs tabular-nums text-warning-foreground"}>
++              {filtered ? gt`Show all` : activity.failures}
 +            </Text>
 +          </Pressable>
 +        ) : null}
 +      </View>
-+      {counts.length > 0 ? (
-+        <Pressable
-+          accessible={false}
-+          onPress={onToggle}
-+          className="min-w-0 flex-row items-center gap-3 rounded-md pb-1 pl-5 active:bg-subtle"
-+        >
-+          {counts.map(([count, , icon]) => (
-+            <View key={icon} className="min-w-0 shrink flex-row items-center gap-1">
-+              <SymbolView name={icon} size={13} tintColor={iconColor} type="monochrome" />
-+              <Text numberOfLines={1} adjustsFontSizeToFit className="shrink text-xs tabular-nums text-foreground-muted">
-+                {count}
-+              </Text>
-+            </View>
-+          ))}
-+        </Pressable>
-+      ) : null}
-+      {!expanded && updates && updates.earlier > 0 ? (
++      {!expanded && updates && (updates.earlier > 0 || imageCount > 0) ? (
 +        <Pressable
 +          accessibilityRole="button"
 +          accessibilityState={{ expanded: updates.expanded }}
@@ -1135,9 +1882,12 @@ diff --git a/apps/mobile/src/features/threads/ThreadFeed.tsx b/apps/mobile/src/f
 +          <Text className="text-xs text-foreground-muted">
 +            {updates.expanded
 +              ? gt`Hide updates`
-+              : activity.live
-+                ? updates.earlier + " " + (updates.earlier === 1 ? gt`earlier update` : gt`earlier updates`)
-+                : updates.count + " " + (updates.count === 1 ? gt`update` : gt`updates`)}
++              : [
++                  updates.earlier > 0
++                    ? updates.earlier + " " + (updates.earlier === 1 ? gt`earlier update` : gt`earlier updates`)
++                    : null,
++                  imageCount ? imageCount + " " + (imageCount === 1 ? gt`image` : gt`images`) : null,
++                ].filter(Boolean).join(" · ")}
 +          </Text>
 +        </Pressable>
 +      ) : null}
@@ -1152,23 +1902,26 @@ diff --git a/apps/mobile/src/features/threads/ThreadFeed.tsx b/apps/mobile/src/f
    onToggle,
 +  onToggleGroup,
    rowSizing,
++  contentWidth,
    iconColor,
  }: {
-@@ -1939,6 +2056,7 @@
+   entry: Extract<ThreadFeedEntry, { type: "run-fold" }>;
    environmentId: EnvironmentId;
    threadId: ThreadId;
    onToggle: (runId: RunId) => void;
 +  onToggleGroup: (id: string, anchor: string) => void;
++  contentWidth: number;
    rowSizing: ReturnType<typeof deriveThreadWorkLogSizing>;
    iconColor: ColorValue;
  }) {
-@@ -1971,6 +2089,38 @@
+@@ -1971,6 +2176,26 @@
      else onToggle(entry.runId);
    };
 
 +  if (entry.activity) {
 +    return (
 +      <TurnActivityHeader
++        key={rowSizing.textSizeKey + ":" + contentWidth}
 +        activity={entry.activity}
 +        expanded={entry.expanded}
 +        onToggle={toggle}
@@ -1178,22 +1931,9 @@ diff --git a/apps/mobile/src/features/threads/ThreadFeed.tsx b/apps/mobile/src/f
 +          if (entry.expanded || !entry.activity?.failuresOnly)
 +            onToggleGroup(failureFilterId(entry.runId), entry.id);
 +        }}
-+        label={
-+          entry.workingSince ? (
-+            <RunFoldWorking
-+              environmentId={environmentId}
-+              startedAt={entry.workingSince}
-+              rowSizing={rowSizing}
-+            />
-+          ) : (
-+            <Text
-+              numberOfLines={1}
-+              className="shrink font-t3-medium text-sm tabular-nums text-foreground"
-+            >
-+              {entry.label}
-+            </Text>
-+          )
-+        }
++        label={entry.label}
++        startedAt={entry.workingSince}
++        environmentId={environmentId}
 +        iconColor={iconColor}
 +      />
 +    );
@@ -1201,7 +1941,41 @@ diff --git a/apps/mobile/src/features/threads/ThreadFeed.tsx b/apps/mobile/src/f
    return (
      <View className="min-w-0 flex-1">
        <Pressable
-@@ -2074,6 +2224,28 @@
+@@ -2014,6 +2239,33 @@
+   );
+ }
+
++function LiveActivityPreview({ children, manual }: { children: ReactNode; manual: boolean }) {
++  const [height, setHeight] = useState({ current: 0, minimum: 0 });
++  // Measure the unrestricted content inside the held frame. A new parent can
++  // displace an entire tree before the first child arrives. Never delay data.
++  useEffect(() => {
++    if (manual || height.current >= height.minimum) return;
++    const timer = setTimeout(() => {
++      setHeight((latest) => latest === height ? { ...latest, minimum: latest.current } : latest);
++    }, 250);
++    return () => clearTimeout(timer);
++  }, [height, manual]);
++
++  return (
++    <View style={{ minHeight: manual ? 0 : height.minimum }}>
++      <View
++        className="min-w-0 px-2 py-1"
++        onLayout={manual ? undefined : (event) => {
++          const next = event.nativeEvent.layout.height;
++          setHeight((previous) => measureActivityPreview(previous, next));
++        }}
++      >
++        {children}
++      </View>
++    </View>
++  );
++}
++
+ function renderFeedEntry(
+   info: { item: ThreadFeedRow; index: number },
+   props: Pick<
+@@ -2074,6 +2326,28 @@
  ) {
    const entry = info.item;
    const { markdownStyles, iconSubtleColor, userBubbleColor, m } = props;
@@ -1230,7 +2004,7 @@ diff --git a/apps/mobile/src/features/threads/ThreadFeed.tsx b/apps/mobile/src/f
 
    if (entry.type === "guest-pending") {
      return (
-@@ -2118,7 +2290,7 @@
+@@ -2118,7 +2392,7 @@
    if (entry.type === "run-fold") {
      return (
        <View className="mb-1 flex-row items-center border-b border-border-subtle px-2">
@@ -1239,34 +2013,74 @@ diff --git a/apps/mobile/src/features/threads/ThreadFeed.tsx b/apps/mobile/src/f
            <RunFoldWorking
              environmentId={props.environmentId}
              startedAt={entry.workingSince}
-@@ -2131,6 +2303,7 @@
+@@ -2131,6 +2405,8 @@
              environmentId={props.environmentId}
              threadId={props.threadId}
              onToggle={props.onToggleTurnFold}
 +            onToggleGroup={props.onToggleWorkGroup}
++            contentWidth={props.contentWidth}
              rowSizing={props.workRowSizing}
              iconColor={iconSubtleColor}
            />
-@@ -2147,6 +2320,18 @@
+@@ -2147,6 +2423,25 @@
    }
 
    if (entry.type === "thinking") {
 +    if (entry.activity && !entry.providerStartingLabel) {
 +      const { previewRows, overflow } = entry.activity;
++      const manual = previewRows?.some((row) =>
++        props.expandedWorkRows[row.id] || row.branch?.collapsed || row.preview?.more?.expanded,
++      ) ?? false;
 +      return (
-+        <View className="min-w-0 px-2 py-1">
++        <LiveActivityPreview
++          key={JSON.stringify([props.environmentId, props.threadId, entry.runId, entry.createdAt,
++            props.contentWidth, props.workRowSizing.textSizeKey, manual])}
++          manual={manual}
++        >
 +          {previewRows?.length ? renderWorkLog(previewRows, true) : null}
 +          {overflow ? <Text className="text-xs text-foreground-muted">+{overflow} {m(msg("running"))}</Text> : null}
 +          {!entry.activity.running || entry.label ? (
 +            <ThreadThinkingRow rowSizing={props.workRowSizing} iconSubtleColor={iconSubtleColor} label={entry.label} />
 +          ) : null}
-+        </View>
++        </LiveActivityPreview>
 +      );
 +    }
      return (
        <ThreadThinkingRow
          rowSizing={props.workRowSizing}
-@@ -2235,7 +2420,8 @@
+@@ -2189,26 +2484,12 @@
+   }
+
+   if (entry.type === "viewed-images") {
+-    const thumbnailWidth = Math.floor((props.contentWidth - VIEWED_IMAGE_GAP) / 2);
+     return (
+-      <View className="flex-row flex-wrap pb-2" style={{ gap: VIEWED_IMAGE_GAP }}>
+-        {entry.images.map(({ path, pending }) => (
+-          <View key={path} style={{ width: thumbnailWidth }}>
+-            {pending ? (
+-              // The running Read may not have written the file yet, so hold its frame unrequested.
+-              <ThreadMarkdownImageView
+-                uri={null}
+-                sourceKey={path}
+-                unavailable={false}
+-                alt={null}
+-                onPressPreview={props.onPressPreview}
+-              />
+-            ) : (
+-              props.renderViewedImage({ href: path, alt: null, title: null })
+-            )}
+-          </View>
+-        ))}
+-      </View>
++      <ViewedImageRow
++        entry={entry}
++        contentWidth={props.contentWidth}
++        renderImage={props.renderViewedImage}
++      />
+     );
+   }
+
+@@ -2235,7 +2516,8 @@
          expanded={entry.expanded}
          hiddenCount={entry.hiddenCount}
          iconSubtleColor={iconSubtleColor}
@@ -1276,7 +2090,7 @@ diff --git a/apps/mobile/src/features/threads/ThreadFeed.tsx b/apps/mobile/src/f
          summaryKind={entry.summaryKind}
          themeAppearance={props.themeAppearance}
          toolSurface={entry.toolSurface}
-@@ -2243,7 +2429,7 @@
+@@ -2243,7 +2525,7 @@
          summaryToolIcon={entry.summaryToolIcon}
          hasFailure={entry.hasFailure}
          shimmer={entry.shimmer}
@@ -1285,7 +2099,7 @@ diff --git a/apps/mobile/src/features/threads/ThreadFeed.tsx b/apps/mobile/src/f
          onToggle={() => props.onToggleWorkGroup(entry.groupId, entry.id)}
        />
      );
-@@ -2807,27 +2993,7 @@
+@@ -2807,27 +3089,7 @@
      );
    }
 
@@ -1314,7 +2128,7 @@ diff --git a/apps/mobile/src/features/threads/ThreadFeed.tsx b/apps/mobile/src/f
  }
 
  type UserMessageContentProps = {
-@@ -4273,11 +4439,13 @@
+@@ -4273,11 +4535,13 @@
      }
      switch (entry.type) {
        case "run-fold":
@@ -1330,7 +2144,7 @@ diff --git a/apps/mobile/src/features/threads/ThreadFeed.tsx b/apps/mobile/src/f
        case "activity-group":
          if (entry.activities[0]?.projectedItem.item.type === "subagent") {
            return undefined;
-@@ -4292,7 +4460,8 @@
+@@ -4292,7 +4556,8 @@
            return undefined;
          }
          return entry.activities.some(
@@ -1757,3 +2571,77 @@ diff --git a/apps/mobile/src/features/threads/work-log-layout.tsx b/apps/mobile/
        <View className="min-w-0 flex-1">{pressable}</View>
        {trailing}
      </View>
+diff --git a/apps/mobile/src/features/threads/ThreadMarkdownImage.tsx b/apps/mobile/src/features/threads/ThreadMarkdownImage.tsx
+--- a/apps/mobile/src/features/threads/ThreadMarkdownImage.tsx
++++ b/apps/mobile/src/features/threads/ThreadMarkdownImage.tsx
+@@ -37,6 +37,7 @@
+
+ /** Use known feed width immediately; later image measurement would move already-positioned rows. */
+ export const MarkdownImageAvailableWidthContext = createContext(0);
++export const ViewedImageThumbnailContext = createContext(false);
+
+ type ImageSize = { readonly width: number; readonly height: number };
+
+@@ -111,6 +112,7 @@
+   const localSourceIdentifier = useId();
+   const sourceIdentifier = props.sourceIdentifier ?? localSourceIdentifier;
+   const mediaActions = useMediaActions(props.actionsSource);
++  const thumbnail = useContext(ViewedImageThumbnailContext);
+   const contextWidth = useContext(MarkdownImageAvailableWidthContext);
+   const [measuredWidth, setMeasuredWidth] = useState(0);
+   const availableWidth =
+@@ -144,11 +146,13 @@
+     AsyncResult.isFailure(svg);
+   const placeholderWidth: ViewStyle["width"] =
+     availableWidth > 0 ? Math.min(availableWidth, MARKDOWN_IMAGE_MAX_WIDTH) : "100%";
+-  const frameStyle: ViewStyle = displaySize ?? { width: placeholderWidth, aspectRatio: 16 / 9 };
++  const frameStyle: ViewStyle = thumbnail
++    ? { width: "100%", aspectRatio: 1 }
++    : (displaySize ?? { width: placeholderWidth, aspectRatio: 16 / 9 });
+
+   return (
+     <View
+-      onLayout={(event) => setMeasuredWidth(event.nativeEvent.layout.width)}
++      onLayout={thumbnail ? undefined : (event) => setMeasuredWidth(event.nativeEvent.layout.width)}
+       style={{ alignSelf: "stretch", gap: 6 }}
+     >
+       {props.uri === null || failed ? (
+@@ -174,7 +178,7 @@
+           </Pressable>
+         </MediaActionsMenu>
+       ) : (
+-        <PresentationSource identifier={sourceIdentifier} style={{ alignSelf: "flex-start" }}>
++        <PresentationSource identifier={sourceIdentifier} style={{ alignSelf: thumbnail ? "stretch" : "flex-start" }}>
+           <MediaActionsMenu media={mediaActions}>
+             <ZoomableImagePressable
+               key={props.sourceKey}
+@@ -220,7 +224,7 @@
+           </MediaActionsMenu>
+         </PresentationSource>
+       )}
+-      {props.alt ? (
++      {props.alt && !thumbnail ? (
+         <Text selectable className="text-xs text-foreground-muted">
+           {props.alt}
+         </Text>
+@@ -236,17 +240,18 @@
+   readonly onError: () => void;
+ }) {
+   const [loaded, setLoaded] = useState(false);
++  const thumbnail = useContext(ViewedImageThumbnailContext);
+
+   return (
+     <>
+       <Image
+         source={{ uri: props.uri, cacheKey: props.cacheKey }}
+         contentFit="contain"
+-        cachePolicy="memory-disk"
++        cachePolicy={thumbnail ? "disk" : "memory-disk"}
+         accessible={false}
+         onLoad={(event) => {
+           setLoaded(true);
+-          props.onLoad(event.source);
++          if (!thumbnail) props.onLoad(event.source);
+         }}
+         onError={props.onError}
+         style={{ width: "100%", height: "100%", opacity: loaded ? 1 : 0 }}

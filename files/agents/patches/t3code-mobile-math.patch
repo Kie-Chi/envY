@@ -1,0 +1,125 @@
+diff --git a/apps/mobile/src/lib/markdownDocument.ts b/apps/mobile/src/lib/markdownDocument.ts
+--- a/apps/mobile/src/lib/markdownDocument.ts
++++ b/apps/mobile/src/lib/markdownDocument.ts
+@@ -2,6 +2,7 @@
+ import { unified, type Processor } from "unified";
+ import remarkParse from "remark-parse";
+ import remarkGfm from "remark-gfm";
++import { markdownMathRanges } from "@t3tools/shared/markdownMath";
+ import { remarkKeepWindowsProsePaths } from "@t3tools/shared/markdownWindowsPaths";
+ import {
+   isBareLink,
+@@ -647,6 +648,24 @@
+   return applyMarkdownEdits(markdown, edits);
+ }
+
++// MD4C decides Setext headings, lists and quotes before it scans inline TeX.
++// Four spaces continue the existing paragraph without starting a Markdown block.
++export function markdownWithNativeDisplayMath(markdown: string): string {
++  if (!markdown.includes("$$") || !/^[ \t]*(?:[=>*+#-]|1[.)])/m.test(markdown)) return markdown;
++  const [, source] = splitLeadingBom(markdown);
++  const edits: MarkdownEdit[] = [];
++  for (const range of markdownMathRanges(source)) {
++    if (!range.display || !/^\$\$[ \t]*[\r\n]/.test(range.source) ||
++        !/[\r\n] {0,3}\$\$[ \t]*$/.test(range.source)) continue;
++    const content = range.source.replace(
++      /^ {0,3}(?==+[ \t]*$|>|[-+*](?:[ \t]|$)|-{2,}[ \t]*$|#{1,6}[ \t]|1[.)][ \t])/gm,
++      "    ",
++    );
++    if (content !== range.source) edits.push({ start: range.start, end: range.end, content });
++  }
++  return applyMarkdownEdits(markdown, edits);
++}
++
+ export function markdownForNativeParsing(markdown: string): string {
+   return markdownWithImageParagraphs(markdownWithNativeAutolinks(normalizedMarkdown(markdown)));
+ }
+diff --git a/apps/mobile/src/lib/markdownDocument.test.ts b/apps/mobile/src/lib/markdownDocument.test.ts
+--- a/apps/mobile/src/lib/markdownDocument.test.ts
++++ b/apps/mobile/src/lib/markdownDocument.test.ts
+@@ -3,12 +3,34 @@
+ import { ENRICHED_INLINE_FILE_LINK_REGEX } from "./enrichedLinkPresentation";
+ import {
+   markdownForNativeRendering,
++  markdownWithNativeDisplayMath,
+   markdownWithFileEmbeds,
+   markdownWithTextDirection,
+   parseMarkdownDocument,
+ } from "./markdownDocument";
+ import { parseEnrichedMarkdown } from "./parseEnrichedMarkdown.test-support";
+
++it.each([
++  "\\mathrm{ASR}\n=\n\\frac{1}{2}",
++  "\\mathrm{Ratio}\r\n=\r\n\\frac{\\text{分子}}{\\text{分母}}",
++  "a\n-\nb\n>\\epsilon",
++  "\\begin{aligned}\na & = b \\\\\nc\n=\nd\n\\end{aligned}",
++])("protects multiline display math from native block syntax: %s", async (tex) => {
++  const source = "$$\n" + tex + "\n$$";
++  const display = markdownWithNativeDisplayMath(render(source));
++  const tree = await parseEnrichedMarkdown(display, { latexMath: true });
++  expect(tree.children?.map((node) => node.type)).toEqual(["LatexMathDisplay"]);
++  expect(display.replace(/\n    /g, "\n")).toBe(source);
++});
++
++it("preserves headings, fenced and inline code, escaped dollars and unfinished formulas", () => {
++  const formula = "$$\na\n=\nb\n$$";
++  for (const source of ["Heading\n=", "~~~txt\n" + formula + "\n~~~", "\u0060" + formula + "\u0060",
++    "\\" + formula, "$$\na\n=\nb", "    $$\n    a\n    =\n    b\n    $$", "$$\na\n=\nb\n    $$"]) {
++    expect(markdownWithNativeDisplayMath(source)).toBe(source);
++  }
++});
++
+ const BOM = "\uFEFF";
+ const render = (markdown: string) =>
+   markdownForNativeRendering(markdown, ENRICHED_INLINE_FILE_LINK_REGEX);
+diff --git a/apps/mobile/src/native/EnrichedMarkdownText.tsx b/apps/mobile/src/native/EnrichedMarkdownText.tsx
+--- a/apps/mobile/src/native/EnrichedMarkdownText.tsx
++++ b/apps/mobile/src/native/EnrichedMarkdownText.tsx
+@@ -1,6 +1,7 @@
+ import { decodeComposerContextFragment } from "@t3tools/shared/composerContextClipboard";
+ import {
+   markdownForNativeRendering,
++  markdownWithNativeDisplayMath,
+   markdownWithFileEmbeds,
+   markdownForNativeParsing,
+   markdownWithInlineFileLinks,
+@@ -201,7 +202,7 @@
+     return block.isComplete ? (
+       <EnrichedMarkdownText
+         // A blank line would end the paragraph, and so the math, early.
+-        markdown={`$$\n${block.code.replace(/\n\s*\n/g, "\n").trim()}\n$$`}
++        markdown={markdownWithNativeDisplayMath(`$$\n${block.code.replace(/\n\s*\n/g, "\n").trim()}\n$$`)}
+         markdownStyle={markdownStyle}
+         md4cFlags={{ latexMath: true }}
+         containerStyle={{ flexShrink: 1, minWidth: 0 }}
+@@ -268,16 +269,19 @@
+     [gt],
+   );
+   const { markdown, fileHrefs } = useMemo(() => {
++    const source = mathRenderingEnabled
++      ? markdownWithNativeDisplayMath(props.markdown)
++      : props.markdown;
+     if (!fileEmbedLabel) {
+       return {
+         markdown: markdownWithTextDirection(
+-          markdownForNativeRendering(props.markdown, ENRICHED_INLINE_FILE_LINK_REGEX),
++          markdownForNativeRendering(source, ENRICHED_INLINE_FILE_LINK_REGEX),
+         ),
+         fileHrefs: new Set<string>(),
+       };
+     }
+     const content = markdownWithInlineFileLinks(
+-      markdownForNativeParsing(props.markdown),
++      markdownForNativeParsing(source),
+       ENRICHED_INLINE_FILE_LINK_REGEX,
+     );
+     const files = markdownWithFileEmbeds(content, fileEmbedLabel);
+@@ -285,7 +289,7 @@
+       ...files,
+       markdown: markdownWithTextDirection(markdownWithTableBreaks(files.markdown)),
+     };
+-  }, [props.markdown, fileEmbedLabel]);
++  }, [props.markdown, fileEmbedLabel, mathRenderingEnabled]);
+   const [parsedLinkUrls, setParsedLinkUrls] = useState<ReadonlyArray<string>>([]);
+   const onLinksChange = (links: MarkdownLinkOccurrence[]) => {
+     const urls = [...new Set(links.map((link) => link.url))];

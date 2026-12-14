@@ -312,10 +312,15 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.browser.test.tsx b/ap
 diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/src/components/chat/MessagesTimeline.logic.ts
 --- a/apps/web/src/components/chat/MessagesTimeline.logic.ts
 +++ b/apps/web/src/components/chat/MessagesTimeline.logic.ts
-@@ -1,4 +1,13 @@
+@@ -1,4 +1,18 @@
  import * as DateTime from "effect/DateTime";
 +import {
 +  activitySummary,
++  addSteerSegment,
++  beforeSteerMs,
++  afterSteerMs,
++  formatSegmentDuration,
++  type SteerSegment,
 +  failureFilterId,
 +  updatesId,
 +  visibleUpdates,
@@ -326,7 +331,7 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/s
  import { msg, plural, part } from "gt-react";
  import {
    selectRetainedTurnFoldAssistantIds,
-@@ -572,6 +581,7 @@
+@@ -572,6 +586,7 @@
        createdAt: string;
        groupedEntries: WorkLogEntry[];
        isExpandedToolGroup: boolean;
@@ -334,7 +339,7 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/s
        displayLabel?: string;
      }
    | {
-@@ -594,6 +604,7 @@
+@@ -594,6 +609,7 @@
      }
    | {
        kind: "thinking";
@@ -342,7 +347,7 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/s
        id: string;
        createdAt: string | null;
        /** Replaces "Thinking" while the run has done nothing since launching children that still run. */
-@@ -624,6 +635,7 @@
+@@ -624,6 +640,7 @@
      }
    | {
        kind: "turn-fold";
@@ -350,7 +355,7 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/s
        deferredWorkItemIds?: ReadonlyArray<string>;
        id: string;
        createdAt: string;
-@@ -797,6 +809,7 @@
+@@ -797,6 +814,7 @@
  }
 
  interface TurnFold {
@@ -358,7 +363,44 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/s
    runId: RunId;
    anchorEntryId: string;
    createdAt: string;
-@@ -1275,11 +1288,27 @@
+@@ -1162,11 +1180,7 @@
+   // Entry timestamps omit startup and can collapse steered turns to an instant.
+   startBoundary: string | null;
+   anchorEntryId: string;
+-  /**
+-   * Each steer after the turn has produced output starts a new segment at
+-   * this index into `entries`, so the steer sits between the work it split.
+-   */
+-  steerSegments: Array<{ startIndex: number; steer: TimelineEntry }>;
++  steerSegments: SteerSegment[];
+ }
+
+ /**
+@@ -1205,13 +1219,17 @@
+     }
+     if (entry.kind === "message" && timelineEntryIsSteer(entry)) {
+       const steerRunId = entry.message.runId ?? responseKey;
+-      const group = steerRunId === null ? undefined : groupsByRunId.get(steerRunId);
+-      if (group !== undefined && group.entries.length > 0) {
+-        // Back-to-back steers split once, after the last of them.
+-        if (group.steerSegments.at(-1)?.startIndex === group.entries.length) {
+-          group.steerSegments.pop();
++      if (steerRunId !== null) {
++        let group = groupsByRunId.get(steerRunId);
++        if (!group) {
++          group = {
++            entries: [], runless: steerRunId === runlessKey, startBoundary: null,
++            anchorEntryId: entry.id, steerSegments: [],
++          };
++          groupsByRunId.set(steerRunId, group);
++          pendingBoundary = null;
+         }
+-        group.steerSegments.push({ startIndex: group.entries.length, steer: entry });
++        addSteerSegment(group.steerSegments, group.entries.length, entry, entry.attempt);
+       }
+       continue;
+     }
+@@ -1275,11 +1293,27 @@
    return retained;
  }
 
@@ -387,7 +429,7 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/s
    runlessWorkActive: boolean;
    liveSubagentEntryIds: ReadonlySet<string>;
    retainedAssistantReplyEntryIds: ReadonlySet<string>;
-@@ -1300,17 +1329,25 @@
+@@ -1300,17 +1334,25 @@
 
    const foldsByAnchorEntryId = new Map<string, TurnFold>();
    for (const [runId, group] of groupsByRunId) {
@@ -416,7 +458,7 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/s
        continue;
      }
      const hiddenEntryIds = new Set<string>();
-@@ -1321,18 +1358,37 @@
+@@ -1321,18 +1363,37 @@
      const terminalEntryIndex = terminalEntry
        ? group.entries.indexOf(terminalEntry)
        : group.entries.length;
@@ -457,7 +499,38 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/s
          continue;
        }
        if (
-@@ -1403,14 +1459,18 @@
+@@ -1380,15 +1441,20 @@
+     const lastTurnEntry =
+       group.entries.findLast((entry) => !lateSubagentIds.has(entry.id)) ?? lastEntry;
+     const lastEntryEnd = timelineEntryEnd(lastTurnEntry);
+-    const elapsedMs =
+-      input.latestRun?.runId === runId && input.latestRun.startedAt && input.latestRun.completedAt
+-        ? computeElapsedMs(input.latestRun.startedAt, input.latestRun.completedAt)
++    const firstSteer = group.steerSegments[0];
++    const run = input.latestRun?.runId === runId ? input.latestRun : null;
++    const elapsedMs = firstSteer
++      ? beforeSteerMs(firstSteer, run?.startedAt, group.startBoundary ?? firstEntry.createdAt)
++      : run?.startedAt && run.completedAt
++        ? computeElapsedMs(run.startedAt, run.completedAt)
+         : computeElapsedMs(
+             group.startBoundary ?? firstEntry.createdAt,
+             maxIsoTimestamp(terminalEntry?.message.updatedAt ?? null, lastEntryEnd) ?? lastEntryEnd,
+           );
+     const { resolve } = input;
+-    const duration = elapsedMs !== null ? formatDuration(elapsedMs, resolve) : null;
++    const duration = elapsedMs === null ? null : firstSteer
++      ? formatSegmentDuration(elapsedMs, resolve)
++      : formatDuration(elapsedMs, resolve);
+     const label = isStoppedTurn
+       ? duration
+         ? resolve(msg`You stopped after ${{ duration }}`)
+@@ -1397,32 +1463,35 @@
+         ? resolve(msg`Worked for ${{ duration }}`)
+         : resolve(msg("Worked"));
+
+-    // The top row keeps the whole turn's time, steers included. Work after a
+-    // steer folds under its own row below that steer, keyed apart from the run
+-    // so each segment opens on its own.
      const segmentHiddenIds = (entries: ReadonlyArray<TimelineEntry>) =>
        new Set(entries.flatMap((entry) => (hiddenEntryIds.has(entry.id) ? [entry.id] : [])));
      const firstSegment = group.entries.slice(0, group.steerSegments[0]?.startIndex);
@@ -469,9 +542,10 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/s
 -      entryIds: new Set(firstSegment.map((entry) => entry.id)),
 -      label,
 -    });
+-    for (const [index, { startIndex, steer }] of group.steerSegments.entries()) {
 +    const activity = (entries: TimelineEntry[], active: boolean) =>
 +      activityMode ? { activity: activitySummary(entries, active, input.expandedWorkGroupIds) } : {};
-+    if (!activityMode || hidesNonCompactionWork(firstSegment))
++    if (firstSegment.length && (!activityMode || hidesNonCompactionWork(firstSegment)))
 +      foldsByAnchorEntryId.set(group.anchorEntryId, {
 +        ...activity(firstSegment, live && !group.steerSegments.length),
 +        runId,
@@ -481,18 +555,37 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/s
 +        entryIds: new Set(firstSegment.map((entry) => entry.id)),
 +        label,
 +      });
-     for (const [index, { startIndex, steer }] of group.steerSegments.entries()) {
++    for (const [index, segment] of group.steerSegments.entries()) {
++      const { startIndex, steer } = segment;
        const entries = group.entries.slice(startIndex, group.steerSegments[index + 1]?.startIndex);
        const anchorEntry = entries[0];
-@@ -1423,6 +1483,7 @@
-           .reduce<string | null>(maxIsoTimestamp, null) ?? steer.createdAt,
+       if (anchorEntry === undefined || !hidesNonCompactionWork(entries)) continue;
+-      const segmentMs = computeElapsedMs(
+-        steer.createdAt,
+-        entries
++      const segmentMs = afterSteerMs(
++        segment, group.steerSegments[index + 1], run?.completedAt,
++        () => entries
+           .filter((entry) => !lateSubagentIds.has(entry.id))
+           .map(timelineEntryEnd)
+-          .reduce<string | null>(maxIsoTimestamp, null) ?? steer.createdAt,
++          .reduce<string | null>(maxIsoTimestamp, null),
        );
        foldsByAnchorEntryId.set(anchorEntry.id, {
 +        ...activity(entries, live && index === group.steerSegments.length - 1),
          runId: RunId.make(`${runId}:steer:${steer.id}`),
          anchorEntryId: anchorEntry.id,
          createdAt: steer.createdAt,
-@@ -1732,10 +1793,13 @@
+@@ -1430,7 +1499,7 @@
+         entryIds: new Set(entries.map((entry) => entry.id)),
+         label:
+           segmentMs !== null
+-            ? resolve(msg`Continued for ${{ duration: formatDuration(segmentMs, resolve) }}`)
++            ? resolve(msg`Continued for ${{ duration: formatSegmentDuration(segmentMs, resolve) }}`)
+             : resolve(msg("Continued")),
+       });
+     }
+@@ -1732,10 +1801,13 @@
      isWorking: input.isWorking,
    });
    return deriveTurnFolds({
@@ -507,7 +600,7 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/s
      runlessWorkActive: input.isWorking && input.runlessWorkActive === true,
      liveSubagentEntryIds: liveSubagentCardEntryIds(timelineEntries),
      retainedAssistantReplyEntryIds: new Set([
-@@ -1826,10 +1890,14 @@
+@@ -1826,10 +1898,14 @@
      input.toolCallVisibility === "zen"
        ? new Map<string, TurnFold>()
        : deriveTurnFolds({
@@ -523,7 +616,7 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/s
            runlessWorkActive,
            liveSubagentEntryIds,
            retainedAssistantReplyEntryIds: new Set([
-@@ -1841,11 +1909,37 @@
+@@ -1841,11 +1917,37 @@
    const timelineEntryById = new Map(timelineEntries.map((entry) => [entry.id, entry]));
    const collapsedEntryIds = new Set<string>();
    const collapsedFoldMemberIds = new Set<string>();
@@ -561,8 +654,23 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/s
        for (const entryId of fold.entryIds) {
          collapsedFoldMemberIds.add(entryId);
        }
-@@ -1879,7 +1973,7 @@
-     : timelineEntries.length;
+@@ -1874,12 +1976,19 @@
+     entry.toolLifecycleStatus === "inProgress" &&
+     (entry.runId == null ? runlessWorkActive : entry.runId === unsettledRunId);
+
+-  const activeTurnHeaderIndex = input.isWorking
+-    ? lastResponseBoundaryIndex(timelineEntries) + 1
+-    : timelineEntries.length;
++  // Steers move only the visible timer, not the response boundary used for grouping replies.
++  const activeBoundary = input.isWorking
++    ? timelineEntries.findLastIndex((entry) => timelineEntryStartsResponse(entry) ||
++        (entry.kind === "message" && timelineEntryIsSteer(entry) &&
++          (entry.message.runId == null || entry.message.runId === unsettledRunId)))
++    : timelineEntries.length - 1;
++  const activeTurnHeaderIndex = activeBoundary + 1;
++  const boundary = timelineEntries[activeBoundary];
++  const workingSince = boundary && timelineEntryIsSteer(boundary)
++    ? boundary.createdAt : input.activeTurnStartedAt ?? null;
 
    const activeToolEntries: Array<Extract<TimelineEntry, { kind: "work" }>> = [];
 -  if (input.isWorking && (unsettledRunId !== null || runlessWorkActive)) {
@@ -570,7 +678,7 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/s
      let tailAttemptId: string | null | undefined;
      for (let index = timelineEntries.length - 1; index >= activeTurnHeaderIndex; index -= 1) {
        const entry = timelineEntries[index]!;
-@@ -2038,7 +2132,7 @@
+@@ -2038,18 +2147,17 @@
      zenAnswerLanded ||
      (runningCompactionRunId !== null && activeCompactionRunId === null);
    const appendWorkingRow = () => {
@@ -579,7 +687,11 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/s
      nextRows.push({
        kind: "working",
        id: "working-indicator-row",
-@@ -2049,7 +2143,7 @@
+       createdAt:
+         (compactsOnReturn ? undefined : resumeCompactionEntry?.entry.createdAt) ??
+-        input.activeTurnStartedAt ??
+-        null,
++        workingSince,
        ...(activeCompactionRunId !== null ? { compacting: true as const } : {}),
      });
    };
@@ -588,7 +700,7 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/s
    const hasActiveCompaction =
      activeCompactionEntry !== undefined || (activeRunIsCompaction && !compactionRunFinished);
    const appendActiveWorkRows = () => {
-@@ -2102,6 +2196,17 @@
+@@ -2102,6 +2210,17 @@
        nextRows.push({
          kind: "turn-fold",
          id: `turn-fold:${turnFold.runId}`,
@@ -606,7 +718,7 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/s
          ...(deferredWorkItemIds.length > 0 ? { deferredWorkItemIds } : {}),
          createdAt: turnFold.createdAt,
          historyEndOrdinal: expanded
-@@ -2213,8 +2318,11 @@
+@@ -2213,8 +2332,11 @@
 
      if (timelineEntry.kind === "work") {
        if (
@@ -619,7 +731,7 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/s
          (timelineEntry.entry.itemType === "error" &&
            timelineEntry.entry.toolLifecycleStatus === "failed") ||
          timelineEntry.entry.tone === "error" ||
-@@ -2240,6 +2348,8 @@
+@@ -2240,6 +2362,8 @@
          if (
            !nextEntry ||
            nextEntry.kind !== "work" ||
@@ -628,7 +740,7 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/s
            nextEntry.entry.sourceActivityKind === "context-compaction" ||
            (nextEntry.entry.itemType === "error" &&
              nextEntry.entry.toolLifecycleStatus === "failed") ||
-@@ -2268,7 +2378,19 @@
+@@ -2268,7 +2392,19 @@
        );
        if (visibleGroupedEntries.length > 0) {
          const activeInProgressToolEntries = visibleGroupedEntries.filter(workEntryIsInActiveRun);
@@ -649,7 +761,7 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/s
            const groupId = workGroupId(timelineEntry.id);
            const expanded = input.expandedWorkGroupIds?.has(groupId) ?? false;
            const latestActiveToolEntry = activeInProgressToolEntries.at(-1)!;
-@@ -2574,7 +2696,9 @@
+@@ -2574,7 +2710,9 @@
      !setupOwnsWorkingSlot &&
      !hasActiveCompaction &&
      !compactionOnlyRunFinished &&
@@ -660,15 +772,26 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/s
    ) {
      const failedGroupAnchor = latestToolFailed ? activeWorkAnchor : undefined;
      if (failedGroupAnchor) {
-@@ -2601,6 +2725,7 @@
+@@ -2584,7 +2722,7 @@
+       nextRows.push({
          kind: "thinking",
          id: LIVE_ACTIVITY_ROW_ID,
-         createdAt: input.activeTurnStartedAt ?? null,
+-        createdAt: input.activeTurnStartedAt ?? null,
++        createdAt: workingSince,
+         groupId,
+         expanded,
+       });
+@@ -2600,7 +2738,8 @@
+       nextRows.push({
+         kind: "thinking",
+         id: LIVE_ACTIVITY_ROW_ID,
+-        createdAt: input.activeTurnStartedAt ?? null,
++        createdAt: workingSince,
 +        ...(collapsedLive ? { activity: collapsedLive } : {}),
          ...(waitingOn > 0 ? { label: waitingOnSubagentsLabel(waitingOn, resolve) } : {}),
        });
      }
-@@ -2964,6 +3089,7 @@
+@@ -2964,6 +3103,7 @@
        const bt = b as typeof a;
        return (
          a.createdAt === bt.createdAt &&
@@ -676,7 +799,7 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/s
          a.groupId === bt.groupId &&
          a.expanded === bt.expanded &&
          a.label === bt.label
-@@ -2988,6 +3114,12 @@
+@@ -2988,6 +3128,12 @@
      case "attempt-fold":
      case "turn-fold": {
        const bf = b as typeof a;
@@ -689,7 +812,7 @@ diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/s
        const anchors = a.deferredWorkItemIds ?? [];
        const nextAnchors = bf.deferredWorkItemIds ?? [];
        return (
-@@ -3057,6 +3189,7 @@
+@@ -3057,6 +3203,7 @@
        const bw = b as typeof a;
        return (
          a.isExpandedToolGroup === bw.isExpandedToolGroup &&
@@ -1395,8 +1518,9 @@ diff --git a/apps/web/src/components/chat/turnActivity.test.ts b/apps/web/src/co
 new file mode 100644
 --- /dev/null
 +++ b/apps/web/src/components/chat/turnActivity.test.ts
-@@ -0,0 +1,406 @@
-+import { MessageId, RunId, TurnItemId, type OrchestrationV2TurnItem } from "@t3tools/contracts";
+@@ -0,0 +1,465 @@
++import * as DateTime from "effect/DateTime";
++import { MessageId, NodeId, RunAttemptId, RunId, TurnItemId, type OrchestrationV2TurnItem } from "@t3tools/contracts";
 +import { describe, expect, it } from "vite-plus/test";
 +import { deriveTimelineEntriesFromVisibleTurnItems, type TimelineEntry } from "../../session-logic";
 +import { makeStreamingTimelineFixture } from "../../test-fixtures";
@@ -1715,6 +1839,64 @@ new file mode 100644
 +      ).toBe(true);
 +    }
 +  });
++  it("keeps the pending and active clocks on the steer and freezes earlier tools", () => {
++    const startedAt = "2026-12-14T02:56:52.612Z";
++    const at = "2026-12-14T03:16:36.710Z";
++    const completedAt = "2026-12-14T03:18:42.964Z";
++    const user = (id: string, createdAt: string, inputIntent: "turn_start" | "steer" | "promoted_queued_to_steer"): TimelineEntry => ({
++      kind: "message", id, createdAt,
++      message: {
++        role: "user", id: MessageId.make(id), createdAt, updatedAt: createdAt,
++        text: id, inputIntent, runId, streaming: false,
++      },
++    });
++    const [before, after] = entries(tool("before"), tool("after"));
++    const initial = [
++      user("prompt", "2026-12-14T02:56:50.900Z", "turn_start"),
++      { ...before!, createdAt: "2026-12-14T03:16:20.000Z" }, user("s1", at, "steer"),
++    ];
++    const latestRun = { runId, status: "running" as const, startedAt, completedAt: null };
++    const active = { latestRun, activeTurnStartedAt: startedAt };
++    const pending = render(initial, active);
++    expect(pending.map((row) => row.kind)).toEqual(["message", "turn-fold", "message", "working", "thinking"]);
++    const first = { label: "Worked for 19m 44s", activity: { live: false } };
++    expect(pending[1]).toMatchObject(first);
++    expect(pending[3]?.createdAt).toBe(at);
++    const more = { ...after!, createdAt: "2026-12-14T03:17:08.378Z" };
++    const rows = render([...initial, more], active);
++    expect(rows.filter((row) => row.kind === "turn-fold")).toMatchObject([
++      first, { createdAt: at, activity: { live: true } },
++    ]);
++    expect(rows.some((row) => row.kind === "working")).toBe(false);
++    expect(render([...initial, more], {
++      latestRun: { ...latestRun, status: "completed", completedAt }, isWorking: false, runningRunId: null,
++    }).filter((row) => row.kind === "turn-fold")).toMatchObject([
++      first, { label: "Continued for 2m 6s", activity: { live: false } },
++    ]);
++    const history = initial.map((entry) => entry.id === "s1" ? {
++      ...entry,
++      attempt: {
++        id: RunAttemptId.make("first"), runId, attemptOrdinal: 1, rootNodeId: NodeId.make("root"),
++        startedAt: DateTime.makeUnsafe(startedAt), completedAt: DateTime.makeUnsafe(completedAt),
++        status: "completed" as const,
++      },
++    } : entry);
++    const reopened = render([...history, more], {
++      isWorking: false, runningRunId: null,
++      latestRun: { ...latestRun, runId: RunId.make("later"), status: "completed", completedAt },
++    });
++    expect(reopened.filter((row) => row.kind === "turn-fold")).toMatchObject([
++      first, { label: "Continued for 2m 6s" },
++    ]);
++    const burst = render([
++      ...initial, user("s2", "2026-12-14T03:16:40.000Z", "promoted_queued_to_steer"),
++      more, user("s3", "2026-12-14T03:17:14.900Z", "steer"),
++    ], active);
++    expect(burst.filter((row) => row.kind === "turn-fold" || row.kind === "working")).toMatchObject([
++      first, { label: "Continued for 34s" }, { kind: "working", createdAt: "2026-12-14T03:17:14.900Z" },
++    ]);
++  });
++
 +  it("keeps steers independent and does not infer links from equal timestamps", () => {
 +    const [before, after] = entries(tool("before"), tool("after"));
 +    const createdAt = before!.createdAt;
@@ -1909,3 +2091,77 @@ diff --git a/apps/web/src/index.css b/apps/web/src/index.css
      animation-play-state: var(--visible-animation-state, paused);
    }
  }
+diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.test.ts b/apps/web/src/components/chat/MessagesTimeline.logic.test.ts
+--- a/apps/web/src/components/chat/MessagesTimeline.logic.test.ts
++++ b/apps/web/src/components/chat/MessagesTimeline.logic.test.ts
+@@ -1499,7 +1499,7 @@
+   });
+
+   it.each(["steer", "promoted_queued_to_steer"] as const)(
+-    "keeps the duration header at the initiating prompt when %s arrives before output",
++    "moves the duration header to %s when it arrives before output",
+     (inputIntent) => {
+       const runId = RunId.make("steered-run");
+       const time = (second: number) => new Date(Date.UTC(2026, 0, 1, 0, 0, second)).toISOString();
+@@ -1557,17 +1557,17 @@
+             },
+             isWorking,
+             activeTurnStartedAt: time(0),
+-            expandedRunIds: expanded ? new Set([runId]) : new Set(),
++            expandedRunIds: expanded ? new Set([RunId.make(`${runId}:steer:steer`)]) : new Set(),
+             turnDiffSummaries: [],
+             supportsConversationRollback: false,
+           });
+           expect(rows.slice(0, 3).map((row) => row.id)).toEqual([
+             "initial-prompt",
+-            isWorking ? "working-indicator-row" : `turn-fold:${runId}`,
+             "steer",
++            isWorking ? "working-indicator-row" : `turn-fold:${runId}:steer:steer`,
+           ]);
+-          expect(rows[1]?.createdAt).toBe(time(0));
+-          if (!isWorking) expect(rows[1]).toMatchObject({ label: "Worked for 20s", expanded });
++          expect(rows[2]?.createdAt).toBe(time(5));
++          if (!isWorking) expect(rows[2]).toMatchObject({ label: "Continued for 15s", expanded });
+           expect(rows.some((row) => row.id === "final")).toBe(true);
+           expect(rows.some((row) => row.id === "work")).toBe(isWorking || expanded);
+         }
+@@ -1575,7 +1575,7 @@
+     },
+   );
+
+-  it("splits a settled turn's work at each steer and keeps the total time on top", () => {
++  it("times each settled segment up to the next steer or the last relevant entry", () => {
+     const runId = RunId.make("steered-run");
+     const time = (second: number) => new Date(Date.UTC(2026, 0, 1, 0, 0, second)).toISOString();
+     const message = (
+@@ -1642,7 +1642,7 @@
+       "final",
+       "late-subagent",
+     ]);
+-    expect(collapsed[1]).toMatchObject({ label: "Worked for 30s" });
++    expect(collapsed[1]).toMatchObject({ label: "Worked for 10s" });
+     expect(collapsed[3]).toMatchObject({ label: "Continued for 20s", createdAt: time(10) });
+
+     expect(rows(new Set([segmentKey])).map((row) => row.id)).toEqual([
+@@ -3306,8 +3306,8 @@
+     expect(rows([user, steer, step, passed, final], "zen")).toEqual(["user", "steer", "final"]);
+     expect(rows([user, steer, answer, step], "zen", running)).toEqual([
+       "user",
+-      "working-indicator-row",
+       "steer",
++      "working-indicator-row",
+       "answer",
+       "live-activity-row",
+     ]);
+diff --git a/apps/web/src/session-logic.ts b/apps/web/src/session-logic.ts
+--- a/apps/web/src/session-logic.ts
++++ b/apps/web/src/session-logic.ts
+@@ -107,7 +107,7 @@
+ export type TimelineAttempt = Pick<
+   OrchestrationV2RunAttempt,
+   "id" | "runId" | "attemptOrdinal" | "rootNodeId" | "status" | "completedAt"
+->;
++> & Partial<Pick<OrchestrationV2RunAttempt, "startedAt">>;
+
+ export type TimelineEntry = (
+   | {

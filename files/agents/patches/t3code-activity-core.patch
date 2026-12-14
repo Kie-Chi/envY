@@ -16,9 +16,11 @@ diff --git a/packages/client-runtime/src/work-log/turnActivity.ts b/packages/cli
 new file mode 100644
 --- /dev/null
 +++ b/packages/client-runtime/src/work-log/turnActivity.ts
-@@ -0,0 +1,377 @@
+@@ -0,0 +1,431 @@
 +import * as DateTime from "effect/DateTime";
-+import type { OrchestrationV2ProjectedTurnItem, RunId } from "@t3tools/contracts";
++import type { OrchestrationV2ProjectedTurnItem, OrchestrationV2RunAttempt, RunId } from "@t3tools/contracts";
++import { msg, type M } from "gt-i18n";
++import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
 +import { collectToolFilePaths } from "@t3tools/shared/toolActivity";
 +import { commandDisplayText } from "./commandLabel.ts";
 +import {
@@ -55,6 +57,58 @@ new file mode 100644
 +  retrying?: boolean;
 +  responding?: boolean;
 +  failuresOnly?: boolean;
++}
++
++// Keep both ends of a burst. Its first steer stops the previous clock and
++// its last steer starts the only continuation with visible output.
++type SteerAttempt = Pick<OrchestrationV2RunAttempt, "attemptOrdinal" | "completedAt" | "status"> &
++  Partial<Pick<OrchestrationV2RunAttempt, "startedAt">>;
++
++export interface SteerSegment {
++  readonly startIndex: number;
++  readonly previousEnd: string;
++  readonly steer: { readonly id: string; readonly createdAt: string };
++  readonly attempt: SteerAttempt | undefined;
++}
++
++export function addSteerSegment(
++  segments: SteerSegment[],
++  startIndex: number,
++  steer: SteerSegment["steer"],
++  attempt: SteerAttempt | undefined,
++) {
++  const previous = segments.at(-1)?.startIndex === startIndex ? segments.pop() : undefined;
++  segments.push({ startIndex, steer, previousEnd: previous?.previousEnd ?? steer.createdAt, attempt });
++}
++
++// Once a newer run is active, historical rows still carry their attempt timestamps.
++export function beforeSteerMs(first: SteerSegment, startedAt: string | null | undefined, fallback: string) {
++  const attempt = first.attempt;
++  const start = startedAt ?? (attempt?.attemptOrdinal === 1 && attempt.startedAt
++    ? DateTime.formatIso(attempt.startedAt) : fallback);
++  return segmentMs(start, first.previousEnd);
++}
++
++export function afterSteerMs(
++  { steer, attempt }: SteerSegment,
++  next: SteerSegment | undefined,
++  completedAt: string | null | undefined,
++  fallback: () => string | null,
++) {
++  const end = next?.previousEnd ?? completedAt ??
++    (attempt?.status === "completed" && attempt.completedAt
++      ? DateTime.formatIso(attempt.completedAt) : fallback());
++  return end ? segmentMs(steer.createdAt, end) : null;
++}
++
++// Match the live timer's whole seconds, even for short segments.
++function segmentMs(start: string, end: string) {
++  const ms = Date.parse(end) - Date.parse(start);
++  return Number.isFinite(ms) ? Math.max(0, Math.floor(ms / 1000) * 1000) : null;
++}
++
++export function formatSegmentDuration(ms: number, resolve: M) {
++  return ms === 0 ? resolve(msg`${{ seconds: 0 }}s`) : formatDuration(ms, resolve);
 +}
 +
 +export function isActivityTool(entry: ActivityWork) {

@@ -1,0 +1,2435 @@
+--- a/apps/mobile/index.ts
++++ b/apps/mobile/index.ts
+@@ -8,10 +8,11 @@
+ import "./src/features/observability/observe";
+ import { registerRootComponent } from "expo";
+ import "react-native-gesture-handler";
+-import { LogBox } from "react-native";
++import { createElement, useEffect, useState } from "react";
++import { Alert, LogBox, Platform } from "react-native";
++import * as SplashScreen from "expo-splash-screen";
+ import { featureFlags } from "react-native-screens";
+ 
+-import App from "./src/App";
+ 
+ // Enables iOS FormSheet sizing for nested native stacks in non-fitToContents sheets.
+ featureFlags.experiment.synchronousScreenUpdatesEnabled = true;
+@@ -20,4 +21,35 @@
+   LogBox.ignoreAllLogs();
+ }
+ 
+-registerRootComponent(App);
++type AppComponent = typeof import("./src/App").default;
++const loadApp = (): AppComponent => (require("./src/App") as typeof import("./src/App")).default;
++
++// Register synchronously for React Native. Delay evaluating App and its services until restore.
++function AndroidRoot() {
++  const [App, setApp] = useState<AppComponent | null>(null);
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- finish disk recovery before starting application services
++  useEffect(() => {
++    let active = true;
++    const start = async () => {
++      try {
++        const { finishStagedRestore } = await import("./src/features/backup/backup-restore");
++        await finishStagedRestore();
++        if (active) setApp(() => loadApp());
++      } catch {
++        if (active) Alert.alert("Backup restore interrupted", "Retry before opening T3 Code.", [
++          { text: "Retry", onPress: () => void start() },
++        ]);
++      }
++    };
++    void start();
++    return () => { active = false; };
++  }, []);
++  return App ? createElement(App) : null;
++}
++
++if (Platform.OS === "android") {
++  void SplashScreen.preventAutoHideAsync().catch(() => {});
++  registerRootComponent(AndroidRoot);
++} else {
++  registerRootComponent(loadApp());
++}
+--- a/apps/mobile/metro.config.js
++++ b/apps/mobile/metro.config.js
+@@ -35,6 +35,7 @@
+     "@t3tools/mobile-third-party-licenses": generatedLicenseModuleRoot,
+     "@t3tools/mobile-device-stream": generatedDeviceStreamRoot,
+     "@t3tools/mobile-preview-stream": generatedPreviewStreamRoot,
++    "@t3tools/mobile-backup-key": path.join(__dirname, ".generated", "backup-key"),
+   },
+ };
+ 
+@@ -70,13 +71,12 @@
+   ]);
+ }
+ 
+-async function prepareStreamScripts() {
+-  const { generateDeviceStreamScript, generatePreviewStreamScript } = await import(
+-    pathToFileURL(path.join(__dirname, "scripts", "generate-device-stream.mts")).href
+-  );
++async function prepareScripts() {
++  const { generateBackupKeyScript, generateDeviceStreamScript, generatePreviewStreamScript } =
++    await import(pathToFileURL(path.join(__dirname, "scripts", "generate-device-stream.mts")).href);
+   const generateAll = () =>
+     Promise.all([generateDeviceStreamScript(), generatePreviewStreamScript()]);
+-  await generateAll();
++  await Promise.all([generateAll(), generateBackupKeyScript()]);
+   if (process.env.NODE_ENV !== "production") {
+     let rebuild = Promise.resolve();
+     for (const [directory, files, generate] of [
+@@ -110,11 +110,10 @@
+   }
+ }
+ 
+-module.exports = Promise.all([generateMobileThirdPartyLicenses(), prepareStreamScripts()]).then(
+-  () =>
+-    withUniwindConfig(config, {
+-      cssEntryFile: "./global.css",
+-      extraThemes,
+-      polyfills: { rem: 14 },
+-    }),
++module.exports = Promise.all([generateMobileThirdPartyLicenses(), prepareScripts()]).then(() =>
++  withUniwindConfig(config, {
++    cssEntryFile: "./global.css",
++    extraThemes,
++    polyfills: { rem: 14 },
++  }),
+ );
+--- a/apps/mobile/scripts/generate-device-stream.mts
++++ b/apps/mobile/scripts/generate-device-stream.mts
+@@ -5,8 +5,7 @@
+ 
+ const mobileRoot = NodePath.resolve(NodePath.dirname(NodeURL.fileURLToPath(import.meta.url)), "..");
+ 
+-async function generateWebViewScript(feature: string, name: string) {
+-  const stem = `${name.toLowerCase()}-stream`;
++async function generateScript(stem: string, entry: string, name: string) {
+   const result = await build({
+     configFile: false,
+     logLevel: "silent",
+@@ -15,8 +14,8 @@
+       target: "es2022",
+       minify: true,
+       lib: {
+-        entry: NodePath.join(mobileRoot, "src/features", feature, `${stem}.browser.ts`),
+-        name: `T3${name}Stream`,
++        entry,
++        name,
+         formats: ["iife"],
+       },
+     },
+@@ -38,5 +37,21 @@
+   }
+ }
+ 
++function generateWebViewScript(feature: string, name: string) {
++  const stem = `${name.toLowerCase()}-stream`;
++  return generateScript(
++    stem,
++    NodePath.join(mobileRoot, "src/features", feature, `${stem}.browser.ts`),
++    `T3${name}Stream`,
++  );
++}
++
++export const generateBackupKeyScript = () =>
++  generateScript(
++    "backup-key",
++    NodePath.resolve(mobileRoot, "../../packages/shared/src/backupPassword.ts"),
++    "T3BackupKey",
++  );
++
+ export const generateDeviceStreamScript = () => generateWebViewScript("devices", "Device");
+ export const generatePreviewStreamScript = () => generateWebViewScript("browser", "Preview");
+--- a/apps/mobile/src/App.tsx
++++ b/apps/mobile/src/App.tsx
+@@ -1,3 +1,4 @@
++import { installAutomaticBackup } from "./features/backup/backup-files";
+ import { installPermissionUpdateNotice } from "./features/connection/permissionUpdateNotice";
+ import { installComposerAttachmentUploads } from "./state/composer-attachment-uploads";
+ import { installThreadOutboxDelivery } from "./state/threadOutboxDelivery";
+@@ -218,6 +219,7 @@
+   installAgentNotificationNavigation(linkToAppPath),
+   installAppShortcuts(linkToAppPath),
+   installAppUpdateChecks(),
++  installAutomaticBackup(),
+   installShowcaseCapture(rootPathnameFromState),
+ ];
+ disposeOnFoundationReplace(typeof module === "undefined" ? undefined : module.hot, () => {
+--- a/apps/mobile/src/Stack.tsx
++++ b/apps/mobile/src/Stack.tsx
+@@ -148,6 +148,7 @@
+ import { UsageRouteScreen } from "./features/usage/UsageRouteScreen";
+ import { WorkflowRunRouteScreen } from "./features/workflows/WorkflowRunRouteScreen";
+ import { WorkflowStepSheet } from "./features/workflows/WorkflowStepSheet";
++import { SettingsBackupRouteScreen } from "./features/backup/SettingsBackupRouteScreen";
+ import { SettingsAboutRouteScreen } from "./features/settings/SettingsAboutRouteScreen";
+ import { SettingsNotificationsRouteScreen } from "./features/settings/SettingsNotificationsRouteScreen";
+ import { SettingsRouteScreen } from "./features/settings/SettingsRouteScreen";
+@@ -189,6 +190,7 @@
+   SettingsEnvironmentMaintenance: msg("Maintenance"),
+   SettingsNotifications: msg("Notifications"),
+   SettingsThreads: msg("Threads"),
++  SettingsBackup: msg("Backup & restore"),
+   SettingsAbout: msg("About"),
+   SettingsEnvironmentNew: msg("Add Environment"),
+   SettingsArchive: msg({ context: "noun, settings page of archived threads" })`Archive`,
+@@ -313,6 +315,11 @@
+     linking: "settings/thread-preferences",
+     options: settingsPage(),
+   }),
++  SettingsBackup: createNativeStackScreen({
++    screen: SettingsBackupRouteScreen,
++    linking: "settings/backup",
++    options: settingsPage(),
++  }),
+   SettingsAbout: createNativeStackScreen({
+     screen: SettingsAboutRouteScreen,
+     linking: "settings/about",
+--- a/apps/mobile/src/connection/catalog-store.ts
++++ b/apps/mobile/src/connection/catalog-store.ts
+@@ -5,6 +5,8 @@
+ } from "@t3tools/client-runtime/platform";
+ import { ConnectionTransientError } from "@t3tools/client-runtime/connection";
+ import * as Effect from "effect/Effect";
++import * as Equal from "effect/Equal";
++import { portableCatalog } from "../features/backup/backup-model";
+ import { msg } from "gt-react-native";
+ import * as Option from "effect/Option";
+ import * as Ref from "effect/Ref";
+@@ -12,6 +14,7 @@
+ import * as Semaphore from "effect/Semaphore";
+ 
+ import { m } from "../i18n/messages";
++import { notifyBackupChange } from "../features/backup/backup-change";
+ import * as MobileSecureStorage from "../persistence/mobile-secure-storage";
+ import { migrateLegacyConnectionCatalog } from "./migration";
+ 
+@@ -40,7 +43,7 @@
+   });
+ }
+ 
+-const ConnectionCatalogDocumentJson = Schema.fromJsonString(ConnectionCatalogDocument);
++export const ConnectionCatalogDocumentJson = Schema.fromJsonString(ConnectionCatalogDocument);
+ const decodeConnectionCatalogDocument = Schema.decodeEffect(ConnectionCatalogDocumentJson);
+ const encodeConnectionCatalogDocument = Schema.encodeEffect(ConnectionCatalogDocumentJson);
+ 
+@@ -58,7 +61,7 @@
+   );
+ });
+ 
+-interface CatalogStore {
++export interface CatalogStore {
+   readonly read: Effect.Effect<ConnectionCatalogDocumentType, ConnectionTransientError>;
+   readonly update: (
+     transform: (catalog: ConnectionCatalogDocumentType) => ConnectionCatalogDocumentType,
+@@ -125,10 +128,12 @@
+     function* (transform) {
+       yield* lock.withPermits(1)(
+         Effect.gen(function* () {
+-          const next = transform(yield* loadUnlocked());
++          const current = yield* loadUnlocked();
++          const next = transform(current);
+           const encoded = yield* encodeCatalog(next);
+           yield* setItem(CONNECTION_CATALOG_KEY, encoded);
+           yield* Ref.set(state, Option.some(next));
++          if (!Equal.equals(portableCatalog(current), portableCatalog(next))) notifyBackupChange();
+         }),
+       );
+     },
+--- a/apps/mobile/src/features/agent-awareness/remoteRegistration.test.ts
++++ b/apps/mobile/src/features/agent-awareness/remoteRegistration.test.ts
+@@ -267,6 +267,7 @@
+         try: () => loadPreferences(),
+         catch: (cause) => new MobilePreferencesLoadError({ cause }),
+       }),
++      replace: unexpectedStorage,
+       savePatch: unexpectedStorage,
+       update: unexpectedStorage,
+     }),
+--- a/apps/mobile/src/features/cloud/CloudAuthProvider.test.ts
++++ b/apps/mobile/src/features/cloud/CloudAuthProvider.test.ts
+@@ -32,6 +32,10 @@
+   },
+ }));
+ 
++vi.mock("../backup/backup-data", () => ({
++  readRestoredCloudOwner: vi.fn(async () => null),
++  clearRestoredCloudOwner: vi.fn(async () => undefined),
++}));
+ vi.mock("./cloud-drafts", () => ({ removeCloudEnvironments: {} }));
+ vi.mock("./connectOnboarding", () => ({
+   clearConnectOnboardingRequest: vi.fn(),
+--- a/apps/mobile/src/features/cloud/cloudAccountService.ts
++++ b/apps/mobile/src/features/cloud/cloudAccountService.ts
+@@ -26,6 +26,7 @@
+ import { removeCloudEnvironments } from "./cloud-drafts";
+ import { clearConnectOnboardingRequest, requestConnectOnboarding } from "./connectOnboarding";
+ import { resolveRelayClerkTokenOptions } from "./publicConfig";
++import { clearRestoredCloudOwner, readRestoredCloudOwner } from "../backup/backup-data";
+ 
+ type ClerkInstance = ReturnType<typeof getClerkInstance>;
+ 
+@@ -55,11 +56,14 @@
+   accountId: string | null,
+   wasActive: boolean,
+ ) => {
++  const restoredOwner = await readRestoredCloudOwner();
++  if (restoredOwner !== null && accountId === null && !wasActive) return;
+   const removal = await runAtomCommand(appAtomRegistry, removeCloudEnvironments, accountId, {
+     reportFailure: false,
+     reportDefect: false,
+   });
+   if (removal._tag !== "Success") throw squashAtomCommandFailure(removal);
++  if (restoredOwner !== null) await clearRestoredCloudOwner();
+   const results = await Promise.all([
+     settleAsyncResult(() =>
+       runtime.runPromiseExit(
+@@ -94,11 +98,15 @@
+   cleanUp: ({ source, accountId, wasActive }) => cleanUpCloudAccount(source, accountId, wasActive),
+   prepare: async ({ source, accountId, isCurrent }) => {
+     const storedAccount = await getComposerCloudAccountId();
+-    if (storedAccount !== null && storedAccount !== accountId) {
+-      await cleanUpCloudAccount(source, storedAccount, false);
++    const previousOwner = (await readRestoredCloudOwner()) ?? storedAccount;
++    if (previousOwner !== null && previousOwner !== accountId) {
++      await cleanUpCloudAccount(source, previousOwner, false);
+     }
+     if (!isCurrent()) return;
+     await restoreCloudComposerDrafts(accountId);
++    if (isCurrent() && previousOwner === accountId && (await readRestoredCloudOwner()) !== null) {
++      await clearRestoredCloudOwner();
++    }
+   },
+   activate: ({ source, accountId, isAccountTransition }) => {
+     activateCloudRelayAccount(accountId, clerkTokenReader(source));
+--- a/apps/mobile/src/features/cloud/dpop.ts
++++ b/apps/mobile/src/features/cloud/dpop.ts
+@@ -75,7 +75,7 @@
+   readonly publicJwk: DpopPublicJwk;
+ }
+ 
+-const DPOP_PROOF_KEY_STORAGE_KEY = "t3code.cloud.dpop-proof-key";
++export const DPOP_PROOF_KEY_STORAGE_KEY = "t3code.cloud.dpop-proof-key";
+ 
+ interface NativeDpopKeys {
+   /** A 32-byte private scalar followed by its 65-byte uncompressed public point. */
+@@ -143,6 +143,15 @@
+   },
+ );
+ 
++export async function validateBackupDpopKey(raw: string): Promise<string> {
++  const { d, ...publicJwk } = Schema.decodeSync(DpopPrivateJwkJson)(raw);
++  if (!(await (await nativeDpopKeys()).dpopKeyMatches(
++    coordinateBytes(d),
++    uncompressedPublicKeyFromJwk(publicJwk),
++  ))) throw new Error("Invalid backup DPoP key");
++  return JSON.stringify({ ...publicJwk, d });
++}
++
+ export const loadOrCreateDpopProofKeyPair = Effect.fn("dpop.loadOrCreateDpopProofKeyPair")(
+   function* (): Effect.fn.Return<DpopProofKeyPair, CloudDpopError> {
+     const stored = yield* Effect.tryPromise({
+--- a/apps/mobile/src/features/settings/SettingsRouteScreen.tsx
++++ b/apps/mobile/src/features/settings/SettingsRouteScreen.tsx
+@@ -297,6 +297,7 @@
+       rows: [
+         serverPage("SettingsEnvironmentMaintenance", "arrow.clockwise", gt`Maintenance`),
+         page("SettingsLabs", "flask", gt`Labs`),
++        ...(Platform.OS === "android" ? [page("SettingsBackup", "archivebox", gt`Backup & restore`)] : []),
+         page("SettingsAbout", "info.circle", gt`About`),
+         page("SettingsArchive", "archivebox", gt`Archive`),
+       ],
+--- a/apps/mobile/src/features/settings/components/SettingsRow.tsx
++++ b/apps/mobile/src/features/settings/components/SettingsRow.tsx
+@@ -1,4 +1,4 @@
+-import { useNavigation, useRoute } from "@react-navigation/native";
++import { CommonActions, useNavigation, useRoute } from "@react-navigation/native";
+ import { use, type ComponentProps } from "react";
+ import { Platform } from "react-native";
+ 
+@@ -37,7 +37,7 @@
+   const onPress = () => {
+     if (props.target) {
+       if (inList) openSettings(navigation, props.target);
+-      else navigation.navigate(props.target);
++      else navigation.dispatch(CommonActions.navigate(props.target));
+     } else if (props.fullScreenTarget) {
+       navigation.navigate(props.fullScreenTarget);
+     } else {
+--- a/apps/mobile/src/features/settings/components/settings-page-targets.ts
++++ b/apps/mobile/src/features/settings/components/settings-page-targets.ts
+@@ -3,6 +3,7 @@
+   "SettingsEnvironments",
+   "SettingsNotifications",
+   "SettingsThreads",
++  "SettingsBackup",
+   "SettingsAbout",
+   "SettingsArchive",
+   "SettingsAppearance",
+--- a/apps/mobile/src/persistence/imperative.ts
++++ b/apps/mobile/src/persistence/imperative.ts
+@@ -23,6 +23,8 @@
+ ) => runtime.runPromise(MobilePreferences.MobilePreferencesStore.pipe(Effect.flatMap(use)));
+ 
+ export const loadPreferences = () => runPreferences((store) => store.load);
++export const replacePreferences = (preferences: MobilePreferences.Preferences) =>
++  runPreferences((store) => store.replace(preferences));
+ export const savePreferencesPatch = (patch: Partial<MobilePreferences.Preferences>) =>
+   runPreferences((store) => store.savePatch(patch));
+ export const updatePreferences = (
+--- a/apps/mobile/src/persistence/mobile-preferences.ts
++++ b/apps/mobile/src/persistence/mobile-preferences.ts
+@@ -1,5 +1,6 @@
+ import * as Context from "effect/Context";
+ import * as Effect from "effect/Effect";
++import * as Equal from "effect/Equal";
+ import * as Layer from "effect/Layer";
+ import * as Option from "effect/Option";
+ import * as Ref from "effect/Ref";
+@@ -29,10 +30,23 @@
+ import type { FollowUpBehavior } from "../lib/followUpBehavior";
+ import { isMicrophoneKind, type MicrophoneEntry } from "../lib/microphonePriority";
+ import { MOBILE_THEME_IDS, type MobileThemeId, type MobileThemeMode } from "../lib/mobileTheme";
++import { notifyBackupChange } from "../features/backup/backup-change";
+ import * as MobileDatabase from "./mobile-database";
+ import * as MobileSecureStorage from "./mobile-secure-storage";
+ import { MobileStorageDecodeError, MobileStorageEncodeError } from "./mobile-storage";
+ 
++export function portablePreferences(preferences: Preferences): Preferences {
++  const {
++    connectOnboardingOptOutAccounts: _onboarding,
++    connectDevicesSeenThrough: _devices,
++    dismissedDatabaseStorageNotices: _notices,
++    hostPressureDismissals: _pressure,
++    workspaceSelections: _navigation,
++    ...portable
++  } = sanitizePreferences(preferences);
++  return portable;
++}
++
+ const PREFERENCES_KEY = "t3code.preferences";
+ const PREFERENCES_FALLBACK_KEY = "t3code.preferences.fallback";
+ const encodeJson = Schema.encodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
+@@ -233,6 +247,7 @@
+   MobilePreferencesStore,
+   {
+     readonly load: Effect.Effect<Preferences, MobilePreferencesLoadError>;
++    readonly replace: (preferences: Preferences) => Effect.Effect<void, MobilePreferencesSaveError>;
+     readonly savePatch: (
+       patch: Partial<Preferences>,
+     ) => Effect.Effect<Preferences, MobilePreferencesSaveError>;
+@@ -245,7 +260,7 @@
+ const isToolCallVisibility = Schema.is(ToolCallVisibility);
+ const isPullRequestMergeMethod = Schema.is(PullRequestMergeMethod);
+ 
+-function sanitizePreferences(parsed: Preferences): Preferences {
++export function sanitizePreferences(parsed: Preferences): Preferences {
+   const preferences: {
+     navigationTabOrder?: readonly string[];
+     hiddenNavigationTabs?: readonly string[];
+@@ -684,6 +699,7 @@
+             const next: Preferences = { ...current, ...patch };
+             const payload = yield* encode(PREFERENCES_KEY, next);
+             yield* saveJson(payload);
++            if (!Equal.equals(portablePreferences(current), portablePreferences(next))) notifyBackupChange();
+             return next;
+           }),
+         )
+@@ -696,6 +712,11 @@
+ 
+   return MobilePreferencesStore.of({
+     load,
++    replace: Effect.fn("MobilePreferencesStore.replace")((preferences) =>
++      lock.withPermits(1)(
++        encode(PREFERENCES_KEY, preferences).pipe(Effect.flatMap((payload) => saveJson(payload))),
++      ).pipe(Effect.mapError((cause) => new MobilePreferencesSaveError({ cause }))),
++    ),
+     update,
+     savePatch: Effect.fn("MobilePreferencesStore.savePatch")((patch) => update(() => patch)),
+   });
+--- a/apps/mobile/src/state/preferences.test.ts
++++ b/apps/mobile/src/state/preferences.test.ts
+@@ -41,11 +41,12 @@
+ }
+ 
+ function makePreferencesState(
+-  service: Omit<MobilePreferences.MobilePreferencesStore["Service"], "update"> &
++  service: Omit<MobilePreferences.MobilePreferencesStore["Service"], "update" | "replace"> &
+     Partial<Pick<MobilePreferences.MobilePreferencesStore["Service"], "update">>,
+ ) {
+   const completeService = MobilePreferences.MobilePreferencesStore.of({
+     ...service,
++    replace: () => Effect.die("unexpected"),
+     update:
+       service.update ??
+       ((transform) =>
+@@ -193,6 +194,7 @@
+               MobilePreferences.MobilePreferencesStore,
+               MobilePreferences.MobilePreferencesStore.of({
+                 ...store,
++                replace: () => Effect.die("unexpected"),
+                 update: () => Effect.die("unexpected"),
+               }),
+             ),
+--- a/apps/mobile/src/state/use-composer-drafts.ts
++++ b/apps/mobile/src/state/use-composer-drafts.ts
+@@ -24,6 +24,8 @@
+   type ThreadId,
+ } from "@t3tools/contracts";
+ import * as Schema from "effect/Schema";
++import * as Equal from "effect/Equal";
++import { portableDraftDocument } from "../features/backup/backup-draft-content";
+ import { useEffect, useState } from "react";
+ import { AsyncResult, Atom, type AtomRegistry } from "effect/reactivity";
+ import * as Option from "effect/Option";
+@@ -35,6 +37,7 @@
+ import { draftModelPickMatchesThread } from "@t3tools/shared/model";
+ 
+ import { writeFileAtomically } from "../lib/atomic-file";
++import { notifyBackupChange } from "../features/backup/backup-change";
+ import { createComposerContextHistory, referencedComposerContext } from "../lib/composerContext";
+ import { isQueuedEditDraftKey } from "./queued-edit-draft-key";
+ import {
+@@ -537,7 +540,7 @@
+   project: Schema.optional(ComposerDraftProjectSchema),
+ });
+ 
+-const PersistedComposerDraftsSchema = Schema.Struct({
++export const PersistedComposerDraftsSchema = Schema.Struct({
+   schemaVersion: Schema.Literal(COMPOSER_DRAFTS_SCHEMA_VERSION),
+   drafts: Schema.Record(Schema.String, ComposerDraftSchema),
+   stickyModelSelection: Schema.optional(ModelSelectionSchema),
+@@ -815,13 +818,15 @@
+   };
+ }
+ 
+-async function getComposerDraftsFile() {
++export async function getComposerDraftsFile() {
+   const { Directory, File, Paths } = await import("expo-file-system");
+   const directory = new Directory(Paths.document, COMPOSER_DRAFTS_DIRECTORY);
+   directory.create({ idempotent: true, intermediates: true });
+   return new File(directory, COMPOSER_DRAFTS_FILE);
+ }
+ 
++let lastPortableDrafts: ReturnType<typeof portableDraftDocument> | undefined;
++
+ async function loadPersistedComposerState(): Promise<
+   ReturnType<typeof decodePersistedComposerState>
+ > {
+@@ -839,7 +844,10 @@
+     operation = "read";
+     const raw = await file.text();
+     operation = "decode";
+-    return decodePersistedComposerState(JSON.parse(raw) as unknown);
++    const parsed: unknown = JSON.parse(raw);
++    const decoded = decodePersistedComposerState(parsed);
++    lastPortableDrafts = portableDraftDocument(decodePersistedComposerDraftsDocument(parsed));
++    return decoded;
+   } catch (cause) {
+     throw new ComposerDraftPersistenceError({
+       operation,
+@@ -887,6 +895,9 @@
+     const encoded = JSON.stringify(document);
+     operation = "write";
+     await writeFileAtomically(file, encoded);
++    const portable = portableDraftDocument(document);
++    if (!Equal.equals(lastPortableDrafts, portable)) notifyBackupChange();
++    lastPortableDrafts = portable;
+   } catch (cause) {
+     throw new ComposerDraftPersistenceError({
+       operation,
+--- a/packages/shared/package.json
++++ b/packages/shared/package.json
+@@ -3,6 +3,10 @@
+   "private": true,
+   "type": "module",
+   "exports": {
++    "./backupPassword": {
++      "types": "./src/backupPassword.ts",
++      "import": "./src/backupPassword.ts"
++    },
+     "./png": {
+       "types": "./src/png.ts",
+       "import": "./src/png.ts"
+--- /dev/null
++++ b/apps/mobile/src/features/backup/backup-change.ts
+@@ -0,0 +1,12 @@
++let listener: (() => void) | undefined;
++
++export function watchBackupChanges(next: () => void): () => void {
++  listener = next;
++  return () => {
++    if (listener === next) listener = undefined;
++  };
++}
++
++export function notifyBackupChange(): void {
++  listener?.();
++}
+--- /dev/null
++++ b/apps/mobile/src/features/backup/backup-crypto.ts
+@@ -0,0 +1,46 @@
++import { deriveBackupKey } from "./backup-key";
++import {
++  AESEncryptionKey,
++  AESSealedData,
++  aesDecryptAsync,
++  aesEncryptAsync,
++  getRandomBytesAsync,
++} from "expo-crypto";
++import * as Schema from "effect/Schema";
++
++export const MAX_BACKUP_BYTES = 48 * 1024 * 1024;
++const format = "t3code-mobile-backup-v1";
++const aad = new TextEncoder().encode(format);
++const envelope = Schema.Struct({
++  format: Schema.Literal(format),
++  salt: Schema.String.check(Schema.isPattern(/^[0-9a-f]{32}$/)),
++  data: Schema.NonEmptyString,
++});
++
++export async function sealWithKey(text: string, key: AESEncryptionKey): Promise<string> {
++  const bytes = new TextEncoder().encode(text);
++  if (bytes.length > MAX_BACKUP_BYTES * 0.74) throw new Error("backup-too-large");
++  return (await aesEncryptAsync(bytes, key, { additionalData: aad })).combined("base64");
++}
++
++export async function openWithKey(data: string, key: AESEncryptionKey): Promise<string> {
++  const bytes = await aesDecryptAsync(AESSealedData.fromCombined(data), key, {
++    additionalData: aad,
++  });
++  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
++}
++
++export async function encryptBackup(text: string, password: string): Promise<string> {
++  const bytes = await getRandomBytesAsync(16);
++  const salt = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
++  const key = await AESEncryptionKey.import(await deriveBackupKey(password, bytes));
++  return JSON.stringify({ format, salt, data: await sealWithKey(text, key) });
++}
++
++export async function decryptBackup(text: string, password: string): Promise<string> {
++  if (text.length > MAX_BACKUP_BYTES) throw new Error("backup-too-large");
++  const { salt, data } = Schema.decodeUnknownSync(envelope)(JSON.parse(text));
++  const bytes = Uint8Array.from(salt.match(/../g) ?? [], (pair) => Number.parseInt(pair, 16));
++  const key = await AESEncryptionKey.import(await deriveBackupKey(password, bytes));
++  return openWithKey(data, key);
++}
+--- /dev/null
++++ b/apps/mobile/src/features/backup/backup-data.ts
+@@ -0,0 +1,240 @@
++import type { ConnectionCatalogDocument } from "@t3tools/client-runtime/platform";
++import { managedRelaySessionAtom } from "@t3tools/client-runtime/relay";
++import * as Effect from "effect/Effect";
++import * as Schema from "effect/Schema";
++import * as SecureStore from "expo-secure-store";
++import {
++  ConnectionCatalogDocumentJson,
++  CONNECTION_CATALOG_KEY,
++  make as makeCatalog,
++} from "../../connection/catalog-store";
++import { getComposerCloudAccountId } from "../../state/use-composer-drafts";
++import { writeFileAtomically } from "../../lib/atomic-file";
++import { runtime } from "../../lib/runtime";
++import { loadPreferences, replacePreferences } from "../../persistence/imperative";
++import { portablePreferences } from "../../persistence/mobile-preferences";
++import { appAtomRegistry } from "../../state/atom-registry";
++import { getComposerDraftsFile } from "../../state/use-composer-drafts";
++import { DPOP_PROOF_KEY_STORAGE_KEY, validateBackupDpopKey } from "../cloud/dpop";
++import {
++  archivePortableCloudDrafts,
++  captureDrafts,
++  DraftDocument,
++  DraftFiles,
++  encodeDrafts,
++  prepareDrafts,
++  readDrafts,
++} from "./backup-drafts";
++import {
++  applyBackupSteps,
++  BackupError,
++  BackupSelections,
++  hasDpop,
++  mergeCatalog,
++  portableCatalog,
++} from "./backup-model";
++import { notifyBackupChange } from "./backup-change";
++
++const CLOUD_OWNER = "t3code.backup.cloud-owner";
++const preferencesSchema = Schema.Record(Schema.String, Schema.Unknown);
++const BackupData = Schema.Struct({
++  catalog: ConnectionCatalogDocumentJson,
++  dpopKey: Schema.NullOr(Schema.String),
++  cloudOwner: Schema.NullOr(Schema.String),
++  preferences: preferencesSchema,
++  drafts: DraftDocument,
++  draftFiles: DraftFiles,
++});
++export type BackupData = typeof BackupData.Type;
++export const BackupDocument = Schema.Struct({
++  createdAt: Schema.String,
++  data: BackupData,
++});
++export type BackupDocument = typeof BackupDocument.Type;
++export const RestoreDocument = Schema.Struct({
++  id: Schema.String.check(Schema.isPattern(/^[a-f0-9-]{36}$/i)),
++  data: BackupData,
++  selection: BackupSelections,
++  currentOwner: Schema.NullOr(Schema.String),
++});
++export type RestoreDocument = typeof RestoreDocument.Type;
++const encodeCatalog = Schema.encodeSync(ConnectionCatalogDocumentJson);
++
++export const readRestoredCloudOwner = () => SecureStore.getItemAsync(CLOUD_OWNER);
++export async function clearRestoredCloudOwner(): Promise<void> {
++  if ((await readRestoredCloudOwner()) === null) return;
++  await SecureStore.deleteItemAsync(CLOUD_OWNER);
++  notifyBackupChange();
++}
++
++function currentCloudOwner() {
++  return appAtomRegistry.get(managedRelaySessionAtom)?.accountId ?? null;
++}
++
++function readCatalog() {
++  return runtime.runPromise(Effect.flatMap(makeCatalog(), (store) => store.read));
++}
++
++async function readKey(): Promise<string | null> {
++  const raw = await SecureStore.getItemAsync(DPOP_PROOF_KEY_STORAGE_KEY);
++  return raw === null ? null : validateBackupDpopKey(raw);
++}
++
++export async function captureBackup(flushDrafts = true): Promise<BackupData> {
++  const [catalog, preferences, draftData, restoredOwner] = await Promise.all([
++    readCatalog().then(portableCatalog),
++    loadPreferences(),
++    captureDrafts(flushDrafts),
++    readRestoredCloudOwner(),
++  ]);
++  const dpopKey = hasDpop(catalog.credentials) ? await readKey() : null;
++  if (dpopKey === null && hasDpop(catalog.credentials))
++    throw new BackupError({ kind: "key-conflict" });
++  return {
++    catalog,
++    dpopKey,
++    preferences: { ...portablePreferences(preferences) },
++    cloudOwner: currentCloudOwner() ?? restoredOwner ?? draftData.drafts.cloudAccountId ?? null,
++    ...draftData,
++  };
++}
++
++async function writeSecret(key: string, value: string | null) {
++  if (value === null) await SecureStore.deleteItemAsync(key);
++  else await SecureStore.setItemAsync(key, value);
++}
++
++function withCloudRoutes(catalog: ConnectionCatalogDocument): boolean {
++  return (
++    catalog.targets.some((route) => route._tag === "RelayConnectionTarget") ||
++    catalog.profiles.some(
++      (profile) =>
++        profile._tag === "BearerConnectionProfile" && profile.authorization === "t3-connect",
++    )
++  );
++}
++
++async function planConnections(data: BackupData, owner: string | null) {
++  const current = await readCatalog();
++  const existingOwner =
++    (await readRestoredCloudOwner()) ?? owner ?? (await readDrafts()).cloudAccountId ?? null;
++  if (withCloudRoutes(current) && existingOwner === null && withCloudRoutes(data.catalog)) {
++    throw new BackupError({ kind: "account-conflict" });
++  }
++  const key =
++    hasDpop(current.credentials) || existingOwner !== null
++      ? await readKey()
++      : await SecureStore.getItemAsync(DPOP_PROOF_KEY_STORAGE_KEY);
++  const incomingKey =
++    hasDpop(data.catalog.credentials) && data.dpopKey !== null
++      ? await validateBackupDpopKey(data.dpopKey)
++      : null;
++  const merged = mergeCatalog(
++    current,
++    portableCatalog(data.catalog),
++    key,
++    incomingKey,
++    existingOwner,
++    data.cloudOwner,
++  );
++  return merged;
++}
++
++export async function prepareRestore(
++  id: string,
++  data: BackupData,
++  selection: BackupSelections,
++): Promise<RestoreDocument> {
++  const currentOwner = currentCloudOwner();
++  if (selection.connections) await planConnections(data, currentOwner);
++  const draftOwner = selection.drafts
++    ? (currentOwner ?? (await readRestoredCloudOwner()) ?? (await getComposerCloudAccountId()))
++    : null;
++  if (
++    selection.drafts &&
++    draftOwner !== null &&
++    data.cloudOwner !== null &&
++    draftOwner !== data.cloudOwner
++  ) {
++    throw new BackupError({ kind: "account-conflict" });
++  }
++  return { id, data, selection, currentOwner };
++}
++
++export const RestoreCounts = Schema.Struct({
++  environments: Schema.Number,
++  routes: Schema.Number,
++  credentials: Schema.Number,
++});
++
++export async function applyRestore(restore: RestoreDocument): Promise<typeof RestoreCounts.Type> {
++  const { id, data, selection, currentOwner } = restore;
++  const steps: Parameters<typeof applyBackupSteps>[0][number][] = [];
++  let counts = { environments: 0, routes: 0, credentials: 0 };
++  if (selection.drafts) {
++    const file = await getComposerDraftsFile();
++    const previous = file.exists ? await file.text() : null;
++    const current = await readDrafts();
++    const owner =
++      currentOwner ?? (await readRestoredCloudOwner()) ?? current.cloudAccountId ?? null;
++    if (owner !== null && data.cloudOwner !== null && owner !== data.cloudOwner) {
++      throw new BackupError({ kind: "account-conflict" });
++    }
++    const incoming = archivePortableCloudDrafts(data.drafts, data.catalog, data.cloudOwner);
++    const restored = prepareDrafts(current, incoming, data.draftFiles, id);
++    const drafts = restored.drafts;
++    for (const { file: attachment, contents } of restored.files) {
++      if (attachment.exists && (await attachment.base64()) === contents) continue;
++      steps.push({
++        apply: async () => {
++          restored.directory.create({ idempotent: true, intermediates: true });
++          attachment.create({ overwrite: true });
++          await attachment.write(contents, { encoding: "base64" });
++        },
++        undo: async () => {
++          if (attachment.exists) attachment.delete();
++        },
++      });
++    }
++    steps.push({
++      apply: () => writeFileAtomically(file, encodeDrafts(drafts)),
++      undo: async () => {
++        if (previous !== null) await writeFileAtomically(file, previous);
++        else if (file.exists) file.delete();
++      },
++    });
++  }
++  if (selection.preferences) {
++    const previous = await loadPreferences();
++    const next = { ...previous, ...portablePreferences(data.preferences) };
++    steps.push({
++      apply: () => replacePreferences(next),
++      undo: () => replacePreferences(previous),
++    });
++  }
++  if (selection.connections) {
++    const merged = await planConnections(data, currentOwner);
++    counts = merged.counts;
++    const previousKey = await SecureStore.getItemAsync(DPOP_PROOF_KEY_STORAGE_KEY);
++    if (merged.key !== previousKey) {
++      steps.push({
++        apply: () => writeSecret(DPOP_PROOF_KEY_STORAGE_KEY, merged.key),
++        undo: () => writeSecret(DPOP_PROOF_KEY_STORAGE_KEY, previousKey),
++      });
++    }
++    if (merged.addsCloud && data.cloudOwner !== null) {
++      const previousOwner = await readRestoredCloudOwner();
++      steps.push({
++        apply: () => writeSecret(CLOUD_OWNER, data.cloudOwner),
++        undo: () => writeSecret(CLOUD_OWNER, previousOwner),
++      });
++    }
++    const previous = await SecureStore.getItemAsync(CONNECTION_CATALOG_KEY);
++    steps.push({
++      apply: () => writeSecret(CONNECTION_CATALOG_KEY, encodeCatalog(merged.catalog)),
++      undo: () => writeSecret(CONNECTION_CATALOG_KEY, previous),
++    });
++  }
++  await applyBackupSteps(steps);
++  return counts;
++}
+--- /dev/null
++++ b/apps/mobile/src/features/backup/backup-draft-content.ts
+@@ -0,0 +1,41 @@
++import { isQueuedEditDraftKey } from "../../state/queued-edit-draft-key";
++import type { PersistedComposerDraftsSchema } from "../../state/use-composer-drafts";
++
++type DraftDocument = typeof PersistedComposerDraftsSchema.Type;
++type Drafts = DraftDocument["drafts"];
++
++export function clearUpload(attachment: Drafts[string]["attachments"][number]) {
++  const { uploadedAttachmentId: _id, uploadEnvironmentId: _environment, ...local } = attachment;
++  return local;
++}
++
++function portableDrafts(drafts: Drafts): Drafts {
++  return Object.fromEntries(
++    Object.entries(drafts)
++      .filter(([key]) => !isQueuedEditDraftKey(key) && !key.startsWith("pending-task:"))
++      .map(([key, draft]) => [
++        key,
++        {
++          ...draft,
++          attachments: draft.attachments.map(clearUpload),
++        },
++      ]),
++  );
++}
++
++type DraftContent = Omit<DraftDocument, "signedOutDrafts"> & {
++  readonly signedOutDrafts?: Readonly<Record<string, { readonly drafts: Drafts }>>;
++};
++
++export function portableDraftDocument(document: DraftContent): DraftDocument {
++  return {
++    ...document,
++    drafts: portableDrafts(document.drafts),
++    signedOutDrafts: Object.fromEntries(
++      Object.entries(document.signedOutDrafts ?? {}).map(([id, saved]) => [
++        id,
++        { drafts: portableDrafts(saved.drafts), queuedMessages: [] },
++      ]),
++    ),
++  };
++}
+--- /dev/null
++++ b/apps/mobile/src/features/backup/backup-drafts.ts
+@@ -0,0 +1,190 @@
++import type { ConnectionCatalogDocument } from "@t3tools/client-runtime/platform";
++import { composerDraftEnvironmentId } from "../../lib/composerAttachmentUploadQueue";
++import * as Schema from "effect/Schema";
++import { Directory, File, Paths } from "expo-file-system";
++import {
++  COMPOSER_ATTACHMENT_DIRECTORY,
++  resolveOwnedComposerAttachmentFileUri,
++} from "../../lib/composerAttachmentFiles";
++import { portableDraftDocument, clearUpload } from "./backup-draft-content";
++import { getInfoAsync } from "expo-file-system/legacy";
++import {
++  flushComposerDrafts,
++  getComposerDraftsFile,
++  PersistedComposerDraftsSchema,
++} from "../../state/use-composer-drafts";
++import { BackupError } from "./backup-model";
++import { MAX_BACKUP_BYTES } from "./backup-crypto";
++
++export const DraftDocument = PersistedComposerDraftsSchema;
++type DraftDocument = typeof DraftDocument.Type;
++type Drafts = DraftDocument["drafts"];
++export const emptyDrafts: DraftDocument = { schemaVersion: 1, drafts: {} };
++export const DraftFiles = Schema.Record(Schema.String, Schema.String);
++const decodeDraftDocument = Schema.decodeUnknownSync(DraftDocument);
++const encodeDraftDocument = Schema.encodeSync(DraftDocument);
++
++export async function readDrafts(): Promise<DraftDocument> {
++  const file = await getComposerDraftsFile();
++  return file.exists ? decodeDraftDocument(JSON.parse(await file.text())) : emptyDrafts;
++}
++
++export function encodeDrafts(drafts: DraftDocument): string {
++  return JSON.stringify(encodeDraftDocument(drafts));
++}
++
++function mapDrafts(drafts: Drafts, transform: (draft: Drafts[string]) => Drafts[string]): Drafts {
++  return Object.fromEntries(Object.entries(drafts).map(([key, draft]) => [key, transform(draft)]));
++}
++
++export async function captureDrafts(flush: boolean) {
++  if (flush) await flushComposerDrafts();
++  const draftDocument = portableDraftDocument(await readDrafts());
++  const files = new Map<string, string>();
++  let bytes = 0;
++  const active = draftDocument.drafts;
++  const archived = Object.entries(draftDocument.signedOutDrafts ?? {}).map(
++    ([id, saved]) => [id, saved.drafts] as const,
++  );
++  for (const draft of [
++    ...Object.values(active),
++    ...archived.flatMap(([, drafts]) => Object.values(drafts)),
++  ]) {
++    for (const attachment of draft.attachments) {
++      const uri = attachment.fileUri;
++      if (uri === undefined || files.has(uri)) continue;
++      const owned = resolveOwnedComposerAttachmentFileUri(uri, Paths.document.uri);
++      const info = owned ? await getInfoAsync(owned) : null;
++      if (!owned || !info?.exists || info.isDirectory) {
++        if (attachment.type === "image" && attachment.dataUrl) continue;
++        throw new BackupError({ kind: "attachment" });
++      }
++      bytes += info.size;
++      if (bytes > MAX_BACKUP_BYTES / 2) throw new BackupError({ kind: "too-large" });
++      files.set(uri, await new File(owned).base64());
++    }
++  }
++  const portable = (draft: Drafts[string]) => ({
++    ...draft,
++    attachments: draft.attachments.map((local) => {
++      if (local.fileUri !== undefined && files.has(local.fileUri)) return local;
++      if (local.type === "image" && local.dataUrl) {
++        const { fileUri: _uri, ...inline } = local;
++        return { ...inline, previewUri: local.dataUrl };
++      }
++      throw new BackupError({ kind: "attachment" });
++    }),
++  });
++  return {
++    draftFiles: Object.fromEntries(files),
++    drafts: {
++      ...draftDocument,
++      drafts: mapDrafts(active, portable),
++      signedOutDrafts: Object.fromEntries(
++        archived.map(([id, drafts]) => [
++          id,
++          { drafts: mapDrafts(drafts, portable), queuedMessages: [] },
++        ]),
++      ),
++    } satisfies DraftDocument,
++  };
++}
++
++export function archivePortableCloudDrafts(
++  incoming: DraftDocument,
++  catalog: ConnectionCatalogDocument,
++  owner: string | null,
++): DraftDocument {
++  const known = new Set(catalog.targets.map((route) => route.environmentId));
++  const directlyPaired = new Set(
++    catalog.targets.flatMap((route) => {
++      if (!("connectionId" in route)) return [];
++      const profile = catalog.profiles.find((entry) => entry.connectionId === route.connectionId);
++      return profile &&
++        (profile._tag !== "BearerConnectionProfile" || profile.authorization !== "t3-connect")
++        ? [route.environmentId]
++        : [];
++    }),
++  );
++  const active = new Map(Object.entries(incoming.drafts));
++  const cloud = new Map(
++    Object.entries(owner === null ? {} : (incoming.signedOutDrafts?.[owner]?.drafts ?? {})),
++  );
++  for (const [key, draft] of active) {
++    const id = composerDraftEnvironmentId(key, known, [], draft);
++    if (id === null || !known.has(id) || directlyPaired.has(id)) continue;
++    if (owner === null) throw new BackupError({ kind: "account-conflict" });
++    cloud.set(key, draft);
++    active.delete(key);
++  }
++  return {
++    ...incoming,
++    drafts: Object.fromEntries(active),
++    signedOutDrafts:
++      owner === null
++        ? incoming.signedOutDrafts
++        : {
++            ...incoming.signedOutDrafts,
++            [owner]: { drafts: Object.fromEntries(cloud), queuedMessages: [] },
++          },
++  };
++}
++
++export function prepareDrafts(
++  current: DraftDocument,
++  incoming: DraftDocument,
++  files: Readonly<Record<string, string>>,
++  restoreId: string,
++) {
++  const directory = new Directory(Paths.document, COMPOSER_ATTACHMENT_DIRECTORY);
++  const staged = new Map<string, { file: File; contents: string }>();
++  const relocate = (draft: Drafts[string]): Drafts[string] => ({
++    ...draft,
++    attachments: draft.attachments.map((attachment) => {
++      const local = clearUpload(attachment);
++      if (
++        local.fileUri === undefined &&
++        local.type === "image" &&
++        local.dataUrl?.startsWith("data:image/")
++      ) {
++        return { ...local, previewUri: local.dataUrl };
++      }
++      const uri = local.fileUri;
++      if (uri === undefined || !Object.hasOwn(files, uri))
++        throw new BackupError({ kind: "attachment" });
++      let saved = staged.get(uri);
++      if (!saved) {
++        const contents = files[uri]!;
++        if (!/^[A-Za-z0-9+/]*={0,2}$/.test(contents) || contents.length % 4 !== 0) {
++          throw new BackupError({ kind: "attachment" });
++        }
++        const extension = /\.[a-z0-9]{1,10}$/i.exec(local.name)?.[0] ?? "";
++        const file = new File(directory, `${restoreId}-restored-${staged.size}${extension}`);
++        saved = { file, contents };
++        staged.set(uri, saved);
++      }
++      return local.type === "image"
++        ? { ...local, fileUri: saved.file.uri, previewUri: saved.file.uri }
++        : { ...local, fileUri: saved.file.uri };
++    }),
++  });
++  const signedOut = new Map(Object.entries(current.signedOutDrafts ?? {}));
++  for (const [id, saved] of Object.entries(incoming.signedOutDrafts ?? {})) {
++    const existing = signedOut.get(id);
++    signedOut.set(id, {
++      drafts: { ...mapDrafts(saved.drafts, relocate), ...existing?.drafts },
++      queuedMessages: existing?.queuedMessages ?? [],
++    });
++  }
++  return {
++    directory,
++    files: [...staged.values()],
++    drafts: {
++      ...current,
++      drafts: { ...mapDrafts(incoming.drafts, relocate), ...current.drafts },
++      stickyModelSelection: current.stickyModelSelection ?? incoming.stickyModelSelection,
++      modelOptionMemory: { ...incoming.modelOptionMemory, ...current.modelOptionMemory },
++      signedOutDrafts: Object.fromEntries(signedOut),
++    } satisfies DraftDocument,
++  };
++}
+--- /dev/null
++++ b/apps/mobile/src/features/backup/backup-files.ts
+@@ -0,0 +1,290 @@
++import * as Schema from "effect/Schema";
++import { AppState, Platform } from "react-native";
++import { Directory, File, Paths } from "expo-file-system";
++import { getInfoAsync, StorageAccessFramework } from "expo-file-system/legacy";
++import { CryptoDigestAlgorithm, digestStringAsync, randomUUID } from "expo-crypto";
++import * as SecureStore from "expo-secure-store";
++import * as Picker from "expo-document-picker";
++import * as Sharing from "expo-sharing";
++import { SerializedAsyncQueue } from "../../lib/serialized-async-queue";
++import { watchBackupChanges } from "./backup-change";
++import { decryptBackup, encryptBackup, MAX_BACKUP_BYTES } from "./backup-crypto";
++import { BackupDocument, captureBackup } from "./backup-data";
++import { BackupError } from "./backup-model";
++import { createBackupScheduler } from "./backup-scheduler";
++
++const AUTO_CONFIG = "t3code.backup.automatic";
++const AUTO_STATE = "t3code.backup.automatic-state";
++const AutoConfig = Schema.fromJsonString(
++  Schema.Struct({
++    directory: Schema.String.check(Schema.isPattern(/^content:\/\//)),
++    password: Schema.NonEmptyString,
++    series: Schema.String.check(Schema.isPattern(/^[a-f0-9]{16}$/)),
++  }),
++);
++const AutoFile = Schema.Struct({
++  uri: Schema.String.check(Schema.isPattern(/^content:\/\//)),
++  checksum: Schema.String,
++});
++const AutoState = Schema.fromJsonString(
++  Schema.Struct({
++    series: Schema.String,
++    digest: Schema.String,
++    files: Schema.Array(AutoFile),
++    savedAt: Schema.String,
++  }),
++);
++const backupJson = Schema.fromJsonString(BackupDocument);
++const queue = new SerializedAsyncQueue();
++const minPasswordLength = 12;
++const statusListeners = new Set<() => void>();
++let scheduleBackup: (() => void) | undefined;
++let manualWrite: Promise<boolean> | undefined;
++let activeWrites = 0;
++let lastAutoWriteFailed = false;
++let pendingRestore = false;
++
++function notifyStatus() {
++  for (const listener of statusListeners) listener();
++}
++
++export function watchAutomaticBackupStatus(listener: () => void) {
++  statusListeners.add(listener);
++  return () => {
++    statusListeners.delete(listener);
++  };
++}
++
++export function pauseForRestore(paused: boolean) {
++  pendingRestore = paused;
++  scheduleBackup?.();
++  return paused ? queue.run(async () => {}) : Promise.resolve();
++}
++
++function requirePassword(password: string) {
++  if (password.length < minPasswordLength || password.length > 256)
++    throw new Error("Invalid backup password length");
++}
++
++async function loadAutoConfig() {
++  const value = await SecureStore.getItemAsync(AUTO_CONFIG);
++  return value === null ? null : Schema.decodeSync(AutoConfig)(value);
++}
++
++async function loadAutoState() {
++  const value = await SecureStore.getItemAsync(AUTO_STATE);
++  return value === null ? null : Schema.decodeSync(AutoState)(value);
++}
++
++export async function automaticBackupStatus() {
++  const [config, state] = await Promise.all([loadAutoConfig(), loadAutoState()]);
++  return {
++    enabled: config !== null,
++    savedAt: config !== null && state?.series === config.series ? state.savedAt : null,
++    failed: config !== null && lastAutoWriteFailed,
++    writing: manualWrite !== undefined || activeWrites > 0,
++  };
++}
++
++async function readBackupFile(file: File) {
++  const info = await getInfoAsync(file.uri);
++  if (!info.exists || info.isDirectory) throw new Error("Backup file is unavailable");
++  if (info.size > MAX_BACKUP_BYTES) throw new BackupError({ kind: "too-large" });
++  const contents = await file.text();
++  if (contents.length > MAX_BACKUP_BYTES) throw new BackupError({ kind: "too-large" });
++  return contents;
++}
++
++function serialize(data: BackupDocument["data"], createdAt: string) {
++  return Schema.encodeSync(backupJson)({ data, createdAt });
++}
++
++async function saveToDirectory(config: typeof AutoConfig.Type, force: boolean) {
++  // Expo's asynchronous SAF API supports the Android external-storage provider.
++  const external = config.directory.startsWith("content://com.android.externalstorage");
++  const directoryUri = config.directory.replace(/\/+$/, "");
++  const listed = new Set(
++    external
++      ? await StorageAccessFramework.readDirectoryAsync(directoryUri)
++      : new Directory(config.directory).list().map((entry) => entry.uri),
++  );
++  const deleteBackup = async (file: File) => {
++    if (external) await StorageAccessFramework.deleteAsync(file.uri, { idempotent: true });
++    else file.delete();
++  };
++  const data = await captureBackup(force);
++  const digest = await digestStringAsync(CryptoDigestAlgorithm.SHA256, serialize(data, ""));
++  const prior = await loadAutoState();
++  const files =
++    prior?.series === config.series ? prior.files.filter((entry) => listed.has(entry.uri)) : [];
++  const last = files[0];
++  if (!force && prior?.digest === digest && last) {
++    const previous = await readBackupFile(new File(last.uri)).catch(() => null);
++    if (
++      previous !== null &&
++      (await digestStringAsync(CryptoDigestAlgorithm.SHA256, previous)) === last.checksum
++    )
++      return true;
++  }
++  const createdAt = new Date().toISOString();
++  const encrypted = await encryptBackup(serialize(data, createdAt), config.password);
++  if (pendingRestore) return false;
++  const checksum = await digestStringAsync(CryptoDigestAlgorithm.SHA256, encrypted);
++  const name = `T3-automatic-${config.series}-${Date.now()}-${checksum.slice(0, 12)}.t3backup`;
++  const file = external
++    ? new File(
++        await StorageAccessFramework.createFileAsync(
++          directoryUri,
++          name,
++          "application/octet-stream",
++        ),
++      )
++    : new Directory(config.directory).createFile(name, "application/octet-stream");
++  const retained = [
++    { uri: file.uri, checksum },
++    ...files.filter((entry) => entry.uri !== file.uri),
++  ];
++  const saveState = (entries: typeof retained) =>
++    SecureStore.setItemAsync(
++      AUTO_STATE,
++      Schema.encodeSync(AutoState)({
++        series: config.series,
++        digest,
++        files: entries,
++        savedAt: createdAt,
++      }),
++    );
++  try {
++    await file.write(encrypted);
++    if ((await readBackupFile(file)) !== encrypted) throw new Error("Backup verification failed");
++    await saveState(retained);
++  } catch (error) {
++    try {
++      await deleteBackup(file);
++    } catch {}
++    throw error;
++  }
++  for (const entry of retained.slice(7)) {
++    const old = new File(entry.uri);
++    const previous = await readBackupFile(old).catch(() => null);
++    if (
++      previous !== null &&
++      (await digestStringAsync(CryptoDigestAlgorithm.SHA256, previous)) === entry.checksum
++    )
++      await deleteBackup(old);
++  }
++  if (retained.length > 7) await saveState(retained.slice(0, 7));
++  return true;
++}
++
++function writeAutomaticBackupWhen(force: boolean, canStart: () => boolean) {
++  return queue.run(async () => {
++    if (!canStart()) return false;
++    const config = await loadAutoConfig();
++    if (!canStart()) return false;
++    if (config === null) return !force;
++    activeWrites++;
++    notifyStatus();
++    try {
++      const completed = await saveToDirectory(config, force);
++      if (completed) lastAutoWriteFailed = false;
++      return completed;
++    } catch (error) {
++      lastAutoWriteFailed = true;
++      throw error;
++    } finally {
++      activeWrites--;
++      notifyStatus();
++    }
++  });
++}
++
++export function writeAutomaticBackup() {
++  if (manualWrite !== undefined) return manualWrite;
++  manualWrite = writeAutomaticBackupWhen(true, () => !pendingRestore).finally(() => {
++    manualWrite = undefined;
++    notifyStatus();
++  });
++  notifyStatus();
++  return manualWrite;
++}
++
++export async function configureAutomaticBackup(password: string): Promise<void> {
++  requirePassword(password);
++  const directory = await Directory.pickDirectoryAsync();
++  await queue.run(async () => {
++    if (AppState.currentState !== "active") throw new Error("Backup folder is unavailable");
++    const config = {
++      directory: directory.uri,
++      password,
++      series: randomUUID().replace(/-/g, "").slice(0, 16),
++    };
++    if (!(await saveToDirectory(config, true))) throw new Error("Backup was interrupted");
++    await SecureStore.setItemAsync(AUTO_CONFIG, Schema.encodeSync(AutoConfig)(config));
++    lastAutoWriteFailed = false;
++    notifyStatus();
++  });
++}
++
++export async function disableAutomaticBackup(): Promise<void> {
++  return queue.run(async () => {
++    await SecureStore.deleteItemAsync(AUTO_CONFIG);
++    await SecureStore.deleteItemAsync(AUTO_STATE);
++    lastAutoWriteFailed = false;
++    notifyStatus();
++  });
++}
++
++export async function exportBackup(password: string): Promise<void> {
++  requirePassword(password);
++  const data = await queue.run(() => captureBackup());
++  const createdAt = new Date().toISOString();
++  const encrypted = await encryptBackup(serialize(data, createdAt), password);
++  const file = new File(
++    Paths.cache,
++    `T3-${createdAt.replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}.t3backup`,
++  );
++  try {
++    file.create();
++    await file.write(encrypted);
++    await Sharing.shareAsync(file.uri, { mimeType: "application/octet-stream" });
++  } catch (error) {
++    if (file.exists) file.delete();
++    throw error;
++  }
++}
++
++export async function pickBackup(): Promise<string | null> {
++  const result = await Picker.getDocumentAsync({ type: "*/*", copyToCacheDirectory: true });
++  if (result.canceled) return null;
++  const file = new File(result.assets[0]!.uri);
++  try {
++    return await readBackupFile(file);
++  } finally {
++    if (file.exists && file.uri.startsWith(Paths.cache.uri)) file.delete();
++  }
++}
++
++export async function unlockBackup(contents: string, password: string): Promise<BackupDocument> {
++  requirePassword(password);
++  return Schema.decodeSync(backupJson)(await decryptBackup(contents, password));
++}
++
++export function installAutomaticBackup(): () => void {
++  if (Platform.OS !== "android") return () => {};
++  const scheduler = createBackupScheduler(
++    (isDue) => writeAutomaticBackupWhen(false, isDue),
++    () => AppState.currentState === "active" && !pendingRestore,
++  );
++  scheduleBackup = scheduler.schedule;
++  const unwatch = watchBackupChanges(scheduler.changed);
++  const foreground = AppState.addEventListener("change", scheduler.schedule);
++  // Check for unbacked changes from a previous process after the same quiet period.
++  scheduler.changed();
++  return () => {
++    scheduleBackup = undefined;
++    unwatch();
++    foreground.remove();
++    scheduler.dispose();
++  };
++}
+--- /dev/null
++++ b/apps/mobile/src/features/backup/backup-key.android.ts
+@@ -0,0 +1,24 @@
++import { createWorkletRuntime, runOnRuntimeAsync } from "react-native-worklets";
++import keyScript from "@t3tools/mobile-backup-key";
++
++let runtime: ReturnType<typeof createWorkletRuntime> | undefined;
++
++export async function deriveBackupKey(password: string, salt: Uint8Array) {
++  runtime ??= createWorkletRuntime({ name: "Backup key derivation" });
++  const passwordBytes = Array.from(new TextEncoder().encode(password));
++  const key = await runOnRuntimeAsync(
++    runtime,
++    (script: string, passwordInput: number[], saltInput: number[]) => {
++      "worklet";
++      // The script is bundled with the app. Password and salt are passed only as data.
++      const derive: (password: Uint8Array, salt: Uint8Array) => Uint8Array = new Function(
++        script + "\nreturn T3BackupKey.deriveBackupKey;",
++      )();
++      return Array.from(derive(Uint8Array.from(passwordInput), Uint8Array.from(saltInput)));
++    },
++    keyScript,
++    passwordBytes,
++    Array.from(salt),
++  );
++  return Uint8Array.from(key);
++}
+--- /dev/null
++++ b/apps/mobile/src/features/backup/backup-key.ts
+@@ -0,0 +1,5 @@
++import { deriveBackupKey as scrypt } from "@t3tools/shared/backupPassword";
++
++export async function deriveBackupKey(password: string, salt: Uint8Array) {
++  return scrypt(new TextEncoder().encode(password), salt);
++}
+--- /dev/null
++++ b/apps/mobile/src/features/backup/backup-model.ts
+@@ -0,0 +1,137 @@
++import {
++  ConnectionCatalogDocument,
++  type StoredConnectionCredential,
++} from "@t3tools/client-runtime/platform";
++import { credentialConnectionId } from "@t3tools/client-runtime/connection";
++import * as Schema from "effect/Schema";
++
++export class BackupError extends Schema.TaggedError<
++  BackupError,
++  { readonly brand: unique symbol }
++>()("BackupError", {
++  kind: Schema.Literals([
++    "key-conflict",
++    "account-conflict",
++    "attachment",
++    "too-large",
++    "rollback",
++  ]),
++}) {}
++
++export const isBackupError = Schema.is(BackupError);
++
++export function portableCatalog(catalog: ConnectionCatalogDocument): ConnectionCatalogDocument {
++  const ids = new Set(
++    catalog.targets.flatMap((target) => ("connectionId" in target ? [target.connectionId] : [])),
++  );
++  const credentialIds = new Set([...ids].map(credentialConnectionId));
++  return {
++    schemaVersion: 1,
++    targets: catalog.targets,
++    profiles: catalog.profiles.filter((profile) => ids.has(profile.connectionId)),
++    credentials: catalog.credentials.filter((entry) => credentialIds.has(entry.connectionId)),
++    remoteDpopTokens: [],
++    disabledEnvironmentIds: catalog.disabledEnvironmentIds,
++  };
++}
++
++export function hasDpop(credentials: readonly StoredConnectionCredential[]): boolean {
++  return credentials.some(({ credential }) => credential._tag === "DpopConnectionCredential");
++}
++
++/** Keep existing environments intact. Backup environments that are new keep their full route order. */
++export function mergeCatalog(
++  current: ConnectionCatalogDocument,
++  incoming: ConnectionCatalogDocument,
++  currentKey: string | null,
++  incomingKey: string | null,
++  currentOwner: string | null,
++  incomingOwner: string | null,
++) {
++  const environments = new Set(current.targets.map((route) => route.environmentId));
++  const targets = incoming.targets.filter((route) => !environments.has(route.environmentId));
++  const ids = new Set(
++    targets.flatMap((route) => ("connectionId" in route ? [route.connectionId] : [])),
++  );
++  const usedIds = new Set([
++    ...current.profiles.map((profile) => profile.connectionId),
++    ...current.credentials.map((entry) => entry.connectionId),
++    ...current.targets.flatMap((route) => ("connectionId" in route ? [route.connectionId] : [])),
++  ]);
++  const credentialIds = new Set([...ids].map(credentialConnectionId));
++  if ([...ids, ...credentialIds].some((id) => usedIds.has(id)))
++    throw new Error("Conflicting route IDs");
++  const credentials = incoming.credentials.filter((entry) => credentialIds.has(entry.connectionId));
++  const profiles = incoming.profiles.filter((profile) => ids.has(profile.connectionId));
++  const addsCloud =
++    targets.some((route) => route._tag === "RelayConnectionTarget") ||
++    profiles.some(
++      (profile) =>
++        profile._tag === "BearerConnectionProfile" && profile.authorization === "t3-connect",
++    );
++  if (
++    addsCloud &&
++    (incomingOwner === null || (currentOwner !== null && currentOwner !== incomingOwner))
++  ) {
++    throw new BackupError({ kind: "account-conflict" });
++  }
++  let key = currentKey;
++  if (hasDpop(credentials)) {
++    if (
++      incomingKey === null ||
++      ((hasDpop(current.credentials) || currentOwner !== null) && incomingKey !== currentKey)
++    ) {
++      throw new BackupError({ kind: "key-conflict" });
++    }
++    key = incomingKey;
++  }
++  const added = new Set(targets.map((route) => route.environmentId));
++  return {
++    key,
++    addsCloud,
++    counts: { environments: added.size, routes: targets.length, credentials: credentials.length },
++    catalog: {
++      ...current,
++      targets: [...current.targets, ...targets],
++      profiles: [...current.profiles, ...profiles],
++      credentials: [...current.credentials, ...credentials],
++      disabledEnvironmentIds: [
++        ...current.disabledEnvironmentIds,
++        ...incoming.disabledEnvironmentIds.filter((id) => added.has(id)),
++      ],
++    },
++  };
++}
++
++export const BackupSelections = Schema.Struct({
++  connections: Schema.Boolean,
++  preferences: Schema.Boolean,
++  drafts: Schema.Boolean,
++});
++export type BackupSelections = typeof BackupSelections.Type;
++
++export async function applyBackupSteps(
++  steps: ReadonlyArray<{
++    apply(): Promise<void>;
++    undo(): Promise<void>;
++  }>,
++): Promise<void> {
++  const applied: (typeof steps)[number][] = [];
++  try {
++    for (const step of steps) {
++      applied.push(step);
++      await step.apply();
++    }
++  } catch (error) {
++    let rollbackFailed = false;
++    for (const step of applied.reverse()) {
++      try {
++        await step.undo();
++      } catch {
++        rollbackFailed = true;
++      }
++    }
++    if (rollbackFailed) throw new BackupError({ kind: "rollback" });
++    throw error;
++  }
++}
+--- /dev/null
++++ b/apps/mobile/src/features/backup/backup-restore.ts
+@@ -0,0 +1,57 @@
++import * as Schema from "effect/Schema";
++import { AESEncryptionKey } from "expo-crypto";
++import { File, Paths } from "expo-file-system";
++import * as SecureStore from "expo-secure-store";
++import { writeFileAtomically } from "../../lib/atomic-file";
++import { applyRestore, RestoreCounts, RestoreDocument } from "./backup-data";
++import { openWithKey, sealWithKey } from "./backup-crypto";
++import { isBackupError } from "./backup-model";
++
++const RESTORE_KEY = "t3code.backup.pending-key";
++const RESTORE_RESULT = "t3code.backup.restore-result";
++const pendingFile = () => new File(Paths.document, "t3code-backup-restore.enc");
++const restoreJson = Schema.fromJsonString(RestoreDocument);
++const resultJson = Schema.fromJsonString(Schema.Union([RestoreCounts, Schema.Literal("failed")]));
++
++export async function stageRestore(restore: RestoreDocument) {
++  const file = pendingFile();
++  const key = await AESEncryptionKey.generate();
++  const encrypted = await sealWithKey(Schema.encodeSync(restoreJson)(restore), key);
++  await SecureStore.setItemAsync(RESTORE_KEY, await key.encoded("base64"));
++  try {
++    await writeFileAtomically(file, encrypted);
++  } catch (error) {
++    await SecureStore.deleteItemAsync(RESTORE_KEY);
++    throw error;
++  }
++}
++
++export async function finishStagedRestore(): Promise<void> {
++  const file = pendingFile();
++  if (!file.exists) return;
++  let status: typeof resultJson.Type;
++  try {
++    const secret = await SecureStore.getItemAsync(RESTORE_KEY);
++    if (secret === null) throw new Error("Restore key unavailable");
++    const key = await AESEncryptionKey.import(secret, "base64");
++    const payload = await openWithKey(await file.text(), key);
++    status = await applyRestore(Schema.decodeSync(restoreJson)(payload));
++  } catch (error) {
++    if (isBackupError(error) && error.kind === "rollback") throw error;
++    status = "failed";
++  }
++  await SecureStore.setItemAsync(RESTORE_RESULT, Schema.encodeSync(resultJson)(status));
++  file.delete();
++  await SecureStore.deleteItemAsync(RESTORE_KEY);
++}
++
++export async function readRestoreResult() {
++  const value = await SecureStore.getItemAsync(RESTORE_RESULT);
++  return value === null ? null : Schema.decodeSync(resultJson)(value);
++}
++
++export async function cancelStagedRestore() {
++  const file = pendingFile();
++  if (file.exists) file.delete();
++  await SecureStore.deleteItemAsync(RESTORE_KEY);
++}
+--- /dev/null
++++ b/apps/mobile/src/features/backup/backup-scheduler.test.ts
+@@ -0,0 +1,96 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
++import { createBackupScheduler } from "./backup-scheduler";
++
++beforeEach(() => {
++  vi.useFakeTimers();
++  vi.setSystemTime(0);
++});
++
++afterEach(() => vi.useRealTimers());
++
++describe("automatic backup quiet period", () => {
++  it("coalesces route and preference changes relative to the last change", async () => {
++    const write = vi.fn(async () => true);
++    const scheduler = createBackupScheduler(write, () => true);
++    scheduler.changed();
++    await vi.advanceTimersByTimeAsync(20_000);
++    scheduler.changed();
++    await vi.advanceTimersByTimeAsync(29_999);
++    expect(write).not.toHaveBeenCalled();
++    await vi.advanceTimersByTimeAsync(1);
++    expect(write).toHaveBeenCalledTimes(1);
++    await vi.advanceTimersByTimeAsync(30_000);
++    expect(write).toHaveBeenCalledTimes(1);
++  });
++
++  it("keeps the deadline when switching apps", async () => {
++    const write = vi.fn(async () => true);
++    let active = true;
++    const scheduler = createBackupScheduler(write, () => active);
++    scheduler.changed();
++    await vi.advanceTimersByTimeAsync(5_000);
++    active = false;
++    scheduler.schedule();
++    await vi.advanceTimersByTimeAsync(10_000);
++    active = true;
++    scheduler.schedule();
++    await vi.advanceTimersByTimeAsync(14_999);
++    expect(write).not.toHaveBeenCalled();
++    await vi.advanceTimersByTimeAsync(1);
++    expect(write).toHaveBeenCalledTimes(1);
++  });
++
++  it("rechecks the deadline after waiting for a manual backup", async () => {
++    let release!: () => void;
++    const manual = new Promise<void>((resolve) => {
++      release = resolve;
++    });
++    const capture = vi.fn();
++    const scheduler = createBackupScheduler(
++      async (isDue) => {
++        await manual;
++        if (!isDue()) return false;
++        capture();
++        return true;
++      },
++      () => true,
++    );
++    scheduler.changed();
++    await vi.advanceTimersByTimeAsync(31_000);
++    scheduler.changed();
++    release();
++    await vi.advanceTimersByTimeAsync(29_999);
++    expect(capture).not.toHaveBeenCalled();
++    await vi.advanceTimersByTimeAsync(1);
++    expect(capture).toHaveBeenCalledTimes(1);
++  });
++
++  it("saves a follow-up snapshot after changes during a write", async () => {
++    let complete!: () => void;
++    const gate = new Promise<void>((resolve) => {
++      complete = resolve;
++    });
++    const routes = ["first"];
++    const snapshots: string[][] = [];
++    const scheduler = createBackupScheduler(
++      async () => {
++        snapshots.push([...routes]);
++        await gate;
++        return true;
++      },
++      () => true,
++    );
++    scheduler.changed();
++    await vi.advanceTimersByTimeAsync(30_000);
++    routes.push("second");
++    scheduler.changed();
++    await vi.advanceTimersByTimeAsync(25_000);
++    routes.push("third");
++    scheduler.changed();
++    complete();
++    await vi.advanceTimersByTimeAsync(29_999);
++    expect(snapshots).toEqual([["first"]]);
++    await vi.advanceTimersByTimeAsync(1);
++    expect(snapshots).toEqual([["first"], ["first", "second", "third"]]);
++  });
++});
+--- /dev/null
++++ b/apps/mobile/src/features/backup/backup-scheduler.ts
+@@ -0,0 +1,68 @@
++const quietPeriodMs = 30_000;
++
++export function createBackupScheduler(
++  write: (isDue: () => boolean) => Promise<boolean>,
++  canRun: () => boolean,
++) {
++  let timer: ReturnType<typeof setTimeout> | undefined;
++  let dueAt: number | undefined;
++  let revision = 0;
++  let writing = false;
++  let resumedWhileWriting = false;
++  let disposed = false;
++
++  function clearTimer() {
++    clearTimeout(timer);
++    timer = undefined;
++  }
++
++  function schedule() {
++    clearTimer();
++    if (disposed || writing || !canRun() || dueAt === undefined) return;
++    timer = setTimeout(
++      () => {
++        timer = undefined;
++        const startedRevision = revision;
++        const isDue = () =>
++          !disposed &&
++          canRun() &&
++          revision === startedRevision &&
++          dueAt !== undefined &&
++          Date.now() >= dueAt;
++        if (!isDue()) {
++          schedule();
++          return;
++        }
++        writing = true;
++        resumedWhileWriting = false;
++        void write(isDue).then(
++          (completed) => finish(completed),
++          () => finish(false),
++        );
++        function finish(completed: boolean) {
++          writing = false;
++          if (revision === startedRevision && completed) dueAt = undefined;
++          // Keep failures pending for the next resume or change without endlessly retrying.
++          if (revision !== startedRevision || completed || resumedWhileWriting) schedule();
++        }
++      },
++      Math.max(0, dueAt - Date.now()),
++    );
++  }
++
++  return {
++    changed() {
++      revision++;
++      dueAt = Date.now() + quietPeriodMs;
++      schedule();
++    },
++    schedule() {
++      if (writing && canRun()) resumedWhileWriting = true;
++      schedule();
++    },
++    dispose() {
++      disposed = true;
++      clearTimer();
++    },
++  };
++}
+--- /dev/null
++++ b/apps/mobile/src/features/backup/backup.test.ts
+@@ -0,0 +1,187 @@
++import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
++import * as Schema from "effect/Schema";
++import { describe, expect, it, vi } from "vite-plus/test";
++import {
++  ConnectionCatalogDocument,
++  EMPTY_CONNECTION_CATALOG_DOCUMENT,
++} from "@t3tools/client-runtime/platform";
++import { decryptBackup, encryptBackup } from "./backup-crypto";
++import { applyBackupSteps, mergeCatalog, portableCatalog } from "./backup-model";
++
++vi.mock("expo-crypto", () => ({
++  getRandomBytesAsync: async (size: number) => randomBytes(size),
++  AESEncryptionKey: { import: async (bytes: Uint8Array) => bytes },
++  AESSealedData: { fromCombined: (data: string) => Buffer.from(data, "base64") },
++  aesEncryptAsync: async (
++    data: Uint8Array,
++    key: Uint8Array,
++    options: { additionalData: Uint8Array },
++  ) => {
++    const iv = randomBytes(12);
++    const cipher = createCipheriv("aes-256-gcm", key, iv).setAAD(options.additionalData);
++    const encrypted = Buffer.concat([iv, cipher.update(data), cipher.final(), cipher.getAuthTag()]);
++    return { combined: async () => encrypted.toString("base64") };
++  },
++  aesDecryptAsync: async (
++    data: Buffer,
++    key: Uint8Array,
++    options: { additionalData: Uint8Array },
++  ) => {
++    const cipher = createDecipheriv("aes-256-gcm", key, data.subarray(0, 12))
++      .setAAD(options.additionalData)
++      .setAuthTag(data.subarray(-16));
++    return Buffer.concat([cipher.update(data.subarray(12, -16)), cipher.final()]);
++  },
++}));
++
++const catalogJson = Schema.fromJsonString(ConnectionCatalogDocument);
++const decodeCatalog = Schema.decodeSync(catalogJson);
++const encodeCatalog = Schema.encodeSync(catalogJson);
++const catalog = decodeCatalog(
++  JSON.stringify({
++    schemaVersion: 1,
++    targets: [
++      {
++        _tag: "BearerConnectionTarget",
++        environmentId: "host",
++        connectionId: "lan",
++        label: "Workstation",
++      },
++      {
++        _tag: "BearerConnectionTarget",
++        environmentId: "host",
++        connectionId: "vpn",
++        label: "Workstation",
++      },
++      { _tag: "RelayConnectionTarget", environmentId: "host", label: "Workstation" },
++      {
++        _tag: "BearerConnectionTarget",
++        environmentId: "other",
++        connectionId: "direct",
++        label: "Notebook",
++      },
++    ],
++    profiles: [
++      {
++        _tag: "BearerConnectionProfile",
++        connectionId: "lan",
++        environmentId: "host",
++        httpBaseUrl: "http://192.0.2.1",
++        wsBaseUrl: "ws://192.0.2.1",
++        label: "Workstation",
++      },
++      {
++        _tag: "BearerConnectionProfile",
++        connectionId: "vpn",
++        environmentId: "host",
++        httpBaseUrl: "https://vpn.example.org",
++        wsBaseUrl: "wss://vpn.example.org",
++        label: "Workstation",
++      },
++      {
++        _tag: "BearerConnectionProfile",
++        connectionId: "direct",
++        environmentId: "other",
++        httpBaseUrl: "https://direct.example.org",
++        wsBaseUrl: "wss://direct.example.org",
++        label: "Notebook",
++      },
++    ],
++    credentials: [
++      {
++        connectionId: "lan",
++        credential: { _tag: "BearerConnectionCredential", token: "opaque-credential" },
++      },
++      {
++        connectionId: "vpn",
++        credential: {
++          _tag: "DpopConnectionCredential",
++          accessToken: "paired-credential",
++          expiresAtEpochMs: 123000,
++        },
++      },
++      {
++        connectionId: "direct",
++        credential: { _tag: "BearerConnectionCredential", token: "other-credential" },
++      },
++    ],
++    disabledEnvironmentIds: ["other"],
++    remoteDpopTokens: [],
++  }),
++);
++
++describe("encrypted mobile backup", () => {
++  it("recovers a fresh install's ordered routes, disabled environment, and pairing identity", async () => {
++    const encoded = encodeCatalog(portableCatalog(catalog));
++    const secret = "synthetic backup password";
++    const encrypted = await encryptBackup(encoded, secret);
++    expect(encrypted).not.toContain("opaque-credential");
++    expect(encrypted).not.toContain("192.0.2.1");
++    const restored = decodeCatalog(await decryptBackup(encrypted, secret));
++    const result = mergeCatalog(
++      EMPTY_CONNECTION_CATALOG_DOCUMENT,
++      restored,
++      null,
++      "original-key",
++      null,
++      "owner",
++    );
++    expect(result.catalog).toEqual(catalog);
++    expect(result.key).toBe("original-key");
++    expect(result.addsCloud).toBe(true);
++  }, 30_000);
++
++  it("rejects wrong passwords and modified ciphertext", async () => {
++    const password = "synthetic backup password";
++    const original = await encryptBackup("configuration", password);
++    await expect(decryptBackup(original, "different backup password")).rejects.toThrow();
++    const envelope = JSON.parse(original) as { data: string };
++    envelope.data = (envelope.data.startsWith("A") ? "B" : "A") + envelope.data.slice(1);
++    await expect(decryptBackup(JSON.stringify(envelope), password)).rejects.toThrow();
++  }, 30_000);
++
++  it("keeps existing environments and rejects foreign keys and cloud accounts", () => {
++    const empty = EMPTY_CONNECTION_CATALOG_DOCUMENT;
++    const existing = {
++      ...empty,
++      targets: catalog.targets.slice(0, 3),
++      credentials: catalog.credentials.slice(0, 2),
++    };
++    const result = mergeCatalog(existing, catalog, "existing-key", "other-key", "owner", "owner");
++    expect(result.key).toBe("existing-key");
++    expect(result.catalog.targets).toEqual(catalog.targets);
++    expect(result.catalog.credentials).toEqual(catalog.credentials);
++    expect(() =>
++      mergeCatalog(empty, catalog, "existing-key", "other-key", "owner", "owner"),
++    ).toThrow();
++    expect(() =>
++      mergeCatalog(empty, catalog, "existing-key", "existing-key", "different-owner", "owner"),
++    ).toThrow();
++  });
++
++  it("undoes completed and partially failed writes in reverse order", async () => {
++    const events: string[] = [];
++    await expect(
++      applyBackupSteps([
++        {
++          apply: async () => {
++            events.push("drafts");
++          },
++          undo: async () => {
++            events.push("undo drafts");
++          },
++        },
++        {
++          apply: async () => {
++            events.push("catalog");
++            throw new Error("storage full");
++          },
++          undo: async () => {
++            events.push("undo catalog");
++          },
++        },
++      ]),
++    ).rejects.toThrow("storage full");
++    expect(events).toEqual(["drafts", "catalog", "undo catalog", "undo drafts"]);
++  });
++});
+--- /dev/null
++++ b/apps/mobile/src/features/backup/mobile-backup-key.d.ts
+@@ -0,0 +1,4 @@
++declare module "@t3tools/mobile-backup-key" {
++  const script: string;
++  export default script;
++}
+--- /dev/null
++++ b/apps/mobile/src/features/backup/SettingsBackupRouteScreen.tsx
+@@ -0,0 +1,430 @@
++import { useEffect, useRef, useState } from "react";
++import { AppState, Switch, TextInput, View } from "react-native";
++import { reloadAppAsync } from "expo";
++import { randomUUID } from "expo-crypto";
++import { T, useGT } from "gt-react-native";
++import { useSafeAreaInsets } from "react-native-safe-area-context";
++import { AppText as Text } from "../../components/ui/AppText";
++import { SettingsRow } from "../settings/components/SettingsRow";
++import { ListActionRow } from "../../components/ui/ListActionRow";
++import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
++import { flushComposerDrafts } from "../../state/use-composer-drafts";
++import { SettingsScreen } from "../settings/components/SettingsScreen";
++import { SettingsSection } from "../settings/components/SettingsSection";
++import { type BackupDocument, prepareRestore } from "./backup-data";
++import {
++  automaticBackupStatus,
++  configureAutomaticBackup,
++  disableAutomaticBackup,
++  exportBackup,
++  pauseForRestore,
++  pickBackup,
++  unlockBackup,
++  watchAutomaticBackupStatus,
++  writeAutomaticBackup,
++} from "./backup-files";
++import { isBackupError, type BackupSelections } from "./backup-model";
++import { cancelStagedRestore, readRestoreResult, stageRestore } from "./backup-restore";
++
++export function SettingsBackupRouteScreen() {
++  const gt = useGT();
++  const insets = useSafeAreaInsets();
++  const [password, setPassword] = useState("");
++  const [confirmation, setConfirmation] = useState("");
++  const [mode, setMode] = useState<"automatic" | "export" | "import" | null>(null);
++  const [contents, setContents] = useState<string | null>(null);
++  const [preview, setPreview] = useState<BackupDocument | null>(null);
++  const [selection, setSelection] = useState<BackupSelections>({
++    connections: true,
++    preferences: true,
++    drafts: true,
++  });
++  const [automatic, setAutomatic] = useState<Awaited<
++    ReturnType<typeof automaticBackupStatus>
++  > | null>(null);
++  const [result, setResult] = useState<Awaited<ReturnType<typeof readRestoreResult>>>(null);
++  const [feedback, setFeedback] = useState<string | null>(null);
++  const [busy, setBusy] = useState(false);
++  const running = useRef(false);
++  const statusRequest = useRef(0);
++  const lastSaved = automatic?.savedAt ? new Date(automatic.savedAt).toLocaleString() : null;
++
++  async function refreshStatus() {
++    const request = ++statusRequest.current;
++    await automaticBackupStatus().then(
++      (value) => {
++        if (request === statusRequest.current) setAutomatic(value);
++      },
++      () => {},
++    );
++  }
++
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to background backup state outside the component
++  useEffect(() => {
++    let active = true;
++    const refresh = () => {
++      void refreshStatus();
++      void readRestoreResult().then(
++        (value) => {
++          if (active) setResult(value);
++        },
++        () => {},
++      );
++    };
++    refresh();
++    const unwatch = watchAutomaticBackupStatus(() => {
++      void refreshStatus();
++    });
++    const lifecycle = AppState.addEventListener("change", (state) => {
++      if (state === "active") refresh();
++    });
++    return () => {
++      active = false;
++      statusRequest.current++;
++      unwatch();
++      lifecycle.remove();
++    };
++  }, []);
++
++  function reset() {
++    setPassword("");
++    setConfirmation("");
++    setMode(null);
++    setContents(null);
++    setPreview(null);
++  }
++
++  async function run(operation: () => Promise<void>, failure: string) {
++    if (running.current) return;
++    running.current = true;
++    setBusy(true);
++    setFeedback(null);
++    try {
++      await operation();
++    } catch (error) {
++      if (isBackupError(error)) {
++        const errors = {
++          "key-conflict": gt`This backup uses a different pairing key. Restore it on a fresh installation or deselect Environments.`,
++          "account-conflict": gt`The backup belongs to a different T3 Account. Use the matching account to restore its routes or drafts.`,
++          attachment: gt`A draft attachment is unavailable. Check the local drafts before trying again.`,
++          "too-large": gt`The backup is too large for this version of the app.`,
++          rollback: failure,
++        };
++        setFeedback(errors[error.kind]);
++      } else setFeedback(failure);
++    }
++    await refreshStatus();
++    running.current = false;
++    setBusy(false);
++  }
++
++  const begin = (next: "automatic" | "export" | "import") => {
++    reset();
++    setFeedback(null);
++    setMode(next);
++  };
++  const passwordReady = password.length >= 12 && (mode === "import" || password === confirmation);
++  const catalog = preview?.data.catalog;
++  const environments = catalog
++    ? [...new Set(catalog.targets.map((target) => target.environmentId))]
++    : [];
++  const draftCount = preview
++    ? Object.keys(preview.data.drafts.drafts).length +
++      Object.values(preview.data.drafts.signedOutDrafts ?? {}).reduce(
++        (sum, item) => sum + Object.keys(item.drafts).length,
++        0,
++      )
++    : 0;
++
++  return (
++    <SettingsScreen title={gt`Backup & restore`}>
++      <ScrollView
++        className="flex-1"
++        contentContainerClassName="gap-6 px-5 pt-4"
++        contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 18) + 18 }}
++      >
++        <SettingsSection title={gt`Automatic backup`}>
++          <Text className="px-4 py-3 text-sm text-foreground-muted">
++            <T>
++              Save encrypted backups to an Android folder. Changes are backed up while T3 Code is
++              open, 30 seconds after the last change. The seven newest backups are kept.
++            </T>
++          </Text>
++          {lastSaved ? (
++            <Text className="px-4 pb-2 text-sm text-foreground-muted">{gt`Last backup ${{ date: lastSaved }}`}</Text>
++          ) : null}
++          {automatic?.failed ? (
++            <Text className="px-4 pb-2 text-sm text-foreground" accessibilityRole="alert">
++              <T>Automatic backup failed. Check folder access and try again.</T>
++            </Text>
++          ) : null}
++          {automatic?.writing ? (
++            <Text
++              className="px-4 pb-2 text-sm text-foreground-muted"
++              accessibilityLiveRegion="polite"
++            >
++              <T>Backing up… You can keep using T3 Code.</T>
++            </Text>
++          ) : null}
++          {automatic?.enabled ? (
++            <>
++              <ListActionRow
++                icon="arrow.clockwise"
++                label={gt`Back up now`}
++                disabled={busy || automatic.writing}
++                loading={automatic.writing}
++                onPress={() =>
++                  void run(
++                    async () => {
++                      if (!(await writeAutomaticBackup()))
++                        throw new Error("Backup was interrupted");
++                      setFeedback(gt`Backup saved.`);
++                    },
++                    gt`Could not save the backup. Check folder access and available space.`,
++                  )
++                }
++              />
++              <ListActionRow
++                icon="folder"
++                label={gt`Change folder or password`}
++                disabled={busy}
++                onPress={() => begin("automatic")}
++              />
++              <ListActionRow
++                icon="xmark"
++                label={gt`Turn off automatic backup`}
++                disabled={busy}
++                onPress={() =>
++                  void run(disableAutomaticBackup, gt`Could not turn off automatic backup.`)
++                }
++              />
++            </>
++          ) : (
++            <ListActionRow
++              icon="folder"
++              label={gt`Choose a backup folder`}
++              disabled={busy}
++              onPress={() => begin("automatic")}
++            />
++          )}
++        </SettingsSection>
++
++        <SettingsSection title={gt`Encrypted backup file`}>
++          <ListActionRow
++            icon="square.and.arrow.up"
++            label={gt`Export backup`}
++            disabled={busy}
++            onPress={() => begin("export")}
++          />
++          <ListActionRow
++            icon="folder"
++            label={gt`Import backup`}
++            disabled={busy}
++            onPress={() =>
++              void run(
++                async () => {
++                  const file = await pickBackup();
++                  if (file === null) return;
++                  begin("import");
++                  setContents(file);
++                },
++                gt`Could not read the selected backup file.`,
++              )
++            }
++          />
++          <Text className="px-4 py-3 text-sm text-foreground-muted">
++            <T>
++              Backups include environments and their routes, direct pairing credentials, app
++              preferences, and unsent drafts with attachments. Sign in again to use T3 Connect. Keep
++              your backup password somewhere safe.
++            </T>
++          </Text>
++        </SettingsSection>
++
++        {mode !== null && preview === null ? (
++          <SettingsSection
++            title={
++              mode === "import"
++                ? gt`Enter backup password`
++                : gt`Choose a password with at least 12 characters`
++            }
++          >
++            <TextInput
++              accessibilityLabel={gt`Backup password`}
++              className="mx-4 my-2 min-h-12 rounded-lg bg-subtle px-3 text-foreground"
++              placeholder={gt`Backup password`}
++              value={password}
++              onChangeText={setPassword}
++              editable={!busy}
++              secureTextEntry
++              autoCapitalize="none"
++              autoCorrect={false}
++              maxLength={256}
++            />
++            {mode !== "import" ? (
++              <TextInput
++                accessibilityLabel={gt`Confirm password`}
++                className="mx-4 my-2 min-h-12 rounded-lg bg-subtle px-3 text-foreground"
++                placeholder={gt`Confirm password`}
++                value={confirmation}
++                onChangeText={setConfirmation}
++                editable={!busy}
++                secureTextEntry
++                autoCapitalize="none"
++                autoCorrect={false}
++                maxLength={256}
++              />
++            ) : null}
++            <ListActionRow
++              icon="checkmark"
++              label={
++                mode === "import"
++                  ? gt`Restore preview`
++                  : mode === "automatic"
++                    ? gt`Choose folder and back up`
++                    : gt`Export backup`
++              }
++              disabled={!passwordReady}
++              loading={busy}
++              onPress={() =>
++                void run(
++                  async () => {
++                    if (mode === "import" && contents !== null) {
++                      setPreview(await unlockBackup(contents, password));
++                      setPassword("");
++                      setContents(null);
++                      return;
++                    }
++                    if (mode === "automatic") await configureAutomaticBackup(password);
++                    else await exportBackup(password);
++                    reset();
++                  },
++                  mode === "import"
++                    ? gt`The password is incorrect or this backup is damaged or unsupported.`
++                    : gt`Could not create the backup. Check folder access and available space.`,
++                )
++              }
++            />
++            <ListActionRow icon="xmark" label={gt`Cancel`} disabled={busy} onPress={reset} />
++          </SettingsSection>
++        ) : null}
++
++        {preview && catalog ? (
++          <SettingsSection title={gt`Restore preview`}>
++            <Text className="px-4 py-3 text-sm text-foreground-muted">
++              {new Date(preview.createdAt).toLocaleString()}
++            </Text>
++            {(
++              [
++                [
++                  "connections",
++                  gt`Environments (${{ count: environments.length }}) · ${{ routes: catalog.targets.length }} routes · ${{ credentials: catalog.credentials.length }} credentials`,
++                ],
++                ["preferences", gt`App preferences and favorites`],
++                ["drafts", gt`Drafts and attachments (${{ count: draftCount }})`],
++              ] as const
++            ).map(([key, title]) => (
++              <View className="flex-row items-center justify-between gap-3 px-4 py-2" key={key}>
++                <Text className="flex-1 text-foreground">{title}</Text>
++                <Switch
++                  accessibilityLabel={title}
++                  value={selection[key]}
++                  disabled={busy}
++                  onValueChange={(value) =>
++                    setSelection((current) => ({ ...current, [key]: value }))
++                  }
++                />
++              </View>
++            ))}
++            {selection.connections
++              ? environments.map((id) => {
++                  const routes = catalog.targets.filter((route) => route.environmentId === id);
++                  return (
++                    <View key={id} className="gap-1 px-4 py-2">
++                      <Text className="font-semibold text-foreground">
++                        {routes[0]?.label}
++                        {catalog.disabledEnvironmentIds.includes(id) ? gt` · Disabled` : ""}
++                      </Text>
++                      {routes.map((route, index) => {
++                        const profile =
++                          "connectionId" in route
++                            ? catalog.profiles.find(
++                                (candidate) => candidate.connectionId === route.connectionId,
++                              )
++                            : undefined;
++                        const address =
++                          profile?._tag === "BearerConnectionProfile"
++                            ? profile.httpBaseUrl
++                            : route._tag === "RelayConnectionTarget"
++                              ? "T3 Connect"
++                              : route.label;
++                        return (
++                          <Text key={index} className="text-sm text-foreground-muted">
++                            {index + 1}. {address}
++                          </Text>
++                        );
++                      })}
++                    </View>
++                  );
++                })
++              : null}
++            <Text className="px-4 py-3 text-sm text-foreground-muted">
++              <T>
++                Saved environments and existing drafts keep their current data when IDs match.
++                Selected preferences from the backup replace matching settings. After restart, open
++                Environments to check connection status or re-pair a route if needed.
++              </T>
++            </Text>
++            <ListActionRow
++              icon="arrow.clockwise"
++              label={gt`Restore and restart`}
++              disabled={!Object.values(selection).some(Boolean)}
++              loading={busy}
++              onPress={() =>
++                void run(
++                  async () => {
++                    const restore = await prepareRestore(randomUUID(), preview.data, selection);
++                    try {
++                      await pauseForRestore(true);
++                      await flushComposerDrafts();
++                      await stageRestore(restore);
++                      await reloadAppAsync();
++                    } catch (error) {
++                      await cancelStagedRestore().catch(() => {});
++                      await pauseForRestore(false);
++                      throw error;
++                    }
++                  },
++                  gt`Could not start the restore. Existing data was kept.`,
++                )
++              }
++            />
++            <ListActionRow icon="xmark" label={gt`Cancel`} disabled={busy} onPress={reset} />
++          </SettingsSection>
++        ) : null}
++        {feedback ? (
++          <Text className="px-3 text-sm text-foreground" accessibilityRole="alert">
++            {feedback}
++          </Text>
++        ) : null}
++        {result === "failed" ? (
++          <Text className="px-3 text-sm text-foreground" accessibilityRole="alert">
++            <T>The restore failed. Review the backup and try again.</T>
++          </Text>
++        ) : result ? (
++          <SettingsSection title={gt`Restore complete`}>
++            <Text
++              className="px-4 py-3 text-sm text-foreground"
++              accessibilityRole="alert"
++            >{gt`${{ environments: result.environments }} environments, ${{ routes: result.routes }} routes, and ${{ credentials: result.credentials }} credentials added.`}</Text>
++            <SettingsRow
++              icon="desktopcomputer"
++              label={gt`Check environment connections`}
++              target="SettingsEnvironments"
++            />
++          </SettingsSection>
++        ) : null}
++      </ScrollView>
++    </SettingsScreen>
++  );
++}
+--- /dev/null
++++ b/packages/shared/src/backupPassword.ts
+@@ -0,0 +1,5 @@
++import { scrypt } from "@noble/hashes/scrypt";
++
++/** T3 mobile backup v1 uses scrypt with a fresh 16-byte salt for each file. */
++export const deriveBackupKey = (password: Uint8Array, salt: Uint8Array) =>
++  scrypt(password, salt, { N: 2 ** 17, r: 8, p: 1, dkLen: 32 });

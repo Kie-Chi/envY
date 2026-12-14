@@ -1,0 +1,77 @@
+diff --git a/apps/web/src/components/ChatMarkdown.browser.test.tsx b/apps/web/src/components/ChatMarkdown.browser.test.tsx
+--- a/apps/web/src/components/ChatMarkdown.browser.test.tsx
++++ b/apps/web/src/components/ChatMarkdown.browser.test.tsx
+@@ -146,16 +146,7 @@
+   };
+ });
+
+-const settingsOverrides = vi.hoisted(() => ({ mathRenderingEnabled: false }));
+-vi.mock(import("../hooks/useSettings"), async (original) => {
+-  const actual = await original();
+-  type Settings = ReturnType<typeof actual.getClientSettings>;
+-  function useClientSettings<T = Settings>(select?: (settings: Settings) => T): T {
+-    const settings = { ...actual.getClientSettings(), ...settingsOverrides };
+-    return select ? select(settings) : (settings as T);
+-  }
+-  return { ...actual, useClientSettings };
+-});
++import { __setClientSettingsForTests, getClientSettings, persistClientSettingsPatch } from "../hooks/useSettings";
+
+ import ChatMarkdown from "./ChatMarkdown";
+ import {
+@@ -189,7 +180,7 @@
+ function setup() {
+   appearance.value = "light";
+   parsedSources.length = 0;
+-  settingsOverrides.mathRenderingEnabled = false;
++  __setClientSettingsForTests({ ...getClientSettings(), mathRenderingEnabled: false });
+   nativeFileDrag.enabled = false;
+   renderDiagram.mockReset();
+   threadWorktrees.clear();
+@@ -349,6 +340,35 @@
+   expect(parsedSources.filter((source) => source.includes("Finished block"))).toHaveLength(1);
+ });
+
++it("renders display math on the mounted message when the setting changes", async () => {
++  setup();
++  const text = [
++    "$$\n\\mathrm{Rate}\n=\n\\frac{1}{2}\n$$",
++    "$$\n\\mathrm{Ratio}\n=\n\\frac{\\text{分子}}{\\text{分母}}\n$$",
++    "$$\na\n-\nb\n>\\epsilon\n$$",
++  ].join("\n\n");
++  await using screen = await renderText(text, { isStreaming: true });
++  expect(screen.container.querySelectorAll("h1, h2")).toHaveLength(3);
++  const persist = vi.fn(async () => {});
++  await act(() => persistClientSettingsPatch({ mathRenderingEnabled: true }, persist));
++  const check = () => {
++    expect(screen.container.querySelectorAll("h1")).toHaveLength(0);
++    const formulas = screen.container.querySelectorAll('[data-markdown-math="display"] svg');
++    expect(formulas).toHaveLength(3);
++    for (const svg of formulas) {
++      expect(svg.namespaceURI).toBe("http://www.w3.org/2000/svg");
++      expect(svg.querySelector("text, path")).not.toBeNull();
++      expect(svg.getBoundingClientRect().height).toBeGreaterThan(10);
++    }
++  };
++  check();
++  expect(persist).toHaveBeenCalledWith(expect.objectContaining({ mathRenderingEnabled: true }));
++  await screen.rerender(<ChatMarkdown cwd="/tmp/project" text={text} />);
++  check();
++  await act(() => persistClientSettingsPatch({ mathRenderingEnabled: false }, persist));
++  expect(screen.container.querySelectorAll("h1, h2")).toHaveLength(3);
++});
++
+ it("reuses the parse of a remounted message that has stable extensions", async () => {
+   setup();
+   const extensions = { userMessage: true };
+diff --git a/apps/desktop/src/settings/DesktopClientSettings.test.ts b/apps/desktop/src/settings/DesktopClientSettings.test.ts
+--- a/apps/desktop/src/settings/DesktopClientSettings.test.ts
++++ b/apps/desktop/src/settings/DesktopClientSettings.test.ts
+@@ -22,6 +22,7 @@
+   notificationMode: "notifications-and-sound",
+   inAppNotificationsEnabled: true,
+   appearanceContrast: 100,
++  mathRenderingEnabled: true,
+   browserDefaultViewport: { _tag: "preset", width: 1024, height: 600, presetId: "nest-hub" },
+   browserDefaultZoomFactor: 1.25,
+   browserDefaultAppearance: "dark",

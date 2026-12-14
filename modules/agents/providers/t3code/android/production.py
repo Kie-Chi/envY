@@ -172,11 +172,16 @@ def verify(tools, apk, values, extra):
     with zipfile.ZipFile(apk) as archive:
         config = json.loads(archive.read("assets/app.config"))
         updates = config["updates"]
+        in_app = config["android"]["versionCode"] >= 5
+        require(
+            ("android.permission.REQUEST_INSTALL_PACKAGES" in manifest) == in_app,
+            "Unexpected installer permissions.",
+        )
         require(
             updates["enabled"] is True
             and updates["url"] == "https://nas.home.xikai.site:9443/manifest"
             and updates["requestHeaders"] == {"expo-channel-name": "production"}
-            and updates["checkAutomatically"] == "ON_LOAD"
+            and updates["checkAutomatically"] == ("NEVER" if in_app else "ON_LOAD")
             and updates["fallbackToCacheTimeout"] == 0
             and config["runtimeVersion"] == {"policy": "fingerprint"}
             and "expo.modules.updates.CODE_SIGNING_CERTIFICATE" in manifest

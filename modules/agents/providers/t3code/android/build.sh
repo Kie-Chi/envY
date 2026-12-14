@@ -3,13 +3,23 @@ umask 077
 output="$PWD"
 check=false
 variant=preview
+diagnostics=false
+buildNumber=
+releaseNotes=
+upload=false
 while (( $# )); do
   case "$1" in
     --output) output=${2:?Expected directory after --output}; shift 2 ;;
     --variant) variant=${2:?Expected preview or production}; shift 2 ;;
     --check) check=true; shift ;;
+    --diagnostics) diagnostics=true; shift ;;
+    --build-number) buildNumber=${2:?Expected Android version code}; shift 2 ;;
+    --publish-apk) upload=true; releaseNotes=${2:?Expected release notes}; shift 2 ;;
     -h|--help)
-      echo 'Usage: nix run path:.#t3code-android -- [--variant preview|production] [--output DIR] [--check]'
+      echo 'Usage: nix run path:.#t3code-android -- [--variant preview|production] [--output DIR] [--check] [--diagnostics] [--build-number N] [--publish-apk NOTES]'
+      echo 'Production builds default to v5 with diagnostics and in-app APK updates.'
+      echo '--publish-apk builds, verifies, signs and publishes a new Production build on the NAS.'
+      echo '--diagnostics adds local runtime logs and uses a separate native runtime (Production v4).'
       echo 'Build an arm64 APK. Preview (default) coexists with the official app.'
       echo 'Production requires the envY age key for t3code/android/production in secrets/secrets.yaml.'
       echo 'Production conflicts with the official Android app. Test on a separate device.'
@@ -20,15 +30,28 @@ while (( $# )); do
     *) echo "Unexpected argument: $1" >&2; exit 2 ;;
   esac
 done
+if "$upload" && { "$publish" || "$check" || [[ $variant != production || -z ${releaseNotes//[[:space:]]/} ]]; }; then
+  echo 'APK publication requires Production, release notes and a full build.' >&2; exit 2
+fi
 output=$(realpath -m "$output")
 services=${T3CODE_ANDROID_GOOGLE_SERVICES_FILE:-}
 case "$variant" in
   preview)
+    if [[ -n $buildNumber ]]; then echo 'Build number requires Production.' >&2; exit 2; fi
     package=com.t3tools.t3code.preview
     scheme=t3code-preview ;;
   production)
     package=com.t3tools.t3code
-    productionCode=3
+    if "$diagnostics"; then
+      if [[ -n $buildNumber ]]; then echo 'Select either --diagnostics or --build-number.' >&2; exit 2; fi
+      buildNumber=4
+    fi
+    productionCode=${buildNumber:-5}
+    if [[ ! $productionCode =~ ^[1-9][0-9]{0,9}$ ]] || (( productionCode < 3 || productionCode > 2100000000 )); then
+      echo 'Expected build number 3 to 2100000000.' >&2; exit 2
+    fi
+    if (( productionCode >= 4 )); then diagnostics=true; fi
+    if "$upload" && (( productionCode < 5 )); then echo 'Publish v5 or later.' >&2; exit 2; fi
     scheme=t3code
     if [[ -n "$services" ]]; then
       echo 'Unset T3CODE_ANDROID_GOOGLE_SERVICES_FILE. Production uses the pinned APK.' >&2
@@ -66,6 +89,17 @@ if [[ $variant == production && $check == false && $publish == false ]]; then
 fi
 mkdir -p "$cache"
 cache=$(realpath "$cache")
+# Keep the verified OTA baseline for installed v3 clients intact.
+reference="$cache/reference"
+if "$diagnostics"; then
+  reference="$reference/diagnostics"
+  patches+=("$diagnosticsPatch")
+fi
+if [[ $variant == production ]] && (( productionCode >= 5 )); then
+  reference="$cache/reference/v$productionCode"
+  export ENVY_ANDROID_BUILD="$productionCode"
+  patches+=("$installerPatch")
+fi
 work=$(mktemp -d "$cache/build.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 if ! "$check" && ! "$publish"; then
@@ -97,26 +131,42 @@ chmod -R u+rwX .
 for patchFile in "${patches[@]}"; do
   patch -p1 --batch --forward --fuzz=0 --no-backup-if-mismatch < "$patchFile"
 done
+cp "$mapleFont" apps/mobile/assets/fonts/
 cp .env.example .env
 pnpm install --frozen-lockfile --prefer-offline --ignore-scripts \
   --filter=@t3tools/monorepo --filter=@t3tools/mobile... --filter=@t3tools/scripts...
+# Use the locked Expo CLI's browser verifier without changing installed clients' native fingerprints.
+verifier=apps/mobile/src/features/updates/generated
+mkdir -p "$verifier"
+node - "$verifier" <<'JS'
+const path = require('node:path');
+const cli = require.resolve('@expo/cli', { paths: [path.dirname(require.resolve('expo/package.json', { paths: ['apps/mobile'] }))] });
+const forge = require.resolve('node-forge/dist/forge.min.js', { paths: [path.dirname(cli)] });
+require('node:fs').copyFileSync(forge, path.join(process.argv[2], 'forge.js'));
+JS
+openssl x509 -in "$otaDir/signing.pem" -pubkey -noout | jq -Rs . > "$verifier/public-key.json"
 pnpm exec effect-tsgo tsrs --noEmit -p apps/mobile/tsconfig.json
 cd apps/mobile
 if [[ $variant == production ]]; then
   cp "$otaDir/signing.pem" ota-signing.pem
   cp "$otaDir/ca.pem" ota-ca.pem
 fi
-pnpm exec vp test run --project unit app.config.test.ts src/features/updates/app-updates.test.ts src/features/agent-awareness/remoteRegistration.test.ts \
-  src/lib/threadActivity.test.ts src/features/threads/thread-feed-scroll-position.test.ts \
+if "$diagnostics"; then
+  pnpm exec vp test run --project unit src/features/diagnostics
+  pnpm exec vp test run --project unit src/reactCompilerCoverage.test.ts -t 'SettingsDiagnosticsRouteScreen|RenderErrorBoundary'
+fi
+pnpm exec vp test run --project unit app.config.test.ts src/features/updates/ src/features/agent-awareness/remoteRegistration.test.ts \
+  src/lib/threadActivity.test.ts src/lib/layout.test.ts src/features/threads/thread-feed-scroll-position.test.ts \
+  src/lib/markdownDocument.test.ts src/lib/mobileThemeRuntime.test.ts src/lib/storage.test.ts \
   src/features/threads/pending-thread-feed.test.ts src/features/threads/piMobile.test.ts src/features/threads/use-composer-command-menu.test.ts
 pnpm exec vp test run --project unit src/reactCompilerCoverage.test.ts \
-  -t 'PiQueue|ThreadComposer|ThreadDetailScreen|ThreadFeed|thread-work-log|GoalTasksSheet|PiContext|use-composer-command-menu'
+  -t 'ApkUpdateDialog|SettingsAboutRouteScreen|PiQueue|ThreadComposer|ThreadDetailScreen|ThreadFeed|ThreadMarkdownImage|EnrichedMarkdownText|AppearancePreferencesProvider|TextAppearanceSection|thread-work-log|GoalTasksSheet|PiContext|use-composer-command-menu'
 export NODE_ENV=production
 if "$publish"; then
-  python3 -I "$productionHelper" export "$cache/reference" "$work" "$version"
+  python3 -I "$productionHelper" export "$reference" "$work" "$version"
   services="$work/google-services.json"
 elif [[ $variant == production && $check == false ]]; then
-  python3 -I "$productionHelper" "$tools" "$cache/reference" "$work" "$version"
+  python3 -I "$productionHelper" "$tools" "$reference" "$work" "$version"
   services="$work/google-services.json"
 elif [[ -n "$services" ]]; then
   cp "$services" "$work/google-services.json"
@@ -141,6 +191,9 @@ if grep -Fq 'u.expo.dev' "$manifest"; then exit 1; fi
 grep -Fq 'android.permission.POST_NOTIFICATIONS' "$manifest"
 grep -Fq "applicationId '$package'" android/app/build.gradle
 if [[ $variant == production ]]; then
+  if (( productionCode >= 5 )); then
+    grep -Fq 'android.permission.REQUEST_INSTALL_PACKAGES' "$manifest"
+  fi
   grep -Eq "^[[:space:]]*versionCode $productionCode$" android/app/build.gradle
 fi
 if [[ -n "$services" ]]; then

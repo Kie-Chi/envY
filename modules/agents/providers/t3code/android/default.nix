@@ -14,8 +14,8 @@ let
     inherit name;
     runtimeInputs = with pkgs; [
       coreutils findutils diffutils gnugrep gnused gnupatch git jdk17 nodejs_24 pnpm_12 jq openssl
-      curl python3 sops
-    ] ++ lib.optionals ota [ pkgs.openssh pkgs.rsync ];
+      curl python3 sops openssh rsync
+    ];
     text = ''
       otaDir=${./ota}
       publish=${lib.boolToString ota}
@@ -25,6 +25,9 @@ let
         signingSecrets=${../../../../../secrets/secrets.yaml}
         ${builtins.readFile ./signing.sh}
       ''}
+      mapleFont=${pkgs.maple-mono.NF-CN}/share/fonts/truetype/MapleMono-NF-CN-Regular.ttf
+      diagnosticsPatch=${../../../../../files/agents/patches/t3code-mobile-diagnostics.patch}
+      installerPatch=${../../../../../files/agents/patches/t3code-mobile-apk-installer.patch}
       productionHelper=${./production.py}
       src=${package.unwrapped.src}
       version=${lib.escapeShellArg package.version}

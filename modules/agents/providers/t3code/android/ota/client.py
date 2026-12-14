@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import zipfile
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -69,6 +70,53 @@ def sign(manifest, tmp):
     entry = {"manifest": manifest, "signature": base64.b64encode(signature).decode()}
     verify(entry, tmp)
     return entry
+
+
+def from_apk(apk, tools, code, notes, stage):
+    if not 5 <= code <= 2100000000 or not 0 < len(notes.strip()) <= 1000:
+        raise ValueError(
+            "Expected a new Production build and 1-1000 characters of notes"
+        )
+    with apk.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    (stage / "apk").mkdir()
+    path = stage / "apk" / (digest + ".apk")
+    shutil.copyfile(apk, path)
+    certs = run(tools / "apksigner", "verify", "--print-certs", path).decode()
+    if re.findall(r"certificate SHA-256 digest: ([0-9a-f]+)", certs) != [
+        "3b5fa720d238280f53af5a77682a1636720d7b732ee6b449dc35ce7efec095ed"
+    ]:
+        raise ValueError("Unexpected APK signer")
+    info = run(tools / "aapt2", "dump", "badging", path).decode()
+    package = "com.t3tools.t3code"
+    if (
+        f"package: name='{package}' versionCode='{code}'" not in info
+        or "native-code: 'arm64-v8a'" not in info.splitlines()
+        or "application-debuggable" in info
+        or "android.permission.REQUEST_INSTALL_PACKAGES" not in info
+    ):
+        raise ValueError("Invalid Production APK")
+    with zipfile.ZipFile(path) as archive:
+        config = json.loads(archive.read("assets/app.config"))
+        runtime = archive.read("assets/fingerprint").decode()
+    if (
+        config["updates"]["url"] != URL + "/manifest"
+        or config["extra"]["appVariant"] != "production"
+        or config["android"]["versionCode"] != code
+        or f"versionName='{config['version']}'" not in info
+        or not re.fullmatch("[0-9a-f]{40}", runtime)
+    ):
+        raise ValueError("Invalid APK version or OTA configuration")
+    return {
+        "kind": "android-apk",
+        "packageName": package,
+        "versionCode": code,
+        "versionName": config["version"],
+        "runtimeVersion": runtime,
+        "notes": notes.strip(),
+        "size": path.stat().st_size,
+        "sha256": digest,
+    }
 
 
 def from_export(work, stage):
@@ -213,6 +261,13 @@ def main():
         prog="t3code-ota", description="Android Production OTA on nas.home.xikai.site"
     )
     commands = parser.add_subparsers(dest="action", required=True)
+    apk = commands.add_parser(
+        "publish-apk", help="Internal step of t3code-android --publish-apk"
+    )
+    apk.add_argument("apk", type=Path)
+    apk.add_argument("tools", type=Path)
+    apk.add_argument("code", type=int)
+    apk.add_argument("notes")
     commands.add_parser("status", help="Show the latest signed release")
     commands.add_parser("history", help="Show the last 10 signed releases")
     commands.add_parser(
@@ -228,7 +283,38 @@ def main():
         stage.mkdir()
         if args.action == "publish":
             manifest = from_export(args.work, stage)
+        if args.action == "publish-apk":
+            manifest = from_apk(args.apk, args.tools, args.code, args.notes, stage)
         with connection(tmp) as ssh:
+            if args.action in ("publish-apk", "status"):
+                current = json.loads(
+                    run(
+                        *ssh,
+                        HOST,
+                        f"cd {REMOTE} && if test -f data/apk.json; then cat data/apk.json; else echo null; fi",
+                    )
+                )
+                previous = "empty"
+                if current:
+                    verify(current, tmp)
+                    item = current["manifest"]
+                    previous = str(UUID(item["id"]))
+                    print(
+                        "APK",
+                        item["versionName"],
+                        "build",
+                        item["versionCode"],
+                        item["sha256"],
+                    )
+                    if (
+                        args.action == "publish-apk"
+                        and item["versionCode"] >= args.code
+                    ):
+                        raise ValueError("Increase --build-number before publishing")
+                if args.action == "publish-apk":
+                    publish(ssh, sign(manifest, tmp), stage, previous)
+                    print(URL + "/download")
+                    return
             entries = json.loads(
                 run(
                     *ssh,

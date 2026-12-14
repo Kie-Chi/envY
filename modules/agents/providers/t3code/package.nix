@@ -103,7 +103,7 @@ let
       (
         cd apps/desktop
         # Resolve the Electron import through Nix; the tests supply the app API.
-        ELECTRON_OVERRIDE_DIST_PATH=${electron}/bin pnpm exec vp test run --config ../../vite.config.ts src/app/DesktopAppIdentity.test.ts src/app/DesktopEnvironment.test.ts
+        ELECTRON_OVERRIDE_DIST_PATH=${electron}/bin pnpm exec vp test run --config ../../vite.config.ts src/app/DesktopAppIdentity.test.ts src/app/DesktopEnvironment.test.ts src/settings/DesktopClientSettings.test.ts
       )
       runHook postCheck
     '';

@@ -36,14 +36,47 @@ def assets(manifest):
         yield name
 
 
+def latest_apk(data):
+    path = data / "apk.json"
+    return json.loads(path.read_bytes()) if path.is_file() else None
+
+
+def activate_apk(data, stage, entry, head):
+    item = entry["manifest"]
+    code = item["versionCode"]
+    digest = item["sha256"]
+    if (
+        item["packageName"] != "com.t3tools.t3code"
+        or type(code) is not int
+        or not 5 <= code <= 2100000000
+        or (head and code <= head["versionCode"])
+        or not re.fullmatch(r"[a-f0-9]{64}", digest)
+        or not 0 < item["size"] <= 1024**3
+        or not 0 < len(item["notes"].strip()) <= 1000
+    ):
+        raise ValueError("Invalid or non-increasing APK release")
+    name = digest + ".apk"
+    source = stage / "apk" / name
+    with source.open("rb") as stream:
+        if (
+            source.stat().st_size != item["size"]
+            or hashlib.file_digest(stream, "sha256").hexdigest() != digest
+        ):
+            raise ValueError("Corrupt APK")
+    (data / "apk").mkdir(exist_ok=True)
+    source.replace(data / "apk" / name)
+    (stage / "release.json").replace(data / "apk.json")
+
+
 def activate(root, stage, previous):
     data = root / "data"
-    releases = history(data)
-    head = releases[0]["manifest"] if releases else None
-    if (head["id"] if head else "empty") != previous:
-        raise ValueError("Another release was published. Retry against the new state.")
     entry = json.loads((stage / "release.json").read_bytes())
     manifest = entry["manifest"]
+    apk = manifest.get("kind") == "android-apk"
+    releases = [latest_apk(data)] if apk else history(data)
+    head = releases[0]["manifest"] if releases and releases[0] else None
+    if (head["id"] if head else "empty") != previous:
+        raise ValueError("Another release was published. Retry against the new state.")
     if manifest["id"] != stage.name or (
         head and manifest["createdAt"] <= head["createdAt"]
     ):
@@ -63,6 +96,8 @@ def activate(root, stage, previous):
         input=encode(manifest),
         check=True,
     )
+    if apk:
+        return activate_apk(data, stage, entry, head)
     for name in assets(manifest):
         target = data / "assets" / name
         source = target if target.exists() else stage / "assets" / name

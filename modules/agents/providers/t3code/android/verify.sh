@@ -34,7 +34,7 @@ grep -Fxq "native-code: 'arm64-v8a'" manifest-info.txt
 if grep -q 'application-debuggable' manifest-info.txt; then echo 'Unexpected debug build.' >&2; exit 1; fi
 if [[ $variant == production ]]; then
   grep -Fq "package: name='$package' versionCode='$productionCode'" manifest-info.txt
-  python3 -I "$productionHelper" "$tools" "$cache/reference" "$work" "$version" "$work/$name"
+  python3 -I "$productionHelper" "$tools" "$reference" "$work" "$version" "$work/$name"
 fi
 sha256sum "$name" > "$name.sha256"
 mkdir -p "$output"
@@ -42,6 +42,10 @@ install -m 600 "$name" "$name.sha256" "$output/"
 cd "$output"
 sha256sum --check "$name.sha256"
 echo "APK: $output/$name"
+if "$upload"; then
+  HOME="$originalHome" SOPS_AGE_KEY_FILE="$signingAgeKey" python3 -B "$otaDir/client.py" \
+    publish-apk "$output/$name" "$tools" "$productionCode" "$releaseNotes"
+fi
 if [[ $variant == preview ]]; then
   echo "Back up the private signing directory for upgrades: $keys"
 fi

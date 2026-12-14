@@ -13,12 +13,18 @@ in
     ../../../../files/agents/patches/t3code-auth-qr.patch
     ../../../../files/agents/patches/t3code-turn-activity.patch
     ../../../../files/agents/patches/t3code-pi-composer.patch
+    ../../../../files/agents/patches/t3code-desktop-math-tests.patch
   ];
   android = shared ++ [
     ../../../../files/agents/patches/t3code-mobile-goal.patch
     ../../../../files/agents/patches/t3code-mobile-queue.patch
     ../../../../files/agents/patches/t3code-mobile-activity.patch
+    ../../../../files/agents/patches/t3code-mobile-math.patch
+    ../../../../files/agents/patches/t3code-mobile-maple.patch
     ../../../../files/agents/patches/t3code-mobile-context.patch
+    ../../../../files/agents/patches/t3code-mobile-notification.patch
+    ../../../../files/agents/patches/t3code-mobile-backup.patch
     ./android/ota/mobile.patch
+    ../../../../files/agents/patches/t3code-mobile-apk-client.patch
   ];
 }

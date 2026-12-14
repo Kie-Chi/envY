@@ -509,7 +509,8 @@ diff --git a/apps/server/src/cloud/selfUpdate.test.ts b/apps/server/src/cloud/se
 +++ b/apps/server/src/cloud/selfUpdate.test.ts
 @@ -2,6 +2,7 @@
  import { expect, it } from "@effect/vitest";
- import type { ManagedPolicyDocument } from "@t3tools/contracts";
+-import type { ManagedPolicyDocument } from "@t3tools/contracts";
++import type { ManagedPolicyDocument, ServerSelfUpdateError, ServerSelfUpdateResult } from "@t3tools/contracts";
  import * as HostProcess from "@t3tools/shared/HostProcess";
 +import * as ConfigProvider from "effect/ConfigProvider";
  import * as Deferred from "effect/Deferred";
@@ -574,6 +575,39 @@ diff --git a/apps/server/src/cloud/selfUpdate.test.ts b/apps/server/src/cloud/se
    it.effect.each([
      { asset: "checksums", status: 504 },
      { asset: "archive", status: 503 },
+@@ -395,16 +423,18 @@
+     Effect.gen(function* () {
+       const releaseDownload = yield* Deferred.make<void>();
+       const sawDownloading = yield* Deferred.make<void>();
+-      const accepted = yield* Deferred.make<void>();
++      const completed = yield* Deferred.make<ServerSelfUpdateResult, ServerSelfUpdateError>();
+       const { selfUpdate, order } = yield* makeHarness({
+         beforeDownload: Deferred.await(releaseDownload),
+-        requestUpdate: () =>
+-          Effect.sync(() => {
+-            order.push("accept");
+-          }).pipe(Effect.andThen(Deferred.succeed(accepted, undefined)), Effect.as("launcher-id")),
+       });
+-
+-      const consumed = yield* ServerSelfUpdate.updateProgressStream(selfUpdate, {
++      // The detached update still writes the runtime marker after the launcher accepts.
++      const tracked: typeof selfUpdate = {
++        ...selfUpdate,
++        update: (...args) =>
++          selfUpdate.update(...args).pipe(Effect.onExit((exit) => Deferred.done(completed, exit))),
++      };
++
++      const consumed = yield* ServerSelfUpdate.updateProgressStream(tracked, {
+         targetVersion: "1.1.0",
+       }).pipe(
+         Stream.tap((event) =>
+@@ -425,5 +455,5 @@
+       yield* Deferred.succeed(releaseDownload, undefined);
+-      yield* Deferred.await(accepted);
++      expect((yield* Deferred.await(completed)).updateId).toBe("launcher-id");
+       expect(order).toEqual(["download", "extract", "preflight", "accept"]);
+       expect((yield* selfUpdate.update({ targetVersion: "1.1.0" }).pipe(Effect.flip)).reason).toBe(
+         "A server update is already in progress.",
 diff --git a/apps/server/src/cloud/selfUpdate.ts b/apps/server/src/cloud/selfUpdate.ts
 --- a/apps/server/src/cloud/selfUpdate.ts
 +++ b/apps/server/src/cloud/selfUpdate.ts

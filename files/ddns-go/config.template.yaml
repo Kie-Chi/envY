@@ -1,0 +1,80 @@
+# Seeded once by envY when ~/.ddns_go_config.yaml does not exist.
+# Everything below is only a starting point and stays application-owned:
+# fill in dnsconf domains, the DNS provider credentials, the web UI login and
+# the webhook URL at http://localhost:9876.
+# envY never rewrites this file again, except for the enforced
+# 'notallowwanaccess' key, which is re-applied on every activation.
+dnsconf:
+  - name: ""
+    ipv4:
+      enable: false
+      gettype: netInterface
+      url: https://api.ipify.org, https://ddns.oray.com/checkip, https://ip.3322.net, https://4.ipw.cn, https://v4.yinghualuo.cn/bejson
+      netinterface: ""
+      cmd: ""
+      domains: []
+    ipv6:
+      enable: false
+      gettype: netInterface
+      url: https://api64.ipify.org, https://speed.neu6.edu.cn/getIP.php, https://v6.ident.me, https://6.ipw.cn, https://v6.yinghualuo.cn/bejson
+      netinterface: ""
+      cmd: ""
+      ipv6reg: ""
+      domains: []
+user:
+  username: ""
+  password: ""
+webhook:
+  webhookurl: ""
+  webhookrequestbody: |-
+    {
+        "msg_type": "post",
+        "content": {
+            "post": {
+                "zh_cn": {
+                    "title": "Router的公网IP变了",
+                    "content": [
+                        [
+                            {
+                                "tag": "text",
+                                "text": "IPv4地址：#{ipv4Addr}"
+                            }
+                        ],
+                        [
+                            {
+                                "tag": "text",
+                                "text": "IPv4域名更新结果：#{ipv4Result}"
+                            }
+                        ],
+                        [
+                            {
+                                "tag": "text",
+                                "text": "IPv4域名：#{ipv4Domains}"
+                            }
+                        ],
+                        [
+                            {
+                                "tag": "text",
+                                "text": "IPv6地址：#{ipv6Addr}"
+                            }
+                        ],
+                        [
+                            {
+                                "tag": "text",
+                                "text": "IPv6域名更新结果：#{ipv6Result}"
+                            }
+                        ],
+                        [
+                            {
+                                "tag": "text",
+                                "text": "IPv6域名：#{ipv6Domains}"
+                            }
+                        ]
+                    ]
+                }
+            }
+        }
+    }
+  webhookheaders: ""
+notallowwanaccess: true
+lang: en

@@ -14,7 +14,20 @@ from envy.schemas.common.config import valid_thinking_level_map
 MODEL_LIMIT_FIELDS = ("contextWindow", "maxTokens")
 MODEL_FIELDS = ("endpoint", "credential", "api", "model", "thinkingLevelMap") + MODEL_LIMIT_FIELDS
 MODEL_DEFAULT_FIELDS = MODEL_LIMIT_FIELDS + ("thinkingLevelMap",)
-API_CHOICES = ("openai-completions", "openai-responses", "anthropic-messages")
+GEMINI_PROTOCOL = "gemini-compatible"
+GEMINI_API = "google-generative-ai"
+ENDPOINT_PROTOCOLS = ("openai-compatible", "anthropic-compatible", GEMINI_PROTOCOL, "native")
+API_CHOICES = ("openai-completions", "openai-responses", "anthropic-messages", GEMINI_API)
+
+
+def gemini_config_error(adapter: Any, protocol: Any, api: Any) -> tuple[str, str, str] | None:
+    if (protocol == GEMINI_PROTOCOL or api == GEMINI_API) and adapter != "pi":
+        return "endpoint", "Gemini requires the pi adapter", "Select the pi adapter or a different endpoint."
+    if protocol == GEMINI_PROTOCOL and api is not None and api != GEMINI_API:
+        return "api", f"{GEMINI_PROTOCOL} endpoints require {GEMINI_API}", f"Clear the API override or set it to {GEMINI_API}."
+    if protocol != GEMINI_PROTOCOL and api == GEMINI_API:
+        return "api", f"{GEMINI_API} requires a {GEMINI_PROTOCOL} endpoint", "Select a Gemini endpoint or clear the API override."
+    return None
 
 
 def profile_fields(profile: dict[str, Any]) -> dict[str, Any]:
@@ -103,6 +116,8 @@ def model_bindings(
             "protocol": values.get(prefix + "protocol", "openai-compatible"),
         }
         credential = selection["credential"]
+        protocol = endpoint["protocol"]
+        is_gemini = protocol == GEMINI_PROTOCOL
         if multi:
             if not selection["model"]:
                 fail("model", ErrorCode.MISSING_REQUIRED, "model is not set", f"Set {origins['model']} to the intended model ID.")
@@ -114,6 +129,10 @@ def model_bindings(
                      f"Declare {prefix}baseUrl first, or correct the reference at {origins['endpoint']}.")
             if not endpoint["baseUrl"]:
                 fail("endpoint", ErrorCode.MISSING_REQUIRED, f"endpoint {endpoint_name!r} baseUrl is not set", f"Set {prefix}baseUrl to the endpoint URL.")
+        gemini_error = gemini_config_error(agent.get("adapter", "pi"), protocol, selection["api"])
+        if gemini_error:
+            field, message, hint = gemini_error
+            fail(field, ErrorCode.INVALID_VALUE, message, hint)
         if credential is not None:
             credential_prefix = f"envy.llm.credentials.{credential}."
             if not any(key.startswith(credential_prefix) for key in values):
@@ -122,19 +141,22 @@ def model_bindings(
             if not values.get(credential_prefix + "secretPath"):
                 fail("credential", ErrorCode.MISSING_REQUIRED, f"credential {credential!r} secretPath is not set",
                      f"Set {credential_prefix}secretPath to the encrypted YAML path; the key value belongs in sops, not Nix.")
-        api = selection["api"] or ("anthropic-messages" if endpoint["protocol"] == "anthropic-compatible" else default_api)
+        api = selection["api"] or {
+            GEMINI_PROTOCOL: GEMINI_API, "anthropic-compatible": "anthropic-messages",
+        }.get(protocol, default_api)
         selection = selection | {"api": api}
         identity = hashlib.sha256(json.dumps(
             [endpoint_name, api, credential], ensure_ascii=False, separators=(",", ":")
         ).encode()).hexdigest()[:16]
         provider = f"envy-pi-{identity}" if multi else "envy-pi"
-        variable = f"ENVY_PI_KEY_{identity.upper()}" if multi else (
+        isolated_key = multi or is_gemini
+        variable = f"ENVY_PI_KEY_{identity.upper()}" if isolated_key else (
             "ANTHROPIC_API_KEY" if api == "anthropic-messages" else "OPENAI_API_KEY"
         )
         binding = {
             "selection": selection, "endpoint": endpoint, "api": api,
-            "provider": provider, "keyVariable": variable,
-            "apiKey": "envy-no-key" if multi and credential is None else f"${variable}",
+            "provider": provider, "keyVariable": variable, "isolatedKey": isolated_key,
+            "apiKey": "envy-no-key" if isolated_key and credential is None else f"${variable}",
         }
         duplicate = next((index for index, entry in enumerate(bindings) if entry["provider"] == provider
                           and entry["selection"]["model"] == selection["model"]), None)

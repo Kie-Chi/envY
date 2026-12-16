@@ -112,7 +112,7 @@
    [WS_METHODS.threadHandoffStart]: "threadHandoff",
 --- a/apps/server/src/orchestration-v2/ProjectionStore.test.ts
 +++ b/apps/server/src/orchestration-v2/ProjectionStore.test.ts
-@@ -3607,6 +3607,24 @@
+@@ -3607,6 +3607,24 @@ it.effect("SQL shells read a subagent family and a worktree's threads", () =>
        payload: { ...payloadOf({ name: "root", worktreePath }), deletedAt: now },
      });
      assert.sameMembers([...(yield* family(id("root")))], [id("child"), id("grandchild")]);
@@ -137,13 +137,18 @@
    }).pipe(Effect.provide(layerTest)),
  );
  
-@@ -8618,6 +8636,66 @@
+@@ -8618,6 +8636,71 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
          (candidate) => candidate.id === threadId,
        );
        assert.deepEqual(shell?.updatedAt, runOccurredAt);
-+      const progress = projectionStore
-+        .getAgentAwarenessSnapshot(threadId)
-+        .pipe(Effect.map((snapshot) => snapshot.threads[0]?.progressSince));
++      const progress = Effect.gen(function* () {
++        const relay = (yield* projectionStore.getAgentAwarenessSnapshot(threadId)).threads[0]?.progressSince;
++        const delta = yield* projectionStore.getThreadShell(threadId);
++        const snapshot = yield* projectionStore.getShellSnapshot();
++        assert.equal(delta?.progressSince, relay);
++        assert.equal(snapshot.threads.find((thread) => thread.id === threadId)?.progressSince, relay);
++        return relay;
++      });
 +      assert.equal(yield* progress, runOccurredAt.epochMilliseconds);
 +      const tick = DateTime.add(runOccurredAt, { minutes: 4 });
 +      const command = {
@@ -206,12 +211,21 @@
  
 --- a/apps/server/src/orchestration-v2/ProjectionStore.ts
 +++ b/apps/server/src/orchestration-v2/ProjectionStore.ts
-@@ -1,3 +1,4 @@
-+import { progressItemTypes, turnProgressSince } from "@t3tools/shared/turnProgress";
+@@ -1,7 +1,12 @@
++import { progressItemTypes } from "@t3tools/shared/turnProgress";
  import type { ProjectThreadAwarenessV2Input } from "@t3tools/shared/agentAwareness";
  import { applyOrchestrationV2ThreadVisit, pendingGuestMessageCount } from "@t3tools/contracts";
  import { applyThreadPullRequestLinkUpdate } from "../sourceControl/threadPullRequests.ts";
-@@ -1293,9 +1294,14 @@
+-import { projectTurnItemForWire } from "./WireProjection.ts";
++import {
++  projectProgressSinceForWire,
++  projectTurnItemForWire,
++  type ShellProgressRow,
++} from "./WireProjection.ts";
+ import * as Digest from "effect/crypto/Digest";
+ import * as Stream from "effect/Stream";
+ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+@@ -1293,9 +1298,14 @@ export type AgentAwarenessThread = ProjectThreadAwarenessV2Input["thread"] &
      | "activeRunId"
      | "latestRunId"
      | "hasActionableProposedPlan"
@@ -227,7 +241,7 @@
    readonly fork_run_ids_json: string | null;
    readonly thread_id: string;
    readonly payload_json: string;
-@@ -1908,6 +1914,13 @@
+@@ -1908,6 +1918,13 @@ const waitsOnUser = (
  const linkCardStillAsks = (item: OrchestrationV2TurnItem, movedOnAt: DateTime.Utc | null) =>
    movedOnAt === null || !DateTime.isGreaterThan(movedOnAt, item.startedAt ?? item.updatedAt);
  
@@ -241,7 +255,7 @@
  export function threadShellFromProjection(
    projection: OrchestrationV2ThreadProjection,
  ): OrchestrationV2ThreadShell {
-@@ -2035,6 +2048,8 @@
+@@ -2035,6 +2052,8 @@ export function threadShellFromProjection(
        ? {}
        : { workflowRun: projection.thread.workflowRun }),
      ...(projection.thread.handoff === undefined ? {} : { handoff: projection.thread.handoff }),
@@ -250,7 +264,7 @@
      latestRunId: latestRun?.id ?? null,
      latestRunRequestedAt: latestRun?.requestedAt ?? null,
      latestRunStartedAt: latestRun?.startedAt ?? null,
-@@ -2182,6 +2197,7 @@
+@@ -2182,6 +2201,7 @@ function isActivityRunForShell(
  }
  
  type ShellThreadState = {
@@ -258,7 +272,15 @@
    readonly thread: OrchestrationV2ThreadProjection["thread"];
    readonly latestRunId: RunId | null;
    readonly latestRunStatus: OrchestrationV2ShellThreadStatus;
-@@ -2363,6 +2379,7 @@
+@@ -2323,6 +2343,7 @@ function visibleItemCountForShell(input: {
+ function shellFromState(input: {
+   readonly state: ShellThreadState;
+   readonly visibleItemCount: number;
++  readonly progressSince: number | null;
+ }): OrchestrationV2ThreadShell {
+   return {
+     createdBy: input.state.thread.createdBy,
+@@ -2363,6 +2384,7 @@ function shellFromState(input: {
        ? {}
        : { workflowRun: input.state.thread.workflowRun }),
      ...(input.state.thread.handoff === undefined ? {} : { handoff: input.state.thread.handoff }),
@@ -266,7 +288,15 @@
      latestRunId: input.state.latestRunId,
      latestRunRequestedAt: input.state.latestRunRequestedAt,
      latestRunStartedAt: input.state.latestRunStartedAt,
-@@ -8979,6 +8996,14 @@
+@@ -2370,6 +2392,7 @@ function shellFromState(input: {
+     latestRunStopRequested: input.state.latestRunStopRequested,
+     latestRunBackgroundWake: input.state.latestRunBackgroundWake,
+     activeRunId: input.state.activeRunId,
++    progressSince: input.progressSince,
+     blockedOnThreadWait: input.state.blockedOnThreadWait,
+     activityRunStatus: input.state.activityRunStatus,
+     activityRunStartedAt: input.state.activityRunStartedAt,
+@@ -8979,6 +9002,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                  ELSE NULL
                END AS forked_from_run_source_thread_id,
                json_extract(t.payload_json, '$.worktreePath') AS worktree_path,
@@ -281,7 +311,53 @@
                presented.run_id AS latest_run_id,
                presented.status AS latest_run_status,
                presented.requested_at AS latest_run_requested_at,
-@@ -9871,6 +9896,7 @@
+@@ -9305,6 +9336,45 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
+             WHERE thread_id IN (SELECT value FROM json_each(${encodeIdList(threadIds)}))
+           `;
+
++    const selectShellProgressRows = (threadRows: readonly ShellThreadRow[]) => {
++      const ids = threadRows.flatMap((row) =>
++        row.active_run_status === "running" &&
++        row.active_run_id !== null &&
++        row.latest_run_id === row.active_run_id
++          ? [row.active_run_id]
++          : [],
++      );
++      if (ids.length === 0) {
++        return Effect.succeed([] as readonly (ShellProgressRow & { readonly run_id: string })[]);
++      }
++      return sql<ShellProgressRow & { readonly run_id: string }>`
++        SELECT r.run_id, json_extract(r.payload_json, '$.startedAt') AS started,
++          (SELECT MAX(i.updated_at) FROM orchestration_v2_projection_turn_items i
++            INDEXED BY orchestration_v2_projection_turn_items_thread_run_idx
++            WHERE i.thread_id = r.thread_id AND i.run_id = r.run_id
++              AND i.type IN ${sql.in(progressItemTypes)}
++              AND json_extract(i.payload_json, '$.toolNonExecutionKind') IS NULL
++              AND (i.type <> 'command_execution' OR json_extract(i.payload_json, '$.monitor') IS NOT 1)
++              AND (i.type NOT IN ('reasoning','assistant_message') OR
++                length(trim(json_extract(i.payload_json, '$.text'))) > 0 OR
++                json_extract(i.payload_json, '$.textOmitted') = 1 OR
++                json_array_length(i.payload_json, '$.attachments') > 0)
++          ) AS last_update,
++          (SELECT p.status FROM orchestration_v2_projection_provider_turns p
++            WHERE p.run_attempt_id = json_extract(r.payload_json, '$.activeAttemptId')
++            ORDER BY p.ordinal DESC LIMIT 1) AS turn,
++          (SELECT s.status NOT IN ('ready','running','waiting') OR
++            (json_extract(s.payload_json, '$.startupPhase') IS NOT NULL AND
++              COALESCE(json_extract(s.payload_json, '$.startupPhaseThreadId'), r.thread_id) = r.thread_id)
++            FROM orchestration_v2_projection_provider_session_bindings b
++            CROSS JOIN orchestration_v2_projection_provider_sessions s
++            ON s.provider_session_id = b.provider_session_id
++            WHERE b.thread_id = r.thread_id AND s.provider_instance_id = r.provider_instance_id
++            ORDER BY s.updated_at DESC, s.provider_session_id DESC LIMIT 1) AS launching
++        FROM orchestration_v2_projection_runs r WHERE r.run_id IN (SELECT value FROM json_each(${encodeIdList(ids)}))
++      `;
++    };
++
+     const selectShellPendingTurnItemRows = (
+       threadIds?: ReadonlyArray<ThreadId>,
+       activeRunIds: ReadonlyArray<string> = [],
+@@ -9871,6 +9941,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
          ];
          return {
            thread,
@@ -289,89 +365,97 @@
            latestRunId,
            latestRunStatus,
            latestRunRequestedAt,
-@@ -10101,7 +10127,7 @@
+@@ -9975,6 +10046,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
+         sequenceRows,
+         providerThreadRows,
+         pendingTurnItemRows,
++        progressRows,
+       ] = yield* Effect.all([
+         readForThreadIds(selectShellRunRows, forkSourceIds),
+         readForThreadIds(selectShellRunItemCounts, forkSourceIds),
+@@ -9996,6 +10068,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
+             ),
+           ),
+         ),
++        selectShellProgressRows(targetThreadRows),
+       ]);
+       return {
+         targetThreadIds,
+@@ -10006,6 +10079,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
+         sequenceRows,
+         providerThreadRows,
+         pendingTurnItemRows,
++        progressRows,
+       };
+     });
+
+@@ -10018,6 +10092,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
+       sequenceRows,
+       providerThreadRows,
+       pendingTurnItemRows,
++      progressRows,
+     }: Effect.Success<ReturnType<typeof readShellSnapshotRows>>) {
+       const { runsByThreadId, itemCountsByThreadId } = runMapsByThreadId({
+         runRows,
+@@ -10038,11 +10113,17 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
+       );
+       const statesByThreadId = new Map(states.map((state) => [state.thread.id, state]));
+
++      const progressByRun = new Map(progressRows.map((row) => [row.run_id, row]));
+       const shells = states
+         .filter((state) => targetThreadIds.has(state.thread.id))
+         .map((state) =>
+           shellFromState({
+             state,
++            progressSince: projectProgressSinceForWire(
++              state.activeRunId,
++              state.activeRunId === null ? undefined : progressByRun.get(state.activeRunId),
++              pendingTurnItemsByThreadId.get(state.thread.id) ?? [],
++            ),
+             visibleItemCount: visibleItemCountForShell({
+               threadId: state.thread.id,
+               statesByThreadId,
+@@ -10101,7 +10182,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
  
      const getAgentAwarenessSnapshot = Effect.fn("ProjectionStore.getAgentAwarenessSnapshot")(
        function* (threadId?: ThreadId) {
 -        const { threadRows, providerThreadRows, pendingTurnItemRows, sequenceRows } =
-+        const { threadRows, providerThreadRows, pendingTurnItemRows, sequenceRows, progress } =
++        const { threadRows, providerThreadRows, pendingTurnItemRows, sequenceRows, progressRows } =
            yield* sql.withTransaction(
              Effect.gen(function* () {
                const threadRows = yield* selectShellThreadRows(
-@@ -10126,7 +10152,51 @@
+@@ -10126,7 +10207,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                SELECT MAX(sequence) AS snapshot_sequence FROM orchestration_events
                WHERE application_event_version = 2 AND aggregate_kind = 'thread'
              `;
 -              return { threadRows, providerThreadRows, pendingTurnItemRows, sequenceRows };
-+              // Only the targeted relay read needs a deadline. Keep the catch-up
-+              // scan independent of history and never load transcripts for the timer.
-+              const row = threadRows[0];
-+              const progress =
-+                threadId !== undefined &&
-+                row?.active_run_status === "running" &&
-+                row.latest_run_id === row.active_run_id &&
-+                row.active_run_id !== null
-+                  ? (yield* sql<{
-+                      started: string | null;
-+                      last_update: string | null;
-+                      turn: string | null;
-+                      launching: number | null;
-+                    }>`SELECT json_extract(r.payload_json, '$.startedAt') AS started,
-+                      (SELECT MAX(i.updated_at) FROM orchestration_v2_projection_turn_items i
-+                        INDEXED BY orchestration_v2_projection_turn_items_thread_run_idx
-+                        WHERE i.thread_id = r.thread_id AND i.run_id = r.run_id
-+                          AND i.type IN ${sql.in(progressItemTypes)}
-+                          AND json_extract(i.payload_json, '$.toolNonExecutionKind') IS NULL
-+                          AND (i.type <> 'command_execution' OR json_extract(i.payload_json, '$.monitor') IS NOT 1)
-+                          AND (i.type NOT IN ('reasoning','assistant_message') OR
-+                            length(trim(json_extract(i.payload_json, '$.text'))) > 0 OR
-+                            json_extract(i.payload_json, '$.textOmitted') = 1 OR
-+                            json_array_length(i.payload_json, '$.attachments') > 0)
-+                      ) AS last_update,
-+                      (SELECT p.status FROM orchestration_v2_projection_provider_turns p
-+                        WHERE p.run_attempt_id = json_extract(r.payload_json, '$.activeAttemptId')
-+                        ORDER BY p.ordinal DESC LIMIT 1) AS turn,
-+                      (SELECT s.status NOT IN ('ready','running','waiting') OR
-+                        (json_extract(s.payload_json, '$.startupPhase') IS NOT NULL AND
-+                          COALESCE(json_extract(s.payload_json, '$.startupPhaseThreadId'), r.thread_id) = r.thread_id)
-+                        FROM orchestration_v2_projection_provider_session_bindings b
-+                        CROSS JOIN orchestration_v2_projection_provider_sessions s
-+                        ON s.provider_session_id = b.provider_session_id
-+                        WHERE b.thread_id = r.thread_id AND s.provider_instance_id = r.provider_instance_id
-+                        ORDER BY s.updated_at DESC, s.provider_session_id DESC LIMIT 1) AS launching
-+                    FROM orchestration_v2_projection_runs r WHERE r.run_id = ${row.active_run_id}`)[0]
-+                  : undefined;
++              // Relay catch-up does not need deadlines, only the targeted read does.
++              const progressRows =
++                threadId === undefined ? [] : yield* selectShellProgressRows(threadRows);
 +              return {
 +                threadRows,
 +                providerThreadRows,
 +                pendingTurnItemRows,
 +                sequenceRows,
-+                progress,
++                progressRows,
 +              };
              }),
            );
          const { providerThreadsByThreadId, pendingTurnItemsByThreadId } =
-@@ -10150,6 +10220,19 @@
+@@ -10150,6 +10240,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                snoozedAt: state.thread.snoozedAt ?? null,
                pendingGuestMessageCount: pendingGuestMessageCount(state.thread.guestShare),
                activeRunId: state.activeRunId,
 +              blockedOnThreadWait: state.blockedOnThreadWait,
-+              progressSince:
-+                state.activeRunId &&
-+                progress?.started &&
-+                (progress.turn === null || progress.turn === "running") &&
-+                (!progress.launching || progress.last_update !== null)
-+                  ? turnProgressSince(
-+                      state.activeRunId,
-+                      Date.parse(progress.started),
-+                      pendingTurnItemsByThreadId.get(state.thread.id) ?? [],
-+                      progress.last_update ? Date.parse(progress.last_update) : undefined,
-+                    )
-+                  : null,
++              progressSince: projectProgressSinceForWire(
++                state.activeRunId,
++                progressRows[0],
++                pendingTurnItemsByThreadId.get(state.thread.id) ?? [],
++              ),
                latestRunId: state.latestRunId,
                hasActionableProposedPlan: state.hasActionableProposedPlan,
                title: state.thread.title,
-@@ -10163,6 +10246,7 @@
+@@ -10163,6 +10259,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                status: state.latestRunStatus,
                activityRunStatus: state.activityRunStatus,
                latestRunCompletedAt: state.latestRunCompletedAt,
@@ -379,9 +463,39 @@
                latestRunStopRequested: state.latestRunStopRequested,
                latestRunBackgroundWake: state.latestRunBackgroundWake,
                pendingRuntimeRequest: state.pendingRuntimeRequest,
+@@ -10518,6 +10615,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
+               shellItemCountRows,
+               providerThreadRows,
+               pendingTurnItemRows,
++              progressRows,
+             ] = yield* Effect.all([
+               forkSourceIds.length === 0
+                 ? Effect.succeed([] as ReadonlyArray<ShellRunRow>)
+@@ -10535,6 +10633,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
+                     : [],
+                 ),
+               ),
++              selectShellProgressRows([...rowsByThreadId.values()].filter(
++                (row) => row.thread_id === threadId,
++              )),
+             ]);
+             const { runsByThreadId, itemCountsByThreadId } = runMapsByThreadId({
+               runRows,
+@@ -10561,6 +10662,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
+             }
+             return shellFromState({
+               state,
++              progressSince: projectProgressSinceForWire(
++                state.activeRunId,
++                progressRows[0],
++                pendingTurnItemsByThreadId.get(threadId) ?? [],
++              ),
+               visibleItemCount: visibleItemCountForShell({ threadId, statesByThreadId }),
+             });
+           }),
 --- a/apps/server/src/orchestration-v2/WireProjection.test.ts
 +++ b/apps/server/src/orchestration-v2/WireProjection.test.ts
-@@ -11,6 +11,7 @@
+@@ -11,6 +11,7 @@ import {
    ProjectId,
    ProviderDriverKind,
    ProviderInstanceId,
@@ -389,7 +503,7 @@
    ThreadId,
    TurnItemId,
    type OrchestrationV2DomainEvent,
-@@ -24,12 +25,14 @@
+@@ -24,12 +25,15 @@ import { describe, expect, it } from "@effect/vitest";
  import * as DateTime from "effect/DateTime";
  import * as Schema from "effect/Schema";
  
@@ -397,6 +511,7 @@
  import { coalesceLiveUpdatedEvents } from "./ThreadLiveEventCoalescer.ts";
  import {
    makeLiveBodyDeduper,
++  projectProgressSinceForWire,
    projectTurnItemForWire,
    projectTurnItemForDetail,
    projectDomainEventForWire,
@@ -404,7 +519,25 @@
    projectStoredEventForWire,
  } from "./WireProjection.ts";
  import { threadShellFromProjection } from "./ProjectionStore.ts";
-@@ -347,6 +350,91 @@
+@@ -60,6 +64,17 @@ const base = {
+ };
+
+ describe("orchestration V2 wire projection", () => {
++  it("projects meaningful progress and suppresses a timer during provider startup", () => {
++    const runId = RunId.make("run:progress");
++    const started = "2026-08-13T00:00:00.000Z";
++    const last_update = "2026-08-13T00:01:00.000Z";
++    const progress = { started, last_update: null, turn: "running", launching: 1 };
++    expect(projectProgressSinceForWire(runId, progress, [])).toBeNull();
++    expect(projectProgressSinceForWire(runId, { ...progress, last_update }, [])).toBe(Date.parse(last_update));
++    expect(projectProgressSinceForWire(runId, { ...progress, last_update, turn: "waiting" }, [])).toBeNull();
++    expect(projectProgressSinceForWire(runId, { ...progress, launching: 0 }, [])).toBe(Date.parse(started));
++  });
++
+   it("keeps copied handoff transcripts out of activity items and live events", () => {
+     const item = {
+       ...base,
+@@ -347,6 +362,91 @@ describe("orchestration V2 wire projection", () => {
      expect(toolOutputImages(output)).toHaveLength(MAX_TOOL_OUTPUT_IMAGES);
    });
  
@@ -498,7 +631,15 @@
        ...base,
 --- a/apps/server/src/orchestration-v2/WireProjection.ts
 +++ b/apps/server/src/orchestration-v2/WireProjection.ts
-@@ -18,6 +18,7 @@
+@@ -10,6 +10,7 @@ import type {
+   OrchestrationV2ThreadProjection,
+   OrchestrationV2ThreadStreamItem,
+   OrchestrationV2TurnItem,
++  RunId,
+ } from "@t3tools/contracts";
+ import {
+   dedupeSubagentBodies,
+@@ -18,11 +19,41 @@ import {
  import { MCP_APP_OUTPUT_KEY, readMcpAppReference } from "@t3tools/shared/mcpApp";
  import {
    commandIndicatesFailure,
@@ -506,7 +647,41 @@
    compactDynamicToolOutput,
    omitToolOutputImageData,
    toolOutputImages,
-@@ -174,8 +175,10 @@
+ } from "@t3tools/shared/toolOutput";
+
++import { turnProgressSince } from "@t3tools/shared/turnProgress";
++
++export interface ShellProgressRow {
++  readonly started: string | null;
++  readonly last_update: string | null;
++  readonly turn: string | null;
++  readonly launching: number | null;
++}
++
++/** Use the same evidence for shell clients and the relay without loading the transcript. */
++export function projectProgressSinceForWire(
++  activeRunId: RunId | null,
++  progress: ShellProgressRow | undefined,
++  pendingItems: readonly OrchestrationV2TurnItem[],
++): number | null {
++  if (
++    activeRunId === null ||
++    !progress?.started ||
++    (progress.turn !== null && progress.turn !== "running") ||
++    (progress.launching && progress.last_update === null)
++  ) return null;
++  return turnProgressSince(
++    activeRunId,
++    Date.parse(progress.started),
++    pendingItems,
++    progress.last_update ? Date.parse(progress.last_update) : undefined,
++  );
++}
++
+ // A checkpoint over vendored or generated trees can list 15k+ files; the card needs a prefix.
+ const MAX_WIRE_CHECKPOINT_FILES = 200;
+ const MAX_DETAIL_STRING_BYTES = 32_768;
+@@ -174,8 +205,10 @@ export function projectTurnItemForWire(item: OrchestrationV2TurnItem): Orchestra
        // A successful search can print "ENOENT" or "exit code 2", so output text
        // decides only when the provider reported no exit code.
        const failed = commandIndicatesFailure(item);
@@ -2574,7 +2749,7 @@
                // Handler-context reporters see only request defects, not server-wide defects.
 --- /dev/null
 +++ b/apps/web/src/ProgressPanel.browser.test.tsx
-@@ -0,0 +1,509 @@
+@@ -0,0 +1,513 @@
 +import { expect, it, vi } from "vite-plus/test";
 +import { RunId, ThreadId, type ProgressRequest, type ProgressResponse } from "@t3tools/contracts";
 +import { act, fakeTimers, render } from "../test/render";
@@ -2743,7 +2918,7 @@
 +  expect(screen.container.textContent).not.toContain("Catch up");
 +});
 +
-+it("checks live text on the Working clock and alerts once per idle interval", async () => {
++it("checks live text on the Working clock without a duplicate desktop toast", async () => {
 +  const runId = RunId.make("silent");
 +  const created = DateTime.makeUnsafe(1000);
 +  const thread = makeThreadFixture({
@@ -2781,15 +2956,18 @@
 +      openDiff={vi.fn()}
 +    />
 +  );
++  client.request.mockReset().mockResolvedValue({
++    _tag: "Success",
++    value: { accepted: true, incoming: [], messageId: null },
++  });
 +  client.notify.mockClear();
 +  client.now = 301000;
 +  client.live = [];
 +  await using screen = await render(panel(false), { router: false });
++  expect(screen.container.textContent).not.toContain("No output");
++  await screen.rerender(panel());
++  expect(screen.container.textContent).toContain("No output for 5m");
 +  expect(client.notify).not.toHaveBeenCalled();
-+  await screen.rerender(panel());
-+  expect(client.notify).toHaveBeenCalledExactlyOnceWith("No output for 5m · still running");
-+  await screen.rerender(panel());
-+  expect(client.notify).toHaveBeenCalledTimes(1);
 +  client.live = [
 +    {
 +      runId,
@@ -2804,7 +2982,8 @@
 +  expect(screen.container.textContent).not.toContain("No output");
 +  client.now++;
 +  await screen.rerender(panel());
-+  expect(client.notify).toHaveBeenCalledTimes(2);
++  expect(screen.container.textContent).toContain("No output for 5m");
++  expect(client.notify).not.toHaveBeenCalled();
 +});
 +
 +it("uses native Changes counts and opens the selected file in the checkpoint", async () => {
@@ -4054,22 +4233,135 @@
    app.openThread("one", "thread");
 --- a/apps/web/src/components/ThreadNotificationCoordinator.logic.test.ts
 +++ b/apps/web/src/components/ThreadNotificationCoordinator.logic.test.ts
-@@ -1,7 +1,12 @@
-+import { EnvironmentId, RuntimeRequestId, ThreadId } from "@t3tools/contracts";
+@@ -1,7 +1,22 @@
++import {
++  defaultProgressPreferences,
++  EnvironmentId,
++  RunId,
++  RuntimeRequestId,
++  ThreadId,
++  type OrchestrationV2ThreadShell,
++  type ProgressPreferences,
++} from "@t3tools/contracts";
 +import { makeThreadFixture } from "../test-fixtures";
  import { describe, expect, it, vi } from "vite-plus/test";
  
  import {
++  createNoOutputNotificationGate,
    createThreadNotificationGate,
++  noOutputInterval,
 +  notificationState,
 +  completionNotification,
 +  completionSeen,
    isSnoozedForNotification,
    RELEASED_COMPLETION_GRACE_MS,
    type ThreadNotificationObservation,
-@@ -46,6 +51,153 @@
+@@ -45,7 +60,256 @@ function harness() {
+   return { gate, notify, observe };
  }
  
++const idleEnvironment = EnvironmentId.make("local");
++const idleStart = Date.parse("2026-02-01T12:00:00Z");
++const idleRun = RunId.make("running");
++const runningShell: OrchestrationV2ThreadShell = {
++  ...makeThreadFixture().source,
++  status: "running",
++  activeRunId: idleRun,
++  latestRunId: idleRun,
++  progressSince: idleStart,
++};
++
++describe("no-output notifications", () => {
++  it.each([
++    { progressSince: null },
++    { latestRunId: RunId.make("queued") },
++    { status: "waiting" },
++    { blockedOnThreadWait: true },
++    { latestRunStopRequested: true },
++    { latestRunBackgroundWake: true },
++    { lineage: { ...runningShell.lineage, sideChat: true } },
++    { archivedAt: runningShell.createdAt },
++  ] satisfies Array<Partial<OrchestrationV2ThreadShell>>)("ignores an ineligible shell: %o", (change) => {
++    expect(noOutputInterval(notificationState(idleEnvironment, { ...runningShell, ...change }, null))).toBeNull();
++  });
++
++  it("arms one deadline per interval, resets for progress and new runs, and pauses until reconnect", () => {
++    using _timers = fakeTimers();
++    vi.setSystemTime(idleStart);
++    const notify = vi.fn();
++    const close = vi.fn();
++    let prefs = defaultProgressPreferences;
++    let raw = runningShell;
++    const gate = createNoOutputNotificationGate({
++      read: () => [[raw.id, notificationState(idleEnvironment, raw, null)]] as const,
++      preferences: () => prefs,
++      now: Date.now,
++      hidden: () => false,
++      notify,
++      close,
++    });
++    gate.refresh();
++    vi.advanceTimersByTime(120_000);
++    expect(notify).not.toHaveBeenCalled();
++    prefs = { ...prefs, idleMinutes: 2 };
++    gate.refresh();
++    expect(notify).toHaveBeenCalledExactlyOnceWith(raw.id, expect.objectContaining({ raw }), 2);
++    gate.refresh();
++    expect(notify).toHaveBeenCalledTimes(1);
++    raw = { ...raw, progressSince: Date.now() };
++    gate.refresh();
++    expect(close).toHaveBeenCalledExactlyOnceWith(raw.id);
++    gate.pause();
++    vi.advanceTimersByTime(120_000);
++    expect(notify).toHaveBeenCalledTimes(1);
++    gate.refresh();
++    expect(notify).toHaveBeenCalledTimes(2);
++    gate.pause();
++    gate.refresh();
++    expect(notify).toHaveBeenCalledTimes(2);
++    const nextRun = RunId.make("next");
++    raw = { ...raw, activeRunId: nextRun, latestRunId: nextRun };
++    gate.refresh();
++    expect(notify).toHaveBeenCalledTimes(3);
++    raw = { ...raw, status: "completed", activeRunId: null };
++    gate.refresh();
++    expect(close).toHaveBeenCalledTimes(3);
++    gate.clear();
++  });
++
++  it("does not alert while hidden or disabled, or replay a quiet-hours deadline", () => {
++    using _timers = fakeTimers();
++    vi.setSystemTime(Date.parse("2026-02-02T07:59:00Z"));
++    const notify = vi.fn();
++    const progressSince = Date.parse("2026-02-02T07:50:00Z");
++    const raw = { ...runningShell, progressSince };
++    let prefs: ProgressPreferences = { ...defaultProgressPreferences, quietNights: true };
++    let hidden = false;
++    const gate = createNoOutputNotificationGate({
++      read: () => [[raw.id, notificationState(idleEnvironment, raw, null)]] as const,
++      preferences: () => prefs,
++      now: Date.now,
++      hidden: () => hidden,
++      notify,
++      close: vi.fn(),
++    });
++    gate.refresh();
++    expect(notify).not.toHaveBeenCalled();
++    hidden = true;
++    prefs = { ...prefs, quietNights: false };
++    gate.refresh();
++    expect(notify).not.toHaveBeenCalled();
++    hidden = false;
++    prefs = { ...prefs, idleMinutes: 0 };
++    gate.refresh();
++    expect(notify).not.toHaveBeenCalled();
++    prefs = { ...prefs, idleMinutes: 5 };
++    gate.refresh();
++    expect(notify).toHaveBeenCalledTimes(1);
++    gate.clear();
++  });
++});
++
  describe("createThreadNotificationGate", () => {
 +  it.each([true, false])(
 +    "merges delayed completions onto the parent route (side first %s)",
@@ -4223,8 +4515,16 @@
      observe(working);
 --- a/apps/web/src/components/ThreadNotificationCoordinator.logic.ts
 +++ b/apps/web/src/components/ThreadNotificationCoordinator.logic.ts
-@@ -1,3 +1,13 @@
-+import type { EnvironmentId, OrchestrationV2ThreadShell } from "@t3tools/contracts";
+@@ -1,9 +1,27 @@
++import {
++  isListedThreadLineage,
++  quietCompletion,
++  type EnvironmentId,
++  type OrchestrationV2ThreadShell,
++  type ProgressPreferences,
++  type RunId,
++} from "@t3tools/contracts";
++import { noOutputDeadline } from "@t3tools/shared/turnProgress";
 +import {
 +  type EnvironmentThreadShell,
 +  type PendingSubagentRequest,
@@ -4237,7 +4537,14 @@
  import {
    effectiveSnoozed,
    type ThreadSnoozeShell,
-@@ -18,6 +28,55 @@
+ } from "@t3tools/client-runtime/state/thread-settled";
+
+-export type ThreadNotificationKind = "input" | "completion";
++export type ThreadNotificationKind = "input" | "completion" | "alert";
+
+ export interface ThreadNotificationObservation {
+   /** Status and request key, or status and run without a request, while the thread needs attention. */
+@@ -18,6 +36,145 @@ export interface ThreadNotificationObservation {
    readonly backgroundWake: boolean;
  }
  
@@ -4290,10 +4597,100 @@
 +  };
 +}
 +
++export function noOutputInterval(state: NotificationState) {
++  const { raw } = state;
++  if (
++    raw.status !== "running" ||
++    state.status !== "working" ||
++    raw.activeRunId === null ||
++    raw.activeRunId !== raw.latestRunId ||
++    !isListedThreadLineage(raw.lineage) ||
++    raw.delegatedFrom ||
++    raw.archivedAt !== null ||
++    raw.pendingRuntimeRequest ||
++    state.subagentRequest ||
++    raw.blockedOnThreadWait ||
++    raw.latestRunStopRequested ||
++    raw.latestRunBackgroundWake ||
++    raw.progressSince == null
++  ) return null;
++  return { runId: raw.activeRunId, since: raw.progressSince };
++}
++
++/** One deadline timer per environment; the handled interval survives a stale connection. */
++export function createNoOutputNotificationGate<Key>(options: {
++  readonly read: () => Iterable<readonly [Key, NotificationState]>;
++  readonly preferences: () => ProgressPreferences;
++  readonly now: () => number;
++  readonly hidden: (key: Key) => boolean;
++  readonly notify: (key: Key, state: NotificationState, minutes: number) => void;
++  readonly close: (key: Key) => void;
++}) {
++  const handled = new Map<Key, { runId: RunId; intervals: Set<number> }>();
++  const open = new Map<Key, string>();
++  let timer: ReturnType<typeof setTimeout> | undefined;
++  const pause = () => {
++    clearTimeout(timer);
++    timer = undefined;
++    for (const key of open.keys()) options.close(key);
++    open.clear();
++  };
++  const refresh = () => {
++    clearTimeout(timer);
++    timer = undefined;
++    const now = options.now();
++    const preferences = options.preferences();
++    const quiet = quietCompletion(preferences, now);
++    const eligible = new Map<Key, string>();
++    let nextAt = Infinity;
++    for (const [key, state] of options.read()) {
++      const interval = noOutputInterval(state);
++      if (!interval || options.hidden(key)) continue;
++      const due = noOutputDeadline(interval.since, preferences);
++      if (due === null) continue;
++      if (effectiveSnoozed(state.thread, { now: new Date(now).toISOString() })) {
++        nextAt = Math.min(nextAt, Date.parse(state.thread.snoozedUntil ?? ""));
++        continue;
++      }
++      if (due > now) {
++        nextAt = Math.min(nextAt, due);
++        continue;
++      }
++      if (quiet) continue;
++      const identity = JSON.stringify([interval.runId, interval.since]);
++      eligible.set(key, identity);
++      const previous = handled.get(key);
++      const intervals = previous?.runId === interval.runId ? previous.intervals : new Set<number>();
++      if (intervals.has(interval.since)) continue;
++      intervals.add(interval.since);
++      handled.set(key, { runId: interval.runId, intervals });
++      if (open.has(key)) options.close(key);
++      open.set(key, identity);
++      options.notify(key, state, preferences.idleMinutes);
++    }
++    for (const [key, identity] of open) {
++      if (eligible.get(key) === identity) continue;
++      open.delete(key);
++      options.close(key);
++    }
++    if (Number.isFinite(nextAt)) {
++      timer = setTimeout(refresh, Math.min(nextAt - now, 2_147_483_647));
++    }
++  };
++  return {
++    refresh,
++    pause,
++    clear() {
++      pause();
++      handled.clear();
++    },
++  };
++}
++
  /** Matches the push relay's completion confirmation: a final wake can start right after a progress wake. */
  export const RELEASED_COMPLETION_GRACE_MS = 5_000;
  
-@@ -36,23 +95,81 @@
+@@ -36,23 +193,81 @@ export function isSnoozedForNotification(
    return effectiveSnoozed(thread, { now: new Date(completedAt).toISOString() });
  }
  
@@ -4320,7 +4717,8 @@
 +}
 +
  export function createThreadNotificationGate<Key>(
-   notify: (key: Key, kind: ThreadNotificationKind) => void,
+-  notify: (key: Key, kind: ThreadNotificationKind) => void,
++  notify: (key: Key, kind: Exclude<ThreadNotificationKind, "alert">) => void,
 +  delay?: () => number,
 +  grouping?: { key: (id: Key) => Key; deliver: (ids: readonly Key[]) => void },
  ) {
@@ -4385,7 +4783,7 @@
    };
    const skip = (key: Key, at: number | null) => {
      if (at !== null && at > (handled.get(key) ?? -Infinity)) handled.set(key, at);
-@@ -84,7 +201,12 @@
+@@ -84,7 +299,12 @@ export function createThreadNotificationGate<Key>(
        key: Key,
        prior: ThreadNotificationObservation | undefined,
        next: ThreadNotificationObservation,
@@ -4399,7 +4797,7 @@
      ): void {
        // The grace survives updates that keep the wake's completion; anything else cancels it.
        const pending = releases.get(key);
-@@ -97,14 +219,15 @@
+@@ -97,14 +317,15 @@ export function createThreadNotificationGate<Key>(
        // The first sighting, archived or snoozed threads, and stopped or silent runs never notify completion.
        if (!prior || silenced) skip(key, next.completedAt);
        const fresh = attend(key, prior, next);
@@ -4417,7 +4815,7 @@
          release(key, at);
          return;
        }
-@@ -113,9 +236,9 @@
+@@ -113,9 +334,9 @@ export function createThreadNotificationGate<Key>(
      },
      /** Stops grace timers while the snapshot is stale; the next observation restarts or drops them. */
      pause(): void {
@@ -4432,9 +4830,10 @@
      /** Forgets threads that left the snapshot. */
 --- a/apps/web/src/components/ThreadNotificationCoordinator.tsx
 +++ b/apps/web/src/components/ThreadNotificationCoordinator.tsx
-@@ -1,15 +1,11 @@
+@@ -1,26 +1,25 @@
  import { msg } from "gt-react";
 +import { defaultProgressPreferences, quietCompletion } from "@t3tools/contracts";
++import { toServerClock } from "@t3tools/client-runtime/clock";
 +import { serverEnvironment } from "../state/server";
  import { m } from "../i18n/messages";
 -import {
@@ -4450,7 +4849,12 @@
  import type { ClientSettings } from "@t3tools/contracts/settings";
  import * as Option from "effect/Option";
  import type { AtomRegistry } from "effect/reactivity";
-@@ -21,6 +17,7 @@
+ import {
+   CircleAlertIcon,
+   CircleCheckIcon,
++  ClockIcon,
+   MessageCircleQuestionIcon,
+   ShieldQuestionIcon,
  } from "lucide-react";
  
  import { getClientSettings, subscribeClientSettings } from "../hooks/useSettings";
@@ -4458,13 +4862,14 @@
  import { isWindowsPlatform } from "../lib/utils";
  import { environmentSummaries } from "../state/presentation";
  import { environmentShell } from "../state/shell";
-@@ -33,29 +30,24 @@
+@@ -33,30 +32,27 @@ import {
    threadNotificationTag,
    unlockNotificationAudio,
  } from "../threadNotifications";
 -import { resolveBackgroundThreadRequest } from "./backgroundThreadAnnouncement";
 -import { resolveSidebarThreadStatus, type SidebarThreadStatus } from "./Sidebar.logic";
  import {
++  createNoOutputNotificationGate,
    createThreadNotificationGate,
 +  completionSeen,
 +  completionNotification,
@@ -4491,11 +4896,66 @@
    reconnecting: boolean;
 +  initialized: boolean;
    readonly gate: ReturnType<typeof createThreadNotificationGate<ThreadId>>;
++  refreshNoOutput: () => void;
  }
  
-@@ -136,6 +128,11 @@
-     kind: ThreadNotificationKind,
+ /**
+@@ -83,17 +79,20 @@ export function startThreadNotifications(
+     setNotificationBadge(pending.size);
+   };
+   // Toast ids by thread key, so hiding or opening a thread, or removing its environment, closes them.
+-  const openToasts = new Map<string, Array<ToastId>>();
++  const openToasts = new Map<string, Array<{ id: ToastId; kind: ThreadNotificationKind }>>();
+   const forgetToast = (key: string, toastId: ToastId) => {
+-    const remaining = (openToasts.get(key) ?? []).filter((id) => id !== toastId);
++    const remaining = (openToasts.get(key) ?? []).filter(({ id }) => id !== toastId);
+     if (remaining.length === 0) openToasts.delete(key);
+     else openToasts.set(key, remaining);
+   };
+-  const closeToasts = (shouldClose: (key: string) => boolean) => {
+-    for (const [key, toastIds] of openToasts) {
++  const closeToasts = (shouldClose: (key: string) => boolean, only?: ThreadNotificationKind) => {
++    for (const [key, toasts] of openToasts) {
+       if (!shouldClose(key)) continue;
+-      for (const toastId of toastIds) toastManager.close(toastId);
+-      openToasts.delete(key);
++      for (const { id, kind } of toasts) {
++        if (only !== undefined && kind !== only) continue;
++        toastManager.close(id);
++        forgetToast(key, id);
++      }
+     }
+   };
+   const activeThread = () =>
+@@ -101,11 +100,20 @@ export function startThreadNotifications(
+       environmentId?: EnvironmentId;
+       threadId?: ThreadId;
+     };
++  const noOutputTag = (environmentId: EnvironmentId, threadId: ThreadId) =>
++    threadNotificationTag(environmentId, threadId) + ":no-output";
++  const closeNoOutputNotification = (environmentId: EnvironmentId, threadId: ThreadId) => {
++    closeToasts((key) => key === threadKey({ environmentId, threadId }), "alert");
++    const tag = noOutputTag(environmentId, threadId);
++    pending.get(tag)?.notification.close();
++    if (pending.delete(tag)) setNotificationBadge(pending.size);
++  };
+   const closeOpenedThreadToasts = () => {
+     const { environmentId, threadId } = activeThread();
+     if (environmentId === undefined || threadId === undefined) return;
+     const opened = threadKey({ environmentId, threadId });
+     closeToasts((key) => key === opened);
++    closeNoOutputNotification(environmentId, threadId);
+   };
+   // A notification shown before the tag filter turned on must not stay on screen. While hiding,
+   // one whose thread left the live list (archived) cannot be judged, so it closes too.
+@@ -133,9 +141,15 @@ export function startThreadNotifications(
+   const present = (
+     environmentId: EnvironmentId,
+     state: NotificationState,
+-    kind: ThreadNotificationKind,
++    ...event: [kind: "alert", minutes: number] | [kind: "input" | "completion"]
    ) => {
++    const [kind, alertMinutes] = event;
      const { thread, status } = state;
 +    const openThread = () =>
 +      router.navigate({
@@ -4505,7 +4965,69 @@
      if (
        registry
          .get(environmentThreadShells.hiddenThreadKeysAtom)
-@@ -192,10 +189,7 @@
+@@ -144,40 +158,43 @@ export function startThreadNotifications(
+       return;
+     const { notificationMode: mode, inAppNotificationsEnabled } = getClientSettings();
+     const active = activeThread();
++    const foreground = document.visibilityState === "visible" && document.hasFocus();
++    const viewing = active.environmentId === environmentId && active.threadId === thread.id;
++    if (kind === "alert" && foreground && viewing) return;
++    const description = kind === "alert" ? thread.title + " · still running" : thread.title;
+     const title =
+-      kind === "completion"
+-        ? m(msg("Thread completed"))
+-        : status === "approval"
+-          ? m(msg("Approval needed"))
+-          : status === "limited"
+-            ? m(msg("Usage limit reached"))
+-            : status === "failed"
+-              ? m(msg("Thread failed"))
+-              : status === "request"
+-                ? m(msg("Guest request"))
+-                : m(msg("Input needed"));
++      kind === "alert"
++        ? "No output for " + alertMinutes + "m"
++        : kind === "completion"
++          ? m(msg("Thread completed"))
++          : status === "approval"
++            ? m(msg("Approval needed"))
++            : status === "limited"
++              ? m(msg("Usage limit reached"))
++              : status === "failed"
++                ? m(msg("Thread failed"))
++                : status === "request"
++                  ? m(msg("Guest request"))
++                  : m(msg("Input needed"));
+     if (hasNotificationSound(mode)) {
+       void playNotificationSound(kind, () =>
+         hasNotificationSound(getClientSettings().notificationMode),
+       );
+     }
+-    if (
+-      inAppNotificationsEnabled &&
+-      document.visibilityState === "visible" &&
+-      document.hasFocus() &&
+-      (active.environmentId !== environmentId || active.threadId !== thread.id)
+-    ) {
++    if (inAppNotificationsEnabled && foreground && !viewing) {
+       const toastKey = threadKey({ environmentId, threadId: thread.id });
+       const toastId: ToastId = toastManager.add({
+         onRemove: (): void => forgetToast(toastKey, toastId),
+         type: kind === "completion" ? "success" : status === "failed" ? "error" : "warning",
+         title,
+-        description: thread.title,
++        description,
+         data: {
+           hideCopyButton: true,
+           leadingIcon:
+             kind === "completion" ? (
+               <CircleCheckIcon aria-hidden className="size-4 text-success-foreground" />
++            ) : kind === "alert" ? (
++              <ClockIcon aria-hidden className="size-4 text-warning-foreground" />
+             ) : status === "approval" ? (
+               <ShieldQuestionIcon aria-hidden className="size-4 text-warning-foreground" />
+             ) : status === "limited" ? (
+@@ -192,27 +209,26 @@ export function startThreadNotifications(
            children: m(msg("Open thread")),
            onClick: () => {
              toastManager.close(toastId);
@@ -4517,7 +5039,30 @@
            },
          },
        });
-@@ -222,10 +216,7 @@
+-      openToasts.set(toastKey, [...(openToasts.get(toastKey) ?? []), toastId]);
++      openToasts.set(toastKey, [...(openToasts.get(toastKey) ?? []), { id: toastId, kind }]);
+       return;
+     }
+     if (
+       !hasDesktopNotifications(mode) ||
+-      (document.visibilityState === "visible" && document.hasFocus()) ||
++      foreground ||
+       typeof Notification === "undefined" ||
+       Notification.permission !== "granted"
+     )
+       return;
+     try {
+       const notification = new Notification(title, {
+-        body: thread.title,
+-        tag: threadNotificationTag(environmentId, thread.id),
++        body: description,
++        tag: kind === "alert"
++          ? noOutputTag(environmentId, thread.id)
++          : threadNotificationTag(environmentId, thread.id),
+         silent: true,
+         // Windows drops clicks after a toast moves into Notification Center.
+         requireInteraction: kind === "completion" && isWindowsPlatform(navigator.platform),
+@@ -222,10 +238,7 @@ export function startThreadNotifications(
          notification.close();
          window.focus();
          void window.desktopBridge?.revealWindow().catch(() => undefined);
@@ -4529,7 +5074,7 @@
        });
      } catch {
        // Some browsers expose Notification but reject desktop presentation.
-@@ -241,12 +232,13 @@
+@@ -241,12 +254,13 @@ export function startThreadNotifications(
      const next = new Map<ThreadId, NotificationState>();
      // A parent here also hears of what its tasks on linked environments ask.
      const subagentRequests = registry.get(
@@ -4544,7 +5089,7 @@
          isShownUnderParent(
            { environmentId, threadId: rawThread.id },
            rawThread.lineage,
-@@ -256,7 +248,11 @@
+@@ -256,7 +270,11 @@ export function startThreadNotifications(
          continue;
        }
        const prior = previous.get(rawThread.id);
@@ -4557,7 +5102,7 @@
        if (
          !entry.reconnecting &&
          prior?.raw === rawThread &&
-@@ -265,39 +261,8 @@
+@@ -265,39 +283,8 @@ export function startThreadNotifications(
          next.set(rawThread.id, prior);
          continue;
        }
@@ -4599,7 +5144,7 @@
        changed.push([prior, state]);
      }
      entry.reconnecting = false;
-@@ -305,23 +270,75 @@
+@@ -305,25 +292,92 @@ export function startThreadNotifications(
      entry.gate.retain(new Set(next.keys()));
      const now = Date.now();
      for (const [prior, state] of changed) {
@@ -4622,6 +5167,7 @@
        });
      }
 +    entry.initialized = true;
++    entry.refreshNoOutput();
    };
  
    const watchEnvironment = (environmentId: EnvironmentId): WatchedEnvironment => {
@@ -4637,6 +5183,7 @@
 -        const state = entry.previous.get(threadId);
 -        if (state) present(environmentId, state, kind);
 -      }),
++      refreshNoOutput: () => {},
 +      gate: createThreadNotificationGate<ThreadId>(
 +        (threadId, kind) => {
 +          const state = entry.previous.get(threadId);
@@ -4678,8 +5225,31 @@
 +      ),
      };
      let threads: ReadonlyArray<OrchestrationV2ThreadShell> | null = null;
++    const noOutput = createNoOutputNotificationGate<ThreadId>({
++      read: () => entry.previous,
++      preferences,
++      now: () => toServerClock(environmentId, Date.now()),
++      hidden: (threadId) =>
++        registry.get(environmentThreadShells.hiddenThreadKeysAtom)
++          .has(threadKey({ environmentId, threadId })),
++      notify: (_threadId, state, minutes) => present(environmentId, state, "alert", minutes),
++      close: (threadId) => closeNoOutputNotification(environmentId, threadId),
++    });
++    entry.refreshNoOutput = () => {
++      if (threads !== null) noOutput.refresh();
++    };
      const unsubscribeShell = registry.subscribe(
-@@ -344,7 +361,7 @@
+       environmentShell.stateValueAtom(environmentId),
+       (shell) => {
+@@ -337,6 +391,7 @@ export function startThreadNotifications(
+         }
+         entry.reconnecting = true;
+         entry.gate.pause();
++        noOutput.pause();
+       },
+       { immediate: true },
+     );
+@@ -344,18 +399,24 @@ export function startThreadNotifications(
        if (threads !== null) observeThreads(environmentId, entry, threads);
      };
      const unsubscribeRequests = registry.subscribe(
@@ -4688,6 +5258,35 @@
        reobserve,
      );
      const unsubscribeDelegated = registry.subscribe(
+       environmentThreadShells.delegatedUnderParentAtom,
+       reobserve,
+     );
++    const unsubscribePreferences = registry.subscribe(
++      serverEnvironment.settingsValueAtom(environmentId),
++      entry.refreshNoOutput,
++    );
+     entry.unsubscribe = () => {
+       unsubscribeShell();
+       unsubscribeRequests();
+       unsubscribeDelegated();
++      unsubscribePreferences();
+       entry.gate.clear();
++      noOutput.clear();
+     };
+     return entry;
+   };
+@@ -435,7 +496,10 @@ export function startThreadNotifications(
+     },
+   );
+   const unsubscribeHidden = [
+-    registry.subscribe(environmentThreadShells.hiddenThreadKeysAtom, closeHiddenPending),
++    registry.subscribe(environmentThreadShells.hiddenThreadKeysAtom, () => {
++      closeHiddenPending();
++      for (const entry of watched.values()) entry.refreshNoOutput();
++    }),
+     registry.subscribe(environmentThreadShells.anyEnvironmentHidingAtom, closeHiddenPending),
+     registry.subscribe(environmentThreadShells.threadRefsAtom, closeHiddenPending),
+   ];
 --- a/apps/web/src/components/chat/AssistantSelectionToolbar.tsx
 +++ b/apps/web/src/components/chat/AssistantSelectionToolbar.tsx
 @@ -5,7 +5,8 @@
@@ -5856,3 +6455,62 @@
      },
      auth,
      cwd: "/workspace/render",
+diff --git a/apps/web/src/threadNotifications.ts b/apps/web/src/threadNotifications.ts
+--- a/apps/web/src/threadNotifications.ts
++++ b/apps/web/src/threadNotifications.ts
+@@ -104,7 +104,12 @@ function loadNotificationBuffer(context: AudioContext, url: string): Promise<Aud
+ /** Called from a gesture so browsers allow later background playback. */
+ export function unlockNotificationAudio() {
+   const firstUnlock = audioContext === undefined;
+-  audioContext ??= new AudioContext();
++  try {
++    audioContext ??= new AudioContext();
++  } catch {
++    // Web Audio is optional on this platform.
++    return;
++  }
+   void audioContext.resume().catch(() => undefined);
+   if (!firstUnlock) return;
+   // Fetch and decode during interaction so the first alert is ready when the thread finishes.
+@@ -113,14 +118,40 @@ export function unlockNotificationAudio() {
+   }
+ }
+
++function playNoOutputChime(context: AudioContext) {
++  const now = context.currentTime;
++  if (now < (playingUntil.get("alert") ?? 0)) return;
++  for (const [index, frequency] of [523.25, 392].entries()) {
++    const start = now + index * 0.14;
++    const tone = context.createOscillator();
++    const gain = context.createGain();
++    tone.frequency.value = frequency;
++    gain.gain.setValueAtTime(0, start);
++    gain.gain.linearRampToValueAtTime(0.06, start + 0.025);
++    gain.gain.exponentialRampToValueAtTime(0.001, start + 0.26);
++    tone.connect(gain).connect(context.destination);
++    tone.addEventListener("ended", () => {
++      tone.disconnect();
++      gain.disconnect();
++    }, { once: true });
++    tone.start(start);
++    tone.stop(start + 0.26);
++  }
++  playingUntil.set("alert", now + 0.4);
++}
++
+ export async function playNotificationSound(
+-  kind: "completion" | "input",
++  kind: "completion" | "input" | "alert",
+   shouldPlay: () => boolean,
+ ) {
+   if (!audioContext || audioContext.state !== "running") return;
+   const context = audioContext;
+   const url = kind === "completion" ? completionUrl : inputUrl;
+   try {
++    if (kind === "alert") {
++      if (shouldPlay()) playNoOutputChime(context);
++      return;
++    }
+     const decoded = await loadNotificationBuffer(context, url);
+     if (!shouldPlay() || context.state !== "running") return;
+     // Coalesce same-sound bursts after decode to avoid clipping; input and completion alerts keep separate slots.

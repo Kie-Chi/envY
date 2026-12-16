@@ -1482,7 +1482,7 @@
    linkedThreadRefreshes: Schema.optionalKey(Schema.Boolean),
 --- a/packages/contracts/src/orchestrationV2.ts
 +++ b/packages/contracts/src/orchestrationV2.ts
-@@ -618,6 +618,7 @@
+@@ -618,6 +618,7 @@ export const OrchestrationV2AppThread = Schema.Struct({
    tags: Schema.optional(StoredThreadTags),
    /** MCP servers and skills this thread switches on or off. Absent: tools follow settings. */
    toolOverrides: Schema.optional(ThreadToolOverrides),
@@ -1490,7 +1490,7 @@
    lastVisitedAt: Schema.NullOr(Schema.DateTimeUtc).pipe(
      Schema.withDecodingDefault(Effect.succeed(null)),
    ),
-@@ -659,6 +660,7 @@
+@@ -659,6 +660,7 @@ export type OrchestrationV2AppThread = typeof OrchestrationV2AppThread.Type;
  export const OrchestrationV2ThreadVisit = Schema.Struct({
    lastVisitedAt: OrchestrationV2AppThread.fields.lastVisitedAt,
    opens: OrchestrationV2AppThread.fields.opens,
@@ -1498,7 +1498,7 @@
  });
  export type OrchestrationV2ThreadVisit = typeof OrchestrationV2ThreadVisit.Type;
  
-@@ -670,6 +672,7 @@
+@@ -670,6 +672,7 @@ export function applyOrchestrationV2ThreadVisit<Thread extends OrchestrationV2Ap
      ...thread,
      lastVisitedAt: visit.lastVisitedAt,
      ...(visit.opens === undefined ? {} : { opens: visit.opens }),
@@ -1506,7 +1506,7 @@
    };
  }
  
-@@ -1955,6 +1958,11 @@
+@@ -1955,6 +1958,11 @@ export type OrchestrationV2ModelSwitch = typeof OrchestrationV2ModelSwitch.Type;
  
  const AssistantMessagePhase = Schema.Literals(["commentary", "partial_answer", "final_answer"]);
  
@@ -1518,7 +1518,7 @@
  const OrchestrationV2TurnItemBaseFields = {
    /** Wire-only cursor for collapsed work; persisted items keep their complete history. */
    deferredWork: Schema.optionalKey(
-@@ -2190,6 +2198,7 @@
+@@ -2190,6 +2198,7 @@ export const OrchestrationV2TurnItem = Schema.Union([
      /** Set on the wire when output was withheld; fetch it with getTurnItem. */
      outputOmitted: Schema.optional(Schema.Boolean),
      outputIndicatesFailure: Schema.optional(Schema.Boolean),
@@ -1526,7 +1526,7 @@
      exitCode: Schema.optional(Schema.Int),
      /** Set when the command is a monitor, so background work lists it as a monitor. */
      monitor: Schema.optional(Schema.Boolean),
-@@ -2640,6 +2649,10 @@
+@@ -2640,6 +2649,10 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
    workflowRun: Schema.optional(OrchestrationV2WorkflowOrigin),
    handoff: Schema.optional(OrchestrationV2ThreadHandoff),
    latestRunId: Schema.NullOr(RunId),
@@ -1537,7 +1537,16 @@
    latestRunRequestedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
    latestRunStartedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
    latestRunCompletedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
-@@ -2891,6 +2904,7 @@
+@@ -2647,6 +2660,8 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
+   /** The latest run answers a background-work progress wake, like a Monitor line, not a terminal one. Absent from older servers. */
+   latestRunBackgroundWake: Schema.optional(Schema.Boolean),
+   activeRunId: Schema.NullOr(RunId),
++  /** Last meaningful progress on the active run, in Unix milliseconds. */
++  progressSince: Schema.optionalKey(Schema.NullOr(Schema.Number)),
+   activityRunStartedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
+   activityRunStatus: Schema.optional(
+     Schema.NullOr(Schema.Literals(["preparing", "starting", "running", "waiting"])),
+@@ -2891,6 +2906,7 @@ export type OrchestrationV2AppThreadJson = typeof OrchestrationV2AppThreadJson.T
  export const OrchestrationV2ThreadVisitJson = Schema.Struct({
    lastVisitedAt: OrchestrationV2AppThreadJson.fields.lastVisitedAt,
    opens: OrchestrationV2AppThreadJson.fields.opens,
@@ -1545,7 +1554,7 @@
  });
  
  export const OrchestrationV2RunJson = OrchestrationV2Run.mapFields((fields) => ({
-@@ -3106,6 +3120,7 @@
+@@ -3106,6 +3122,7 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
      /** Set on the wire when output was withheld; fetch it with getTurnItem. */
      outputOmitted: Schema.optional(Schema.Boolean),
      outputIndicatesFailure: Schema.optional(Schema.Boolean),
@@ -1553,7 +1562,7 @@
      exitCode: Schema.optional(Schema.Int),
      /** Set when the command is a monitor, so background work lists it as a monitor. */
      monitor: Schema.optional(Schema.Boolean),
-@@ -3698,6 +3713,8 @@
+@@ -3698,6 +3715,8 @@ export const OrchestrationV2Command = Schema.Union([
      commandId: CommandId,
      threadId: ThreadId,
      visitedAt: IsoDateTime,

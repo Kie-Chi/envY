@@ -619,7 +619,7 @@ class AgentConfigTests(unittest.TestCase):
                     (
                         "envy.agents.pi.api",
                         "responses",
-                        "api must be one of: openai-completions, openai-responses, anthropic-messages",
+                        "api must be one of: openai-completions, openai-responses, anthropic-messages, google-generative-ai",
                     ),
                     (
                         "envy.agents.pi.moreThinking",

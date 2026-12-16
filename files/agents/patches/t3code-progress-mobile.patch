@@ -1369,15 +1369,42 @@
              );
 --- a/apps/mobile/modules/t3-agent-notifications/android/src/main/java/expo/modules/t3agentnotifications/AgentActivityPresentation.kt
 +++ b/apps/mobile/modules/t3-agent-notifications/android/src/main/java/expo/modules/t3agentnotifications/AgentActivityPresentation.kt
-@@ -95,6 +95,7 @@
+@@ -9,7 +9,11 @@ import android.text.style.StyleSpan
+ import androidx.core.app.NotificationCompat
+ import androidx.core.content.ContextCompat
+
+-internal data class ActivityRow(val status: String, val title: String, val project: String)
++internal val noOutputTitle = Regex("^No output · (\\d+)m(?: · (.*))?$")
++
++internal data class ActivityRow(val status: String, val title: String, val project: String) {
++  val isNoOutput get() = status == ActivityPhase.INPUT.status && noOutputTitle.matches(title)
++}
+
+ internal enum class ActivityPhase(
+   val status: String,
+@@ -87,14 +91,17 @@ internal fun activityPhase(data: Map<String, String>, rows: List<ActivityRow>):
+   }
+
+ internal class ActivityPresentation(data: Map<String, String>, private val active: Boolean) {
+-  private val rows = activityRows(data)
++  private val rawRows = activityRows(data)
++  private val rows = rawRows.filterNot { it.isNoOutput }
++  private val filtered = rows.size != rawRows.size
+   private val hero = rows.firstOrNull()
+-  val phase = activityPhase(data, rows)
++  val phase = activityPhase(if (filtered) emptyMap() else data, rows)
+   private val activeCount = data["activity_active_count"]?.toIntOrNull()?.coerceAtLeast(0)
+-    ?: rows.count { ActivityPhase.forStatus(it.status)?.finished != true }
++    ?.takeUnless { filtered } ?: rows.count { ActivityPhase.forStatus(it.status)?.finished != true }
    private val attentionCount = data["activity_attention_count"]?.toIntOrNull()?.coerceAtLeast(0)
-     ?: rows.count { ActivityPhase.forStatus(it.status)?.needsUser == true }
+-    ?: rows.count { ActivityPhase.forStatus(it.status)?.needsUser == true }
++    ?.takeUnless { filtered } ?: rows.count { ActivityPhase.forStatus(it.status)?.needsUser == true }
    private val failedCount = rows.count { it.status == ActivityPhase.FAILED.status }
 +  private val doneCount = rows.count { it.status == ActivityPhase.COMPLETED.status }
    val threadCount =
      activeCount + rows.count { ActivityPhase.forStatus(it.status)?.finished == true }
    private val singleProject = rows.map { it.project }.distinct().size == 1
-@@ -109,6 +110,7 @@
+@@ -109,6 +116,7 @@ internal class ActivityPresentation(data: Map<String, String>, private val activ
      attentionCount == 1 -> "1 needs you"
      attentionCount > 1 -> "$attentionCount need you"
      activeCount > 0 && failedCount > 0 -> "$failedCount failed"
@@ -1387,10 +1414,32 @@
      else -> "All finished"
 --- a/apps/mobile/modules/t3-agent-notifications/android/src/main/java/expo/modules/t3agentnotifications/AgentNotifications.kt
 +++ b/apps/mobile/modules/t3-agent-notifications/android/src/main/java/expo/modules/t3agentnotifications/AgentNotifications.kt
-@@ -120,6 +120,29 @@
+@@ -49,6 +49,9 @@ object AgentNotifications {
+   private const val ACTIVITY_TAG = "t3-agent-activity"
+   private const val ALERT_TAG = "t3-agent-alert"
+   private const val ALERT_THREAD_TAG = "$ALERT_TAG-thread:"
++  private const val NO_OUTPUT_CHANNEL = "agent-no-output"
++  private const val NO_OUTPUT_TAG = "t3-agent-no-output"
++  private const val NO_OUTPUT_THREAD_TAG = "$NO_OUTPUT_TAG-thread:"
+   private const val ACTIVITY_ID = 73001
+   private const val MAX_MESSAGE_AGE_MS = 10 * 60 * 1000L
+   private const val RUNNING_LIFETIME_MS = 2 * 60 * 60 * 1000L
+@@ -89,7 +92,9 @@ object AgentNotifications {
+     manager.activeNotifications.filter {
+       it.tag == ACTIVITY_TAG || it.tag == ALERT_TAG ||
+         it.tag?.startsWith(ALERT_THREAD_TAG) == true ||
+-        it.tag?.startsWith("$ALERT_TAG-summary:") == true
++        it.tag?.startsWith("$ALERT_TAG-summary:") == true ||
++        it.tag == NO_OUTPUT_TAG || it.tag?.startsWith(NO_OUTPUT_THREAD_TAG) == true ||
++        it.tag?.startsWith("$NO_OUTPUT_TAG-summary:") == true
+     }
+       .forEach { manager.cancel(it.tag, it.id) }
+   }
+@@ -119,6 +124,29 @@ object AgentNotifications {
+     if (expiresAt > 0 && expiresAt <= now) cancelActivity(context)
    }
 
-   @Synchronized
++  @Synchronized
 +  fun workingVersion(context: Context, deviceId: String, userId: String): String? {
 +    val prefs = context.getSharedPreferences(STORE, Context.MODE_PRIVATE)
 +    if (!prefs.getBoolean("enabled", false) || !prefs.getBoolean("ongoing", false) ||
@@ -1413,11 +1462,10 @@
 +    updateActivity(context, prefs, data, version.toLong(), false)
 +  }
 +
-+  @Synchronized
+   @Synchronized
    fun receive(context: Context, data: Map<String, String>) {
      val prefs = context.getSharedPreferences(STORE, Context.MODE_PRIVATE)
-     val updatedAt = data["updated_at"]?.toLongOrNull() ?: return
-@@ -133,7 +156,12 @@
+@@ -133,7 +161,12 @@ object AgentNotifications {
      if (registered && fresh && NotificationManagerCompat.from(context).areNotificationsEnabled()) {
        channels(context)
        val scheme = prefs.getString("scheme", "t3code") ?: "t3code"
@@ -1431,6 +1479,188 @@
        updateActivity(context, prefs, data, updatedAt, alerted)
      }
    }
+@@ -143,6 +176,10 @@ object AgentNotifications {
+     MessageDigest.getInstance("SHA-256").digest("$userId:$deviceId".toByteArray())
+       .joinToString("") { "%02x".format(it) }
+
++  private fun isNoOutputAlert(data: Map<String, String>): Boolean =
++    data["alert_group"]?.substringAfter('/', "")?.startsWith("no-output-") == true ||
++      data["alert_title"]?.let(noOutputTitle::matches) == true
++
+   private fun showAlert(
+     context: Context,
+     prefs: SharedPreferences,
+@@ -151,30 +188,31 @@ object AgentNotifications {
+   ): Boolean {
+     // Queue retries carry the same alert id. Keep a bounded history even when
+     // notification A is retried after notification B has already arrived.
+-    val alertId = data["alert_id"]
++    val alertId = data["alert_id"] ?: return false
++    val noOutput = isNoOutputAlert(data)
++    val seenId = if (noOutput) "$NO_OUTPUT_TAG:$alertId" else alertId
+     val seen = prefs.getString("seenAlertsOrdered", null)?.split('\n')
+       ?: prefs.getStringSet("seenAlerts", emptySet()).orEmpty().toList()
+-    if (alertId != null && alertId !in seen) {
++    if (seenId !in seen) {
+       // Consume suppressed alerts so retries cannot resurface them later.
+       val resumed = ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(
+         Lifecycle.State.RESUMED
+       )
+       val visibleThread = threadOnScreen
+       val onScreen = resumed && visibleThread != null && data["alert_path"] == visibleThread
+-      val current = advanceThreadAlert(prefs, data)
+-      if (!onScreen && current) {
+-        postAlert(context, scheme, data, alertId)
++      val current = advanceThreadAlert(prefs, data, noOutput)
++      val channel = if (noOutput) NO_OUTPUT_CHANNEL else ALERT_CHANNEL
++      val allowed = Build.VERSION.SDK_INT < 26 ||
++        manager(context).getNotificationChannel(channel)?.importance != NotificationManager.IMPORTANCE_NONE
++      if (!onScreen && current && allowed) {
++        postAlert(context, scheme, data, alertId, noOutput)
+       }
+       prefs.edit().remove("seenAlerts").putString(
+         "seenAlertsOrdered",
+-        (seen.takeLast(63) + alertId).joinToString("\n")
++        (seen.takeLast(63) + seenId).joinToString("\n")
+       ).apply()
+-      // Android drops posts to a blocked channel, so that alert shows nothing.
+-      return !onScreen && current && (
+-        Build.VERSION.SDK_INT < 26 ||
+-          manager(context).getNotificationChannel(ALERT_CHANNEL)?.importance !=
+-          NotificationManager.IMPORTANCE_NONE
+-        )
++      // No-output alerts never substitute for a finished activity card.
++      return !noOutput && !onScreen && current && allowed
+     }
+     return false
+   }
+@@ -183,34 +221,51 @@ object AgentNotifications {
+     context: Context,
+     scheme: String,
+     data: Map<String, String>,
+-    alertId: String
++    alertId: String,
++    noOutput: Boolean = isNoOutputAlert(data)
+   ) {
+-    val title = data["alert_title"].orEmpty().take(120)
+-    // Grouped alerts list up to five 120-character thread titles.
+-    val body = data["alert_body"].orEmpty().take(608)
++    val relayTitle = data["alert_title"].orEmpty()
++    val match = if (noOutput) noOutputTitle.matchEntire(relayTitle) else null
++    val title = if (noOutput) {
++      match?.groupValues?.get(1)?.let { "No output for $it" + "m" } ?: "No output"
++    } else relayTitle.take(120)
++    // Grouped regular alerts list up to five 120-character thread titles.
++    val body = if (noOutput) {
++      val project = activityRows(data).firstOrNull {
++        it.isNoOutput && it.title == relayTitle.take(120)
++      }?.project.orEmpty()
++      listOf(match?.groupValues?.get(2).orEmpty(), project, "still running")
++        .map { it.trim() }.filter { it.isNotEmpty() }.joinToString(" · ")
++    } else data["alert_body"].orEmpty().take(608)
+     val threadGroup = data["alert_group"]?.takeIf { it.isNotBlank() }
+     // alert_id is unique per turn; keying on the thread makes its next alert replace this one.
+     // The tag carries the whole group, since distinct groups can share a String hash.
+-    val tag = threadGroup?.let { "$ALERT_THREAD_TAG$it" } ?: ALERT_TAG
++    val namespace = if (noOutput) NO_OUTPUT_TAG else ALERT_TAG
++    val threadTag = if (noOutput) NO_OUTPUT_THREAD_TAG else ALERT_THREAD_TAG
++    val tag = threadGroup?.let { "$threadTag$it" } ?: namespace
+     val id = if (threadGroup != null) 0 else alertId.hashCode()
+-    val group = threadGroup ?: ALERT_TAG
+-    val notification = base(context, ALERT_CHANNEL)
++    val group = if (noOutput) tag else threadGroup ?: namespace
++    val channel = if (noOutput) NO_OUTPUT_CHANNEL else ALERT_CHANNEL
++    val notification = base(context, channel)
+       .setContentTitle(title).setContentText(body)
+       .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+       .setAutoCancel(true)
+       .setGroup(group)
+       .setContentIntent(
+-        contentIntent(context, scheme, data["alert_path"], (threadGroup ?: alertId).hashCode()),
++        contentIntent(context, scheme, data["alert_path"], (if (noOutput) tag else threadGroup ?: alertId).hashCode()),
+       )
+       .build()
+     manager(context).notify(tag, id, notification)
+-    postGroupSummary(context, scheme, group, data)
++    if (!noOutput) postGroupSummary(context, scheme, group, data)
+   }
+
+   // updated_at is when the relay read the thread's current state, so unlike the turn's own
+   // time it never moves backward: a push stamped earlier than the thread's last alert is late.
+-  private fun advanceThreadAlert(prefs: SharedPreferences, data: Map<String, String>): Boolean {
++  private fun advanceThreadAlert(
++    prefs: SharedPreferences, data: Map<String, String>, noOutput: Boolean
++  ): Boolean {
+     val group = data["alert_group"]?.takeIf { it.isNotBlank() }
++      ?.let { if (noOutput) "$NO_OUTPUT_THREAD_TAG$it" else it }
+     val at = data["updated_at"]?.toLongOrNull()
+     if (group == null || at == null) return true
+     val times = prefs.getString("threadAlertTimes", null)?.lines().orEmpty()
+@@ -272,6 +327,10 @@ object AgentNotifications {
+     updatedAt: Long,
+     alerted: Boolean
+   ) {
++    val rawRows = activityRows(data)
++    val rows = rawRows.filterNot { it.isNoOutput }
++    if (rawRows.isNotEmpty() && rows.isEmpty()) return
++    val filtered = rows.size != rawRows.size
+     val terminal = singleTerminal(data)
+     // Only a one-row card on the alert's own thread is known to show nothing more
+     // than the alert. Grouped alerts and cards with other rows stay visible.
+@@ -283,7 +342,8 @@ object AgentNotifications {
+       return
+     }
+     prefs.edit().putLong("lastUpdate", updatedAt).putString("lastTerminal", terminal).apply()
+-    val active = data["active"] == "true"
++    val active = if (filtered) rows.any { ActivityPhase.forStatus(it.status)?.finished != true }
++      else data["active"] == "true"
+     // Use absolute state expiry: a replay must not extend a finished card or
+     // make an abandoned host look active indefinitely. Older relays omit it.
+     val expiresAt = data["activity_expires_at"]?.toLongOrNull()
+@@ -303,7 +363,15 @@ object AgentNotifications {
+       cancelActivity(context)
+     } else {
+       val scheme = prefs.getString("scheme", "t3code") ?: "t3code"
+-      showActivity(context, scheme, data, active, remainingMs)
++      // The relay only supplies the original hero's path. If it was synthetic,
++      // retain the link only when the replacement is that same thread.
++      val originalHero = rawRows.firstOrNull()
++      val replacement = rows.firstOrNull()
++      val activityData = if (originalHero?.isNoOutput == true &&
++        (noOutputTitle.matchEntire(originalHero.title)?.groupValues?.get(2) != replacement?.title ||
++          originalHero.project != replacement?.project)
++      ) data - "activity_path" else data
++      showActivity(context, scheme, activityData, active, remainingMs)
+     }
+   }
+
+@@ -394,6 +462,7 @@ object AgentNotifications {
+       manager(context).createNotificationChannels(
+         listOf(
+           NotificationChannel(ALERT_CHANNEL, "Agent alerts", NotificationManager.IMPORTANCE_HIGH),
++          NotificationChannel(NO_OUTPUT_CHANNEL, "No output alerts", NotificationManager.IMPORTANCE_HIGH),
+           NotificationChannel(
+             ACTIVITY_CHANNEL,
+             "Ongoing agent activity",
+@@ -407,15 +476,10 @@ object AgentNotifications {
+   private fun base(context: Context, channel: String): NotificationCompat.Builder =
+     NotificationCompat.Builder(context, channel)
+       .setPriority(
+-        if (channel ==
+-          ALERT_CHANNEL
+-        ) {
+-          NotificationCompat.PRIORITY_HIGH
+-        } else {
+-          NotificationCompat.PRIORITY_LOW
+-        }
++        if (channel == ACTIVITY_CHANNEL) NotificationCompat.PRIORITY_LOW
++        else NotificationCompat.PRIORITY_HIGH
+       )
+-      .setDefaults(if (channel == ALERT_CHANNEL) Notification.DEFAULT_ALL else 0)
++      .setDefaults(if (channel == ACTIVITY_CHANNEL) 0 else Notification.DEFAULT_ALL)
+       .setSmallIcon(R.drawable.agent_activity_mark)
+       .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+       .setShowWhen(false)
 --- a/apps/mobile/modules/t3-agent-notifications/android/src/main/java/expo/modules/t3agentnotifications/T3AgentNotificationsModule.kt
 +++ b/apps/mobile/modules/t3-agent-notifications/android/src/main/java/expo/modules/t3agentnotifications/T3AgentNotificationsModule.kt
 @@ -19,6 +19,17 @@
@@ -1453,7 +1683,105 @@
 
 --- a/apps/mobile/modules/t3-agent-notifications/android/src/test/java/expo/modules/t3agentnotifications/AgentNotificationsTest.kt
 +++ b/apps/mobile/modules/t3-agent-notifications/android/src/test/java/expo/modules/t3agentnotifications/AgentNotificationsTest.kt
-@@ -471,7 +471,7 @@
+@@ -70,6 +70,97 @@ abstract class AgentNotificationsFixture {
+ @RunWith(RobolectricTestRunner::class)
+ @Config(sdk = [24, 26, 33, 36], manifest = Config.NONE)
+ class AgentNotificationsTest : AgentNotificationsFixture() {
++  private fun noOutput(id: String) = update(id, true) + mapOf(
++    "alert_group" to "environment/no-output-thread",
++    "alert_title" to "No output · 5m · Test thread",
++    "alert_body" to "Input: Question for you: Test project",
++    "activity_line_0" to "Input\tNo output · 5m · Test thread\tTest project",
++    "activity_phase" to "waiting_for_input",
++    "activity_active_count" to "3",
++    "activity_attention_count" to "1",
++  )
++
++  @Test
++  fun noOutputUsesDedicatedChannelCopyAndRealThreadLink() {
++    AgentNotifications.receive(context, noOutput("silent"))
++    val alert = manager.activeNotifications.single().notification
++    if (Build.VERSION.SDK_INT >= 26) {
++      assertEquals("agent-no-output", alert.channelId)
++      assertEquals(NotificationManager.IMPORTANCE_HIGH, manager.getNotificationChannel("agent-no-output").importance)
++    } else {
++      assertEquals(NotificationCompat.PRIORITY_HIGH, alert.priority)
++      assertEquals(Notification.DEFAULT_ALL, alert.defaults)
++    }
++    assertEquals("No output for 5m", alert.extras.getString(Notification.EXTRA_TITLE))
++    assertEquals("Test thread · Test project · still running", alert.extras.getString(Notification.EXTRA_TEXT))
++    assertEquals("t3code-dev://threads/environment/thread", shadowOf(alert.contentIntent).savedIntent.dataString)
++  }
++
++  @Test
++  fun foregroundNoOutputOnScreenStaysSuppressedOnRetry() {
++    lifecycle.currentState = Lifecycle.State.RESUMED
++    val push = noOutput("same-thread")
++    AgentNotifications.receive(context, push)
++    lifecycle.currentState = Lifecycle.State.CREATED
++    AgentNotifications.receive(context, push)
++    assertTrue(manager.activeNotifications.isEmpty())
++  }
++
++  @Test
++  @Config(sdk = [26, 33, 36])
++  fun noOutputAndRegularAlertChannelsCanBeDisabledIndependently() {
++    manager.getNotificationChannel("agent-no-output").importance = NotificationManager.IMPORTANCE_NONE
++    AgentNotifications.receive(context, noOutput("blocked-no-output"))
++    AgentNotifications.receive(context, update("regular", false))
++    assertEquals("agent-alerts", manager.activeNotifications.single().notification.channelId)
++    AgentNotifications.clear(context)
++    AgentNotifications.configure(context, "device", "user", "t3code-dev", true)
++    manager.getNotificationChannel("agent-no-output").importance = NotificationManager.IMPORTANCE_HIGH
++    manager.getNotificationChannel("agent-alerts").importance = NotificationManager.IMPORTANCE_NONE
++    AgentNotifications.receive(context, update("blocked-regular", false))
++    AgentNotifications.receive(context, noOutput("allowed-no-output"))
++    assertEquals("agent-no-output", manager.activeNotifications.single().notification.channelId)
++  }
++
++  @Test
++  fun noOutputFallbackHasIsolatedTagGroupAndReplayState() {
++    val now = System.currentTimeMillis()
++    AgentNotifications.receive(context, noOutput("same-id") + mapOf(
++      "alert_group" to "environment/thread",
++      "updated_at" to (now + 1000).toString(),
++    ))
++    for (status in listOf("Input", "Approval", "Done")) {
++      AgentNotifications.receive(context, update(if (status == "Input") "same-id" else status, false) + mapOf(
++        "updated_at" to now.toString(),
++        "alert_title" to status,
++      ))
++      assertEquals(2, manager.activeNotifications.size)
++      val regular = manager.activeNotifications.single { it.tag.startsWith("t3-agent-alert-thread:") }
++      val silent = manager.activeNotifications.single { it.tag.startsWith("t3-agent-no-output-thread:") }
++      assertEquals(status, regular.notification.extras.getString(Notification.EXTRA_TITLE))
++      assertFalse(regular.notification.group == silent.notification.group)
++    }
++    AgentNotifications.clear(context)
++    assertTrue(manager.activeNotifications.isEmpty())
++  }
++
++  @Test
++  fun ongoingCardCountsOnlyRealRowsAndSurvivesSyntheticOnlyPush() {
++    val push = noOutput("first") + mapOf(
++      "activity_line_1" to "Working\tTest thread\tTest project",
++      "activity_line_2" to "Working\tOther thread\tTest project",
++    )
++    AgentNotifications.receive(context, push)
++    val working = manager.activeNotifications.single { it.tag == "t3-agent-activity" }.notification
++    assertEquals("2 working", working.extras.getString(Notification.EXTRA_TITLE))
++    assertEquals("Test project · 2 active", working.extras.getCharSequence(Notification.EXTRA_SUB_TEXT).toString())
++    assertEquals("Working Test thread", working.extras.getCharSequence(Notification.EXTRA_TEXT).toString())
++    assertEquals("Open", working.actions.first().title.toString())
++    AgentNotifications.receive(context, noOutput("second"))
++    val preserved = manager.activeNotifications.single { it.tag == "t3-agent-activity" }.notification
++    assertEquals("2 working", preserved.extras.getString(Notification.EXTRA_TITLE))
++  }
++
+   @Test
+   fun alertHistoryEvictsOnlyTheOldestEntryAfterCapacity() {
+     lifecycle.currentState = Lifecycle.State.RESUMED
+@@ -471,7 +562,7 @@ class AgentNotificationsTest : AgentNotificationsFixture() {
      AgentNotifications.receive(context, data)
      val card = manager.activeNotifications.single().notification
      assertEquals("2 live", card.extras.getString(NotificationCompat.EXTRA_SHORT_CRITICAL_TEXT))
@@ -1462,10 +1790,11 @@
      assertEquals("Project · 2 active", card.extras.getString(Notification.EXTRA_SUB_TEXT))
      assertEquals(
        "Working Build feature\nDone Write tests",
-@@ -758,6 +758,46 @@
+@@ -757,6 +848,46 @@ class AgentNotificationsCompletionTest : AgentNotificationsFixture() {
+     "activity_expires_at" to expiresAt.toString(),
    )
 
-   @Test
++  @Test
 +  fun missedCompletionRepairsTheCardWithoutRingingOrOverwritingANewerPush() {
 +    val now = System.currentTimeMillis()
 +    val running = (update("start", true) - "alert_id") + ("updated_at" to now.toString())
@@ -1505,10 +1834,9 @@
 +    assertEquals(null, AgentNotifications.workingVersion(context, "device", "user"))
 +  }
 +
-+  @Test
+   @Test
    fun backgroundCompletionAlertsAndClearsOngoingActivity() {
      lifecycle.currentState = Lifecycle.State.RESUMED
-     AgentNotifications.receive(context, update("running", true))
 --- a/apps/mobile/src/features/agent-awareness/androidNotifications.ts
 +++ b/apps/mobile/src/features/agent-awareness/androidNotifications.ts
 @@ -5,6 +5,13 @@
@@ -1547,7 +1875,7 @@
  }
 --- a/apps/mobile/src/features/agent-awareness/remoteRegistration.test.ts
 +++ b/apps/mobile/src/features/agent-awareness/remoteRegistration.test.ts
-@@ -52,11 +52,17 @@
+@@ -52,11 +52,17 @@ import {
  } from "./remoteRegistration";
  import * as Notifications from "expo-notifications";
  import { Platform } from "react-native";
@@ -1566,7 +1894,7 @@
    configureAndroidAgentNotifications: vi.fn(),
    clearAndroidAgentNotifications: vi.fn(),
  }));
-@@ -794,7 +800,7 @@
+@@ -794,7 +800,7 @@ describe("makeRelayDeviceRegistrationRequest", () => {
      },
    );
 
@@ -1575,7 +1903,7 @@
      vi.spyOn(Platform, "OS", "get").mockReturnValue("android");
      vi.spyOn(Platform, "Version", "get").mockReturnValue(36);
      const registrations: Array<{
-@@ -814,11 +820,101 @@
+@@ -814,12 +820,109 @@ describe("makeRelayDeviceRegistrationRequest", () => {
        if (request.url.endsWith("/v1/mobile/devices")) {
          registrations.push(await request.json());
        }
@@ -1585,7 +1913,7 @@
      Constants.expoConfig!.extra = { relay: { url: "https://relay.example.test" } };
      return registrations;
    };
-+
+
 +  it.effect("repairs a missed Android finish on foreground even during replay cooldown", () => {
 +    const updatedAt = new Date().toISOString();
 +    const row = {
@@ -1653,8 +1981,15 @@
 +      snapshot.mockImplementationOnce(() => Response.json({ invalid: true }));
 +      yield* foreground;
 +      expect(reconcileAndroidWorking).toHaveBeenCalledTimes(1);
++      const noOutput = {
++        ...running,
++        threadId: "no-output-parent",
++        threadTitle: "No output · 5m · Parent",
++        phase: "waiting_for_input",
++        status: "Input",
++      };
 +      snapshot.mockImplementationOnce(() =>
-+        Response.json({ aggregate: { ...active, activities: [running, row] } }),
++        Response.json({ aggregate: { ...active, activeCount: 2, activities: [noOutput, running, row] } }),
 +      );
 +      yield* foreground;
 +      expect(reconcileAndroidWorking).toHaveBeenLastCalledWith("device-1", "user-a", "456", {
@@ -1674,28 +2009,61 @@
 +      Effect.provide(layerRelayTest),
 +    );
 +  });
-
++
    it.effect("does not report notifications ready when its push token lookup fails", () => {
      const registrations = stubAndroidDeviceRelay();
-@@ -943,7 +1039,10 @@
+     vi.mocked(Notifications.getDevicePushTokenAsync).mockRejectedValue(
+@@ -902,8 +1005,8 @@ describe("makeRelayDeviceRegistrationRequest", () => {
+     );
+   });
+
+-  it.effect.each(["blocked", "unavailable"] as const)(
+-    "keeps Android push delivery registered when the alert channel is %s",
++  it.effect.each(["blocked", "regular-only", "no-output-only", "unavailable"] as const)(
++    "keeps Android push delivery registered when alert channels are %s",
+     (channelState) => {
+       vi.mocked(loadPreferences).mockResolvedValue({ liveActivitiesEnabled: true });
+       vi.spyOn(Platform, "OS", "get").mockReturnValue("android");
+@@ -912,11 +1015,15 @@ describe("makeRelayDeviceRegistrationRequest", () => {
+         type: "android",
+         data: "fcm-token",
+       });
+-      vi.mocked(Notifications.getNotificationChannelAsync).mockResolvedValue({
+-        id: "agent-alerts",
+-        name: "Agent alerts",
+-        importance: Notifications.AndroidImportance.NONE,
+-      } as Awaited<ReturnType<typeof Notifications.getNotificationChannelAsync>>);
++      vi.mocked(Notifications.getNotificationChannelAsync).mockImplementation(async (id) => ({
++        id,
++        name: id,
++        importance:
++          (id === "agent-alerts" && channelState === "regular-only") ||
++          (id === "agent-no-output" && channelState === "no-output-only")
++            ? Notifications.AndroidImportance.HIGH
++            : Notifications.AndroidImportance.NONE,
++      }) as Awaited<ReturnType<typeof Notifications.getNotificationChannelAsync>>);
+       if (channelState === "unavailable") {
+         vi.mocked(Notifications.getNotificationChannelAsync).mockRejectedValue(
+           new Error("Android channel lookup failed"),
+@@ -943,7 +1050,10 @@ describe("makeRelayDeviceRegistrationRequest", () => {
          yield* runBackgroundOperations();
          expect(registrations.at(-1)).toMatchObject({
            pushToken: "fcm-token",
 -          preferences: { notificationsEnabled: false, liveActivitiesEnabled: true },
 +          preferences: {
-+            notificationsEnabled: channelState === "unavailable",
++            notificationsEnabled: channelState !== "blocked",
 +            liveActivitiesEnabled: true,
 +          },
          });
          expect(getAgentAwarenessRegistrationStatus()).toBe("registered");
 
-@@ -952,7 +1051,10 @@
+@@ -952,7 +1062,10 @@ describe("makeRelayDeviceRegistrationRequest", () => {
          yield* runBackgroundOperations();
          expect(registrations.at(-1)).toMatchObject({
            pushToken: "rotated-fcm-token",
 -          preferences: { notificationsEnabled: false, liveActivitiesEnabled: true },
 +          preferences: {
-+            notificationsEnabled: channelState === "unavailable",
++            notificationsEnabled: channelState !== "blocked",
 +            liveActivitiesEnabled: true,
 +          },
          });
@@ -1711,21 +2079,36 @@
    configureAndroidAgentNotifications,
    clearAndroidAgentNotifications,
  } from "./androidNotifications";
-@@ -373,7 +375,8 @@
+@@ -365,15 +367,22 @@ const nativePushTokenRegistration = Effect.fn("remoteRegistration.nativePushToke
+       permissions.granted &&
+       (Platform.OS === "android" && Number(Platform.Version) >= 26
+         ? yield* Effect.tryPromise({
+-            try: () => Notifications.getNotificationChannelAsync("agent-alerts"),
++            try: () =>
++              Promise.all([
++                Notifications.getNotificationChannelAsync("agent-alerts"),
++                Notifications.getNotificationChannelAsync("agent-no-output"),
++              ]),
+             catch: (cause) =>
+               new AgentAwarenessOperationError({
+                 operation: "read-notification-permissions",
+                 cause,
                }),
            }).pipe(
-             Effect.map((channel) => channel?.importance !== Notifications.AndroidImportance.NONE),
+-            Effect.map((channel) => channel?.importance !== Notifications.AndroidImportance.NONE),
 -            Effect.orElseSucceed(() => false),
++            Effect.map((channels) =>
++              channels.some((channel) => channel?.importance !== Notifications.AndroidImportance.NONE),
++            ),
 +            // A failed lookup is not an opt-out. Android still enforces a blocked channel locally.
 +            Effect.orElseSucceed(() => true),
            )
          : true);
      if (generation !== deviceRegistrationGeneration) return null;
-@@ -657,6 +660,61 @@
-     }),
+@@ -658,6 +667,63 @@ const readAgentActivitySnapshot: () => Effect.Effect<
    ),
  );
-+
+
 +// Read directly on foreground when the phone still shows work. A device
 +// registration may be cached and its silent replay also travels over FCM.
 +const repairAndroidWorking = Effect.fn("remoteRegistration.repairAndroidWorking")(function* (
@@ -1746,11 +2129,13 @@
 +    reconcileAndroidWorking(deviceId, userId, version, {});
 +    return;
 +  }
-+  const rows = aggregate.activities;
++  const rows = aggregate.activities.filter((row) => !row.threadId.startsWith("no-output-"));
 +  const hero = rows[0];
 +  const terminal = rows.filter((row) => row.phase === "completed" || row.phase === "failed");
-+  if (!hero || !terminal.length || (aggregate.activeCount === 0 && terminal.length !== rows.length))
-+    return;
++  const activeCount = rows.length === aggregate.activities.length
++    ? aggregate.activeCount
++    : rows.length - terminal.length;
++  if (!hero || !terminal.length || (activeCount === 0 && terminal.length !== rows.length)) return;
 +  // Match the relay's absolute card expiry, including when a side chat finishes
 +  // before its parent. A foreground read must never extend a task's lifetime.
 +  const expires = Math.max(
@@ -1767,8 +2152,8 @@
 +  if (!Number.isFinite(expires)) return;
 +  const clean = (text: string) => text.replace(/\s+/g, " ").trim();
 +  reconcileAndroidWorking(deviceId, userId, version, {
-+    active: String(aggregate.activeCount > 0),
-+    activity_active_count: String(aggregate.activeCount),
++    active: String(activeCount > 0),
++    activity_active_count: String(activeCount),
 +    activity_phase: hero.phase,
 +    activity_path: hero.deepLink,
 +    activity_expires_at: String(expires),
@@ -1780,10 +2165,11 @@
 +    ),
 +  });
 +});
-
++
  const registerLiveActivityWithRelay = Effect.fn("remoteRegistration.registerLiveActivityWithRelay")(
    function* (
-@@ -817,6 +875,14 @@
+     body: RelayLiveActivityRegistrationRequest,
+@@ -817,6 +883,14 @@ const registerDevice = Effect.fn("remoteRegistration.registerDevice")(function*
        relayTokenProviderIdentity,
        preferences.liveActivitiesEnabled !== false,
      );
@@ -2200,3 +2586,28 @@
      serialize,
      load,
      enqueue,
+diff --git a/apps/mobile/src/features/agent-awareness/notificationPermissions.ts b/apps/mobile/src/features/agent-awareness/notificationPermissions.ts
+index 5f6a16e..7756871 100644
+--- a/apps/mobile/src/features/agent-awareness/notificationPermissions.ts
++++ b/apps/mobile/src/features/agent-awareness/notificationPermissions.ts
+@@ -44,10 +44,16 @@ export const requestAgentNotificationPermission: Effect.Effect<
+   if (Platform.OS === "android") {
+     yield* Effect.tryPromise({
+       try: () =>
+-        Notifications.setNotificationChannelAsync("agent-alerts", {
+-          name: m(msg("Agent alerts")),
+-          importance: Notifications.AndroidImportance.HIGH,
+-        }),
++        Promise.all([
++          Notifications.setNotificationChannelAsync("agent-alerts", {
++            name: m(msg("Agent alerts")),
++            importance: Notifications.AndroidImportance.HIGH,
++          }),
++          Notifications.setNotificationChannelAsync("agent-no-output", {
++            name: m(msg("No output alerts")),
++            importance: Notifications.AndroidImportance.HIGH,
++          }),
++        ]),
+       catch: (cause) => new NotificationPermissionRequestError({ cause }),
+     });
+   }

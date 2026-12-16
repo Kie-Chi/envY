@@ -3,13 +3,13 @@
 import re
 import subprocess
 
+from envy.agent_models import API_CHOICES, ENDPOINT_PROTOCOLS
 from envy.evaluation import machine_manifest
 
 
 ADAPTERS = ("claude-code", "codex", "openai-compatible-cli", "pi", "stepgo")
 AGENT_UPDATE_TARGETS = ("claude", "codex", "pi", "amux", "all")
 _AGENT_FIELDS = ("adapter", "endpoint", "credential", "model", "contextWindow", "maxTokens", "command", "additionalSettings")
-_PROTOCOLS = ("openai-compatible", "anthropic-compatible", "native")
 _KINDS = ("api-key", "token", "basic")
 
 
@@ -73,8 +73,6 @@ def complete_agent_update_targets(ctx, incomplete):
 
 
 def complete_apis(ctx, incomplete):
-    from envy.agent import API_CHOICES
-
     return _matches(API_CHOICES, incomplete, "wire API")
 
 
@@ -168,7 +166,7 @@ def complete_agent_values(ctx, incomplete):
         if field == "moreThinking":
             return _matches(("true", "false"), incomplete, path)
     elif namespace == "llm.endpoints" and field == "protocol":
-        return _matches(_PROTOCOLS, incomplete, path)
+        return _matches(ENDPOINT_PROTOCOLS, incomplete, path)
     elif namespace == "llm.credentials":
         if field == "kind":
             return _matches(_KINDS, incomplete, path)

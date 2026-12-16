@@ -681,7 +681,7 @@ function Report(
         )?.projection.turnItems
       : undefined;
   const silent = live && items && silentTurn(live.run, items, now, preferences);
-  const warningKey = silent
+  const warningKey = device === "mobile" && silent
     ? JSON.stringify([thread.environmentId, thread.id, silent.id, silent.since])
     : null;
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- deliver each idle notification once to the platform alert service

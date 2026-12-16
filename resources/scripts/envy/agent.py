@@ -21,7 +21,10 @@ import typer
 from envy import error, log
 from envy.agent_auth import update_auth
 from envy.schemas.common.config import valid_thinking_level_map
-from envy.agent_models import API_CHOICES, MODEL_DEFAULT_FIELDS, MODEL_LIMIT_FIELDS, model_bindings, profile_fields
+from envy.agent_models import (
+    API_CHOICES, ENDPOINT_PROTOCOLS, GEMINI_API, MODEL_DEFAULT_FIELDS, MODEL_LIMIT_FIELDS,
+    gemini_config_error, model_bindings, profile_fields,
+)
 from envy.agent_codex import CATALOG_NAME, model_catalog
 from envy.agent_completion import (
     complete_adapters,
@@ -68,7 +71,6 @@ _AGENT_FIELDS = (
     "credential", "endpoint", "maxTokens", "model", "models", "moreThinking", "profile", "skills", "thinkingLevelMap",
 )
 _ENDPOINT_FIELDS = ("baseUrl", "protocol")
-_ENDPOINT_PROTOCOLS = ("anthropic-compatible", "native", "openai-compatible")
 _CREDENTIAL_FIELDS = ("kind", "secretPath")
 _CREDENTIAL_KINDS = ("api-key", "basic", "token")
 _NAMESPACE_RE = re.compile(
@@ -257,8 +259,8 @@ def _validate_issues(values: dict[str, Any]) -> list[error.ConfigError]:
                 issues.append(error.unknown_field(path, _ENDPOINT_FIELDS))
             elif not isinstance(value, str):
                 issues.append(error.invalid_type(path, "a string"))
-            elif field == "protocol" and value not in _ENDPOINT_PROTOCOLS:
-                issues.append(error.invalid_choice(path, _ENDPOINT_PROTOCOLS))
+            elif field == "protocol" and value not in ENDPOINT_PROTOCOLS:
+                issues.append(error.invalid_choice(path, ENDPOINT_PROTOCOLS))
             elif field == "baseUrl" and not value.startswith(("http://", "https://")):
                 issues.append(error.invalid_value(path, "expected an http:// or https:// URL"))
         else:
@@ -326,8 +328,16 @@ def _validate_issues(values: dict[str, Any]) -> list[error.ConfigError]:
             continue
         path = f"envy.agents.{name}.models"
         profile = _profile_values(values).get(item.get("profile"), {})
-        if item.get("adapter") != "pi" and (item.get("thinkingLevelMap") is not None or profile.get("thinkingLevelMap") is not None):
-            issues.append(error.invalid_value(f"envy.agents.{name}.thinkingLevelMap", "thinkingLevelMap requires the pi adapter"))
+        adapter = item.get("adapter")
+        if adapter != "pi":
+            if item.get("thinkingLevelMap") is not None or profile.get("thinkingLevelMap") is not None:
+                issues.append(error.invalid_value(f"envy.agents.{name}.thinkingLevelMap", "thinkingLevelMap requires the pi adapter"))
+            if any(gemini_config_error(
+                adapter, _nested_value(values, "envy.llm.endpoints", selection.get("endpoint"), "protocol"),
+                selection.get("api"),
+            ) for selection in (item, profile)):
+                issues.append(error.invalid_value(f"envy.agents.{name}.endpoint", "Gemini requires the pi adapter"))
+                continue
         supports_models = (name, item.get("adapter")) in {("pi", "pi"), ("codex", "codex")}
         if item.get("models") and not supports_models:
             issues.append(error.invalid_value(path, "model lists require the pi or codex agent with its matching adapter"))
@@ -486,7 +496,7 @@ def config_view(
             add_field(
                 f"envy.llm.endpoints.{name}.protocol",
                 endpoint.get("protocol"),
-                ["openai-compatible", "anthropic-compatible", "native"],
+                list(ENDPOINT_PROTOCOLS),
             )
 
     for name, credential in sorted(credentials.items()):
@@ -612,30 +622,32 @@ def _runtime_env(values: dict[str, Any], agent: dict[str, Any], secrets: dict[st
     credential_name = agent.get("credential")
     secret_path = _nested_value(values, "envy.llm.credentials", str(credential_name), "secretPath", "") if credential_name else ""
     api = agent.get("api") or ("anthropic-messages" if endpoint.get("protocol") == "anthropic-compatible" else "openai-completions")
+    is_gemini = api == GEMINI_API
     prefix = "ANTHROPIC" if api == "anthropic-messages" or adapter == "claude-code" else ("STEPFUN" if adapter == "stepgo" else "OPENAI")
     lines = [
         "unset OPENAI_BASE_URL OPENAI_API_KEY OPENAI_MODEL ANTHROPIC_BASE_URL ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_MODEL STEPFUN_BASE_URL STEPFUN_API_KEY STEPFUN_MODEL",
     ]
-    if endpoint.get("baseUrl"):
+    if not is_gemini and endpoint.get("baseUrl"):
         lines.append(f"export {prefix}_BASE_URL={shlex.quote(str(endpoint['baseUrl']))}")
     secret = _secret_value(secrets, secret_path)
-    if secret:
+    if not is_gemini and secret:
         lines.append(f"export {prefix}_API_KEY={shlex.quote(secret)}")
         if prefix == "ANTHROPIC":
             lines.append(f"export ANTHROPIC_AUTH_TOKEN={shlex.quote(secret)}")
     if agent.get("model"):
-        lines.append(f"export {prefix}_MODEL={shlex.quote(str(agent['model']))}")
+        if not is_gemini:
+            lines.append(f"export {prefix}_MODEL={shlex.quote(str(agent['model']))}")
         lines.append(f"export ENVY_AGENT_MODEL={shlex.quote(str(agent['model']))}")
     else:
         lines.append("unset ENVY_AGENT_MODEL")
     if bindings and adapter == "pi":
         lines.append(f"export ENVY_AGENT_PROVIDER={shlex.quote(bindings[0]['provider'])}")
-        if agent.get("models"):
-            keys = {entry["keyVariable"]: entry["selection"]["credential"] for entry in bindings}
-            for variable, credential in keys.items():
-                if credential is not None:
-                    path = values.get(f"envy.llm.credentials.{credential}.secretPath")
-                    lines.append(f"export {variable}={shlex.quote(_secret_value(secrets, path))}")
+        keys = {entry["keyVariable"]: entry["selection"]["credential"]
+                for entry in bindings if entry["isolatedKey"]}
+        for variable, credential in keys.items():
+            if credential is not None:
+                path = values.get(f"envy.llm.credentials.{credential}.secretPath")
+                lines.append(f"export {variable}={shlex.quote(_secret_value(secrets, path))}")
     lines.append("export GPT_IMAGE_MODEL_NAME=gpt-image-2")
     return "\n".join(lines) + "\n"
 
@@ -657,7 +669,7 @@ def _pi_model_data(agent: dict[str, Any], api: str) -> dict[str, Any]:
     # Keep in sync with modules/agents/providers/pi/default.nix: adaptive-thinking Anthropic
     # models reject the thinking.type=disabled request Pi sends for "off".
     thinking_level_map: dict[str, str | None] = {"off": None} if api == "anthropic-messages" else {}
-    if agent.get("moreThinking"):
+    if agent.get("moreThinking") and api != GEMINI_API:
         thinking_level_map.update({"xhigh": "xhigh", "max": "max", "ultra": "ultra"})
     if api in ("openai-completions", "openai-responses") and (
         model == "gpt-6.1-sol" or model.startswith("gpt-6.1-sol-")
@@ -1283,7 +1295,7 @@ def cmd_set(
 def cmd_add(
     name: str = typer.Argument(...),
     adapter: str = typer.Option(..., "--adapter", autocompletion=complete_adapters),
-    api: Optional[str] = typer.Option(None, "--api", help="Pi wire API override: openai-completions, openai-responses, or anthropic-messages", autocompletion=complete_apis),
+    api: Optional[str] = typer.Option(None, "--api", help="Pi wire API override: " + ", ".join(API_CHOICES), autocompletion=complete_apis),
     endpoint: Optional[str] = typer.Option(None, "--endpoint", autocompletion=complete_endpoints),
     credential: Optional[str] = typer.Option(None, "--credential", autocompletion=complete_credentials),
     model: Optional[str] = typer.Option(None, "--model"),

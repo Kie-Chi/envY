@@ -138,6 +138,36 @@ class AgentModelsTests(unittest.TestCase):
         self.assertEqual(len({entry["apiKey"] for entry in bindings}), 2)
         self.assertEqual(set(providers), set(self.providers(models=list(reversed(self.models)))))
 
+    def test_gemini_protocol_refreshes_profile_with_scoped_credential(self):
+        base_url = "https://g.example/gemini/v1beta"
+        values = self.values | {
+            "envy.agents.pi.models": [],
+            "envy.agents.pi.profile": "gemini",
+            "envy.llm.endpoints.g.baseUrl": base_url,
+            "envy.llm.endpoints.g.protocol": "gemini-compatible",
+            "envy.agentProfiles.gemini.endpoint": "g",
+            "envy.agentProfiles.gemini.credential": "b",
+            "envy.agentProfiles.gemini.model": "gemini-test",
+        }
+        self.assertEqual(agent._validate_values(values), [])
+        agent.refresh_runtime(values=values)
+        provider = json.loads(self.pi_models.read_text())["providers"]["envy-pi"]
+        self.assertEqual((provider["api"], provider["baseUrl"]), ("google-generative-ai", base_url))
+        self.assertRegex(provider["apiKey"], r"^[$]ENVY_PI_KEY_[A-F0-9]{16}$")
+        self.assertNotIn("fake-b", self.pi_models.read_text())
+        rendered = (self.home / "runtime" / "pi.env").read_text()
+        self.assertIn(f"export {provider['apiKey'][1:]}=fake-b", rendered)
+        self.assertNotIn("export OPENAI_API_KEY=", rendered)
+        self.assertNotIn("export GEMINI_API_KEY=", rendered)
+        for adapter in ("codex", "claude-code", "stepgo"):
+            non_pi = values | {"envy.agents.other.adapter": adapter, "envy.agents.other.profile": "gemini"}
+            self.assertIn("envy.agents.other.endpoint", agent._validate_values(non_pi))
+        before = self.pi_models.read_bytes()
+        incompatible = values | {"envy.agentProfiles.gemini.api": "openai-completions"}
+        with self.assertRaisesRegex(ValueError, "gemini-compatible endpoints require google-generative-ai"):
+            agent.refresh_runtime(values=incompatible)
+        self.assertEqual(self.pi_models.read_bytes(), before)
+
     def test_legacy_default_is_included_and_profile_default_deduplicated(self):
         bindings = model_bindings(self.values, self.config(model="default", endpoint="a", credential="a"))
         self.assertEqual(bindings[0]["selection"]["model"], "default")

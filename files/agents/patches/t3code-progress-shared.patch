@@ -1,0 +1,2312 @@
+--- a/packages/client-runtime/package.json
++++ b/packages/client-runtime/package.json
+@@ -531,6 +531,10 @@
+       "types": "./src/work-log/itemDetail.ts",
+       "default": "./src/work-log/itemDetail.ts"
+     },
++    "./progress": {
++      "types": "./src/progress.ts",
++      "default": "./src/progress.ts"
++    },
+     "./work-log/turn-activity": {
+       "types": "./src/work-log/turnActivity.ts",
+       "default": "./src/work-log/turnActivity.ts"
+--- /dev/null
++++ b/packages/client-runtime/src/progress.test.ts
+@@ -0,0 +1,706 @@
++import { DateTime } from "effect";
++import { describe, expect, it, vi, onTestFinished } from "vite-plus/test";
++import {
++  ThreadId,
++  type SharedDraft,
++  MessageId,
++  RunId,
++  defaultProgressPreferences,
++  quietCompletion,
++  DEFAULT_SERVER_SETTINGS,
++} from "@t3tools/contracts";
++import type { EnvironmentThreadShell, ThreadStructure } from "./state/models.ts";
++import {
++  activityStart,
++  progressClock,
++  duration,
++  report,
++  reportRuns,
++  sessionDuration,
++  silentTurn,
++  watchesTurn,
++  elapsed,
++  catchUp,
++  catchUpPage,
++  catchUpSummary,
++  resultVisit,
++  completionVisit,
++  threadLabel,
++  readingPosition,
++  receiveTransfer,
++  createDraftSync,
++  draftBase,
++  deliveredDraft,
++  type DraftStamp,
++  type DraftWriter,
++  type DraftStatus,
++} from "./progress.ts";
++
++describe("shared draft synchronization", () => {
++  const threadId = ThreadId.make("test");
++  const snapshot = (version: number, text: string, editId = "peer-" + version) => ({
++    version,
++    text,
++    editId,
++  });
++  function setup(text = "", stamp?: DraftStamp) {
++    vi.useFakeTimers();
++    const local = { text, stamp };
++    let notify = () => {};
++    let blocked = false;
++    let status: DraftStatus = { state: "syncing" };
++    let count = 0;
++    const write = vi.fn<DraftWriter>(async (input) =>
++      snapshot(input.version + 1, input.text, input.editId),
++    );
++    const source = {
++      subscribe: (listener: () => void) => {
++        notify = listener;
++        return () => {
++          notify = () => {};
++        };
++      },
++      read: () => (blocked ? null : { ...local }),
++      save: (next: DraftStamp, value?: string) => {
++        local.stamp = next;
++        local.text = value ?? local.text;
++        notify();
++      },
++      newId: () => "local-" + ++count,
++    };
++    function mount() {
++      const sync = createDraftSync(threadId, source, write, (next) => {
++        status = next;
++      });
++      const stop = sync.start();
++      return { ...sync, stop };
++    }
++    onTestFinished(() => {
++      vi.clearAllTimers();
++      vi.useRealTimers();
++    });
++    return {
++      ...mount(),
++      remount: mount,
++      write,
++      local,
++      status: () => status,
++      edit(value: string) {
++        local.text = value;
++        notify();
++      },
++      block(value: boolean) {
++        blocked = value;
++        notify();
++      },
++      deliver: (sent: DraftStamp) =>
++        deliveredDraft(threadId, "message", sent, () => local.stamp, source.save, write),
++    };
++  }
++  const settle = () => vi.advanceTimersByTimeAsync(400);
++  it("replaces the complete prompt without echo or duplicate and resumes the last base", async () => {
++    const device = setup();
++    device.receive(snapshot(1, "ABC"));
++    expect(device.local.text).toBe("ABC");
++    device.edit("ABCD");
++    device.edit("ABCDEF");
++    await settle();
++    expect(device.write).toHaveBeenCalledExactlyOnceWith({
++      threadId,
++      version: 1,
++      text: "ABCDEF",
++      editId: "local-1",
++    });
++    device.receive(snapshot(1, "stale"));
++    expect(device.local.text).toBe("ABCDEF");
++    device.stop();
++    const restored = device.remount();
++    restored.receive(snapshot(3, ""));
++    expect(device.local.text).toBe("");
++    restored.receive(snapshot(4, "new"));
++    device.edit("");
++    await settle();
++    expect(device.write.mock.lastCall?.[0]).toMatchObject({ version: 4, text: "" });
++    expect(device.status().state).toBe("synced");
++  });
++  it.each(["local", "remote", "both"] as const)(
++    "keeps offline edits until conflict resolution with %s",
++    async (choice) => {
++      const device = setup("offline", draftBase(snapshot(1, "old")));
++      device.receive(snapshot(2, "other"));
++      const previous = device.status();
++      device.receive(snapshot(3, "newer"));
++      device.resolve(choice, previous);
++      await settle();
++      expect(device.status().state).toBe("conflict");
++      expect(device.write).not.toHaveBeenCalled();
++      expect(device.local.text).toBe("offline");
++      device.resolve(choice, device.status());
++      await settle();
++      expect(device.local.text).toBe(
++        choice === "local" ? "offline" : choice === "remote" ? "newer" : "offline\n\nnewer",
++      );
++      expect(device.write).toHaveBeenCalledTimes(choice === "remote" ? 0 : 1);
++      expect(device.status().state).toBe("synced");
++    },
++  );
++  it("retains a new message when a peer clears the sent version", async () => {
++    const device = setup();
++    device.receive(snapshot(8, "sent"));
++    device.edit("next");
++    device.receive(snapshot(9, ""));
++    await settle();
++    expect(device.local.text).toBe("next");
++    expect(device.write).not.toHaveBeenCalled();
++    expect(device.status().state).toBe("conflict");
++  });
++  it("keeps typing after a local acknowledgement and never replays a late echo", async () => {
++    const device = setup();
++    device.receive(snapshot(1, "A"));
++    const reply = Promise.withResolvers<SharedDraft>();
++    device.write.mockReturnValueOnce(reply.promise);
++    device.edit("AB");
++    await settle();
++    device.edit("ABC");
++    device.receive(snapshot(2, "AB", "local-1"));
++    reply.resolve(snapshot(2, "AB", "local-1"));
++    await settle();
++    expect(device.write.mock.lastCall?.[0]).toMatchObject({ text: "ABC", version: 2 });
++    expect(device.local.text).toBe("ABC");
++    expect(device.status().state).toBe("synced");
++  });
++  it("keeps an interrupted write across navigation and rejects an older pending upload", async () => {
++    const device = setup();
++    device.receive(snapshot(1, "text"));
++    device.edit("last keystroke");
++    device.stop();
++    expect(device.write).toHaveBeenCalledTimes(1);
++    const resumed = device.remount();
++    resumed.receive(snapshot(2, "last keystroke", "local-1"));
++    device.edit("competing");
++    device.write.mockResolvedValueOnce(snapshot(3, "winner"));
++    await settle();
++    expect(device.status().state).toBe("conflict");
++    expect(device.local.text).toBe("competing");
++  });
++  it("never re-uploads an old draft over a persisted empty version", async () => {
++    const device = setup("stale");
++    device.receive(snapshot(5, ""));
++    await settle();
++    expect(device.status().state).toBe("conflict");
++    expect(device.write).not.toHaveBeenCalled();
++  });
++  it("pauses for protected editors, local references, commands and oversized drafts", async () => {
++    const device = setup();
++    device.block(true);
++    device.receive(snapshot(1, "peer"));
++    expect(device.local.text).toBe("");
++    device.block(false);
++    expect(device.local.text).toBe("peer");
++    for (const text of [
++      "@/private/foo ",
++      "[foo](./foo)",
++      "/clear",
++      "file:///secret",
++      "[ctx](t3-context://x)",
++      "x".repeat(32769),
++    ]) {
++      device.edit(text);
++      await settle();
++    }
++    expect(device.write).not.toHaveBeenCalled();
++    device.edit("resume");
++    await settle();
++    expect(device.write).toHaveBeenCalledOnce();
++  });
++  it("clears only on acknowledgement, then publishes text entered while sending", async () => {
++    const device = setup();
++    device.receive(snapshot(1, "sent"));
++    const sent = device.local.stamp!;
++    device.block(true);
++    device.edit("");
++    await settle();
++    expect(device.write).not.toHaveBeenCalled();
++    device.edit("next");
++    await device.deliver(sent);
++    expect(device.write.mock.lastCall?.[0]).toMatchObject({
++      text: "",
++      version: 1,
++      editId: "message",
++    });
++    device.block(false);
++    // The delivery RPC has replied but the stream has not caught up yet.
++    await settle();
++    expect(device.local.text).toBe("next");
++    expect(device.write.mock.lastCall?.[0]).toMatchObject({ text: "next", version: 2 });
++  });
++  it("keeps edits when a write fails, then retries against the same base", async () => {
++    const device = setup("offline", draftBase(snapshot(1, "old")));
++    device.write.mockResolvedValueOnce(null);
++    device.receive(snapshot(1, "old"));
++    await settle();
++    expect(device.status().state).toBe("offline");
++    await vi.advanceTimersByTimeAsync(2500);
++    expect(device.status().state).toBe("synced");
++    expect(device.write.mock.lastCall?.[0]).toMatchObject({ text: "offline", version: 1 });
++  });
++});
++
++const id = RunId.make("r1");
++const rows = (...items: object[]) =>
++  items.map((item) => ({
++    visibility: "local",
++    item: { runId: id, ...item },
++  })) as unknown as ThreadStructure["visibleTurnItems"];
++const time = (epochMilliseconds: number) => DateTime.makeUnsafe(epochMilliseconds);
++const begin = "2026-01-01T12:00:00.000Z";
++const run = {
++  id,
++  startedAt: time(1000),
++  completedAt: null,
++  status: "running",
++} as unknown as ThreadStructure["runs"][number];
++const base = {
++  type: "command_execution",
++  id: "first",
++  status: "running",
++  runId: id,
++  input: "npm test",
++  updatedAt: time(1000),
++  startedAt: time(1000),
++};
++const data = (...turnItems: object[]) =>
++  report(
++    {
++      turnItems,
++      checkpoints: [],
++      nodes: [],
++      attempts: [],
++      providerTurns: [],
++    } as unknown as ThreadStructure,
++    run,
++  );
++
++describe("Turn report", () => {
++  const previous = {
++    ...run,
++    ordinal: 1,
++    userMessageId: MessageId.make("prompt"),
++    status: "completed" as const,
++    completedAt: time(3000),
++  };
++  const latest = { ...run, id: RunId.make("r2"), ordinal: 2, startedAt: time(5000) };
++  const projection = (...items: object[]) =>
++    ({
++      runs: [
++        latest,
++        { ...previous, ordinal: 3, status: "rolled_back" },
++        previous,
++        { ...latest, ordinal: 4, status: "queued" },
++      ],
++      turnItems: items,
++      visibleTurnItems: rows(...items),
++      nodes: [{ id: "node", kind: "root_turn", runId: id }],
++      attempts: [],
++      providerTurns: [
++        {
++          nodeId: "node",
++          turnTokenUsage: { usageStatus: "complete", inputTokens: 8, outputTokens: 2 },
++        },
++      ],
++      checkpoints: [
++        {
++          runId: id,
++          appRunOrdinal: 1,
++          status: "ready",
++          files: [{ path: "file.ts" }],
++          filesTotal: { count: 2, additions: 3, deletions: 1 },
++        },
++      ],
++    }) as unknown as ThreadStructure;
++  it("keeps run order and session times when earlier activity pages are absent", () => {
++    const p = projection();
++    const runs = reportRuns(p);
++    expect(runs).toEqual([previous, latest]);
++    expect(sessionDuration(runs, 9000)).toBe("6 s");
++    const incomplete = { ...previous, completedAt: null };
++    expect(elapsed(incomplete, 9000)).toBeNull();
++    expect(sessionDuration([incomplete, latest], 9000)).toBe("≥4 s");
++    const result = report(p, previous, { hasMoreHistory: true });
++    expect(result.page).toEqual({ throughEntryId: "prompt", detach: true });
++    expect(result).toMatchObject({
++      commands: null,
++      totals: { count: 2, additions: 3, deletions: 1 },
++      tokens: 10,
++    });
++    expect(result.checkpoint?.appRunOrdinal).toBe(1);
++  });
++  it("fills a gap, then deferred work, and sorts commands independently of page arrival", () => {
++    const prompt = {
++      runId: id,
++      type: "user_message",
++      messageId: previous.userMessageId,
++      ordinal: 1,
++    };
++    const second = { ...base, ordinal: 3, id: "b", outputOmitted: true };
++    const first = { ...base, ordinal: 2 };
++    const p = projection(prompt, { ...second, deferredWork: { cursor: "work" } });
++    const gap = { ordinal: 3, seamItemId: "b" };
++    expect(report(p, previous, { hasMoreHistory: false, gaps: [gap] }).page).toEqual({
++      gapSeamItemId: "b",
++    });
++    const partial = report(p, previous);
++    expect(partial.page).toEqual({ workAnchorId: "b" });
++    expect(partial.commands).toBe("≥1");
++    const result = report(
++      projection(prompt, second, first, { ...base, runId: latest.id }),
++      previous,
++      { hasMoreHistory: true },
++    );
++    expect(result.log.map((c) => c.id)).toEqual(["first", "b"]);
++    expect(result.partial).toBe(false);
++    expect(result.tests).toEqual([]);
++    expect(result.state).toBe("completed");
++    expect(data(base).state).toBe("Running command");
++    expect(data(base, { type: "secret_request", runId: id, status: "pending" }).state).toBe(
++      "Waiting for input",
++    );
++    expect(data({ ...base, status: "completed" }).state).toBe("Working");
++  });
++});
++
++it("keeps preview labels and code without Markdown punctuation", () => {
++  expect(catchUpSummary("## Done **Updated** [tests](file.ts) for `foo_bar`.")).toBe(
++    "Done Updated tests for foo_bar.",
++  );
++});
++
++describe("Working timer", () => {
++  it("uses work log units on both sides of a tick", () => {
++    expect(duration(-300)).toBe("0 s");
++    expect(duration(38)).toBe("38 ms");
++    expect(duration(12930)).toBe("12.9 s");
++    expect(duration(60000)).toBe("1m 0s");
++    expect(duration(3661000)).toBe("1h 1m 1s");
++  });
++  it("starts with the turn, resets on each new call or thought and ignores output, completion and unrelated runs", () => {
++    expect(activityStart([], id, begin)?.start).toBe(Date.parse(begin));
++    const next = { ...base, id: "second", startedAt: time(3000) };
++    const thought = { type: "reasoning", id: "thought", startedAt: time(4500) };
++    const clock = (now: number, ...items: object[]) =>
++      duration(now - activityStart(rows(...items), id, begin)!.start!);
++    expect(clock(3000, base)).toBe("2 s");
++    expect(clock(3000, base, next)).toBe("0 s");
++    expect(clock(4000, base, { ...next, status: "completed", updatedAt: time(4000) })).toBe("1 s");
++    expect(clock(4500, next, thought)).toBe("0 s");
++    expect(clock(7500, thought, { id: "steer", type: "user_message", inputIntent: "steer" })).toBe(
++      "3 s",
++    );
++    expect(
++      clock(7500, thought, { ...base, toolNonExecutionKind: "note", startedAt: time(7400) }),
++    ).toBe("3 s");
++    expect(clock(8500, next, { ...thought, text: "more" }, { ...base, runId: "different" })).toBe(
++      "4 s",
++    );
++    expect(clock(9000, thought, { ...thought, id: "next", startedAt: time(9000) })).toBe("0 s");
++    expect(elapsed(run, 9000)).toBe(8000);
++  });
++  it("retains a missing start until the item changes and restores known starts on reconnect", () => {
++    const thought = { type: "reasoning", id: "a", startedAt: null };
++    const start = activityStart(rows(thought), id, begin);
++    const a = progressClock(null, start, 1000);
++    expect(progressClock(a, start, 3000)).toBe(a);
++    expect(progressClock(a, { id: "a", start: 2500 }, 3000)).toBe(a);
++    expect(
++      progressClock(a, activityStart(rows({ ...thought, id: "b" }), id, begin), 3000)?.start,
++    ).toBe(3000);
++    expect(progressClock(null, activityStart(rows(base), id, begin), 9000)?.start).toBe(1000);
++    expect(progressClock(a, null, 4000)).toBeNull();
++  });
++});
++
++describe("No output", () => {
++  const check = (items: object[] = [], now = 301000, minutes: 0 | 5 = 5, active = run) =>
++    silentTurn(active, items as Parameters<typeof silentTurn>[1], now, {
++      ...defaultProgressPreferences,
++      idleMinutes: minutes,
++    });
++  it("covers first response latency and restarts after a parallel tool or text update", () => {
++    expect(check([], 300999)).toBeNull();
++    expect(check()?.since).toBe(1000);
++    for (const type of [
++      "command_execution",
++      "dynamic_tool",
++      "assistant_message",
++      "reasoning",
++      "proposed_plan",
++      "todo_list",
++      "file_change",
++      "web_search",
++    ]) {
++      const items = [base, { ...base, type, text: "next", id: "b", updatedAt: time(2000) }];
++      expect(check(items)).toBeNull();
++      expect(check(items, 302000)?.since).toBe(2000);
++    }
++    expect(check([{ ...base, outputOmitted: true, updatedAt: time(2500) }], 302500)?.since).toBe(
++      2500,
++    );
++    expect(check([{ ...base, status: "completed", updatedAt: time(4000) }], 304000)?.since).toBe(
++      4000,
++    );
++  });
++  it("watches only the current main turn after startup and before settlement", () => {
++    const live = { latestRun: { runId: id }, runtime: { activeRunId: id }, lineage: {} };
++    const watches = (fields: object) =>
++      watchesTurn({ ...live, ...fields } as EnvironmentThreadShell, run);
++    expect(watches({})).toBe(true);
++    for (const fields of [
++      { latestRun: { runId: id, providerStartingLabel: "Starting" } },
++      { latestRun: { runId: id, turnEnded: true } },
++      { latestRun: { runId: "other" } },
++      { runtime: null },
++      { delegatedFrom: {} },
++      { lineage: { sideChat: true } },
++      { lineage: { workflowStep: true } },
++      { lineage: { relationshipToParent: "subagent" } },
++      { blockedOnThreadWait: true },
++      { hasPendingApprovals: true },
++      { hasPendingUserInput: true },
++      { pendingSubagentRequest: {} },
++      { latestRunBackgroundWake: true },
++      { latestRunStopRequested: true },
++      { archivedAt: begin },
++    ])
++      expect(watches(fields)).toBe(false);
++    expect(
++      silentTurn(run, [], 8 * 3600_000, { ...defaultProgressPreferences, quietNights: true }),
++    ).toBeNull();
++  });
++  it("ignores unrelated rows and suppresses waits, monitors, disabled and inactive turns", () => {
++    for (const item of [
++      { type: "system_notice" },
++      { type: "reasoning", text: "" },
++      { runId: "previous" },
++      { toolNonExecutionKind: "approval" },
++    ])
++      expect(check([{ ...base, ...item, updatedAt: time(220000) }])?.since).toBe(1000);
++    for (const item of [
++      { monitor: true },
++      { type: "subagent" },
++      { type: "approval_request", status: "waiting" },
++      { type: "secret_request", status: "pending" },
++      { type: "user_input_request", status: "pending" },
++    ])
++      expect(check([{ ...base, ...item }])).toBeNull();
++    expect(check([], 301000, 0)).toBeNull();
++    for (const status of [
++      "queued",
++      "preparing",
++      "starting",
++      "waiting",
++      "completed",
++      "interrupted",
++      "failed",
++      "cancelled",
++    ] as const)
++      expect(check([], 301000, 5, { ...run, status })).toBeNull();
++  });
++});
++
++it("only reports recognized command results and separates test counts from exit status", () => {
++  const stats = data(
++    { ...base, status: "completed", output: "Tests  32 passed (32)" },
++    {
++      ...base,
++      status: "completed",
++      id: "second",
++      input: "git commit -m test",
++      exitCode: 0,
++      output: "[master abc1234] test",
++    },
++    { ...base, input: "npm test", output: "Tests 10 failed", outputOmitted: true },
++  );
++  expect(stats).toMatchObject({
++    commands: "3",
++    tests: [{ id: "first", summary: "32 passed" }],
++    commits: [{ id: "second", sha: "abc1234" }],
++    tokens: null,
++    files: [],
++  });
++});
++
++it("shows edit counts only when a file has an unambiguous change", () => {
++  const file = {
++    ...base,
++    type: "file_change",
++    fileName: "src/main.ts",
++    additions: 17,
++    deletions: 4,
++  };
++  expect(data(file).files).toEqual([{ path: file.fileName, additions: 17, deletions: 4 }]);
++  expect(data(file, file).files).toEqual([{ path: file.fileName }]);
++});
++
++it("keeps requests open and excludes results already seen on another device", () => {
++  const item = {
++    updatedAt: begin,
++    latestRun: { status: "completed", completedAt: begin },
++    lineage: {},
++    lastVisitedAt: null,
++  };
++  const sections = catchUp([
++    item,
++    { ...item, lastVisitedAt: begin },
++    { ...item, hasPendingApprovals: true, lastVisitedAt: begin },
++    { ...item, lineage: { sideChat: true }, latestRun: { status: "failed", completedAt: begin } },
++    { ...item, lineage: { relationshipToParent: "subagent" }, runtime: { status: "running" } },
++  ] as unknown as EnvironmentThreadShell[]);
++  expect(sections.map((section) => section.rows.length)).toEqual([1, 1, 1]);
++});
++
++it("uses the same page for rendering and marking results across groups", () => {
++  const row = (status: string, index: number) =>
++    ({
++      id: status + index,
++      environmentId: "home",
++      connectionPhase: "connected",
++      updatedAt: DateTime.formatIso(time(Date.parse(begin) - index * 1000)),
++      latestRun: { status, completedAt: begin },
++      lineage: {},
++      lastVisitedAt: null,
++    }) as unknown as EnvironmentThreadShell;
++  const rows = Array.from({ length: 7 }, (_, i) => [row("failed", i), row("completed", i)])
++    .flat()
++    .reverse();
++  rows.push({ ...row("completed", 7), hasPendingApprovals: true }, row("running", 0));
++  const first = catchUpPage(rows, 5);
++  expect(first.count).toBe(15);
++  expect(first.more).toBe(true);
++  expect(first.groups.map((g) => [g.rows.length, g.total])).toEqual([
++    [1, 1],
++    [5, 7],
++    [5, 7],
++  ]);
++  expect(first.unread).toEqual([...first.groups[1]!.rows, ...first.groups[2]!.rows]);
++  expect(first.unread.map((r) => r.id)).toEqual([
++    "failed0",
++    "failed1",
++    "failed2",
++    "failed3",
++    "failed4",
++    "completed0",
++    "completed1",
++    "completed2",
++    "completed3",
++    "completed4",
++  ]);
++  const expanded = catchUpPage(rows, 10);
++  expect(expanded.more).toBe(false);
++  expect(expanded.unread).toHaveLength(14);
++  const afterVisit = rows.map((r) =>
++    first.unread.includes(r) ? { ...r, lastVisitedAt: begin } : r,
++  );
++  expect(catchUpPage(afterVisit, 5).unread.map((r) => r.id)).toEqual([
++    "failed5",
++    "failed6",
++    "completed5",
++    "completed6",
++  ]);
++});
++
++it("marks only visible results at the observed completion across devices", () => {
++  const thread = {
++    id: "a",
++    environmentId: "home",
++    connectionPhase: "connected",
++    title: "Task",
++    lineage: {},
++    updatedAt: "2026-01-01T12:10:00Z",
++    latestRun: { runId: "result", status: "completed", completedAt: begin },
++    lastVisitedAt: null,
++  };
++  const shell = (patch: object = {}) =>
++    ({ ...thread, ...patch }) as unknown as EnvironmentThreadShell;
++  const child = shell({
++    id: "child",
++    lineage: { relationshipToParent: "subagent" },
++    latestRun: { status: "failed", completedAt: begin },
++  });
++  const side = shell({ id: "side", lineage: { sideChat: true } });
++  const native = shell({
++    latestRun: null,
++    nativeProgress: { status: "completed", completedAt: begin },
++  });
++  expect(resultVisit(native)?.input.visitedAt).toBe(begin);
++  expect(
++    catchUp([
++      native,
++      shell({ latestRun: null, nativeProgress: { status: "running", completedAt: null } }),
++    ]).map((s) => s.rows.length),
++  ).toEqual([0, 0, 1]);
++  expect(threadLabel(side)).toBe("Side chat · Task");
++  expect(threadLabel(child)).toBe("Agent · Task");
++  const unreadable = [
++    { hasPendingApprovals: true },
++    { hasPendingUserInput: true },
++    { pendingSubagentRequest: "approval" },
++    { hasActionableProposedPlan: true },
++    { pendingGuestMessageCount: 1 },
++    { remoteWorking: true },
++    { connectionPhase: "offline" },
++    { lastVisitedAt: undefined },
++    { lastVisitedAt: begin },
++    { archivedAt: begin },
++  ].map(shell);
++  const visits = [shell(), child, side, ...unreadable].map(resultVisit).filter((v) => v !== null);
++  expect(visits.map((v) => v.input.threadId)).toEqual(["a", "child", "side"]);
++  expect(visits[0]).toEqual({
++    environmentId: "home",
++    input: { threadId: "a", visitedAt: begin, acknowledgedRunId: "result" },
++  });
++  expect(completionVisit(shell({ lastVisitedAt: begin }))).toEqual(visits[0]);
++  expect(completionVisit(shell({ latestRun: { status: "running" } }))).toBeNull();
++  expect(completionVisit(native)).toBeNull();
++  const seen = { lastVisitedAt: visits[0]!.input.visitedAt };
++  expect(
++    catchUp([
++      shell(seen),
++      shell({ ...seen, hasPendingApprovals: true }),
++      shell({ ...seen, latestRun: { status: "completed", completedAt: thread.updatedAt } }),
++    ]).map((s) => s.rows.length),
++  ).toEqual([1, 0, 1]);
++});
++
++it("only appends confirmed transfers and never replaces local edits or a protected input", () => {
++  const quote = { _tag: "quote", text: "selected answer" } as const;
++  const draft = { _tag: "draft", text: "new text" } as const;
++  expect(receiveTransfer("latest local", quote)).toEqual({
++    text: "latest local\n\nselected answer",
++  });
++  expect(receiveTransfer("", draft)).toEqual({ text: draft.text });
++  expect(receiveTransfer("latest local\n\nselected answer", quote).error).toBeTruthy();
++  expect(receiveTransfer(null, draft).error).toBeTruthy();
++  expect(receiveTransfer("local", undefined).error).toBeTruthy();
++  expect(receiveTransfer("x".repeat(32768), quote).error).toBeTruthy();
++  const location = { path: "a.ts", runId: id, turn: 1 };
++  expect(receiveTransfer(null, { _tag: "location", location })).toEqual({ location });
++
++  expect(readingPosition(undefined)).toBeUndefined();
++  expect(readingPosition({ start: -1, data: [] })).toBeUndefined();
++  expect(readingPosition({ start: 0, data: [{}] })).toBeUndefined();
++});
++
++it("supports old settings, time zones and reading positions on both timelines", () => {
++  expect(DEFAULT_SERVER_SETTINGS.progressPreferences).toBeUndefined();
++  const prefs = { ...defaultProgressPreferences, quietNights: true, utcOffsetMinutes: 480 };
++  expect(quietCompletion(prefs, Date.parse("2026-01-01T14:00:00Z"))).toBe(true);
++  expect(quietCompletion(prefs, Date.parse("2026-01-02T00:00:00Z"))).toBe(false);
++  const message = { id: MessageId.make("m") };
++  for (const row of [
++    { kind: "message", message },
++    { type: "message", message },
++  ]) {
++    expect(readingPosition({ start: 1, data: [row, {}] })).toBe(message.id);
++    expect(readingPosition({ start: 0, data: [row], isFollowingEnd: true })).toBeNull();
++  }
++});
+--- /dev/null
++++ b/packages/client-runtime/src/progress.ts
+@@ -0,0 +1,397 @@
++import { formatActivityDuration as duration } from "./work-log/turnActivity.ts";
++import { commandProgress } from "@t3tools/shared/toolOutput";
++import {
++  isListedThreadLineage,
++  quietCompletion,
++  type MessageId,
++  type OrchestrationV2TurnItem,
++  type ProgressPreferences,
++  type ProgressTransfer,
++  type RunId,
++} from "@t3tools/contracts";
++import { noOutputDeadline, turnProgressSince } from "@t3tools/shared/turnProgress";
++import type { EnvironmentThreadShell, ThreadStructure } from "./state/models.ts";
++
++const tools = new Set([
++  "command_execution",
++  "dynamic_tool",
++  "file_change",
++  "web_search",
++  "file_search",
++  "subagent",
++]);
++
++// Use item starts, never mutable output or reasoning timestamps. If a provider omits
++// startedAt, remember when this client first saw that item for the lifetime of the row.
++export function activityStart(
++  items: ThreadStructure["visibleTurnItems"],
++  runId: RunId | null,
++  fallback: string | null,
++) {
++  if (!runId && !fallback) return null;
++  for (let index = items.length - 1; index >= 0; index--) {
++    const row = items[index]!;
++    const item = row.item;
++    if (row.visibility === "inherited" || item.runId !== runId) continue;
++    if (item.type === "user_message") {
++      if (item.inputIntent === "steer" || item.inputIntent === "promoted_queued_to_steer") continue;
++      break;
++    }
++    if (item.toolNonExecutionKind) continue;
++    if (tools.has(item.type) || item.type === "reasoning") {
++      return { id: item.id, start: item.startedAt?.epochMilliseconds ?? null };
++    }
++  }
++  const start = Date.parse(fallback ?? "");
++  return { id: runId ?? fallback!, start: Number.isFinite(start) ? start : null };
++}
++
++export function progressClock(
++  previous: { id: string; start: number } | null,
++  event: ReturnType<typeof activityStart>,
++  now: number,
++) {
++  if (!event) return null;
++  // A provider may revise timestamps while filling in a streamed item.
++  if (previous?.id === event.id) return previous;
++  return { id: event.id, start: event.start ?? now };
++}
++
++export { duration };
++
++export function reportRuns(p: ThreadStructure) {
++  return p.runs
++    .filter((r) => r.startedAt && r.status !== "queued" && r.status !== "rolled_back")
++    .sort((a, b) => a.ordinal - b.ordinal);
++}
++
++type Run = ThreadStructure["runs"][number];
++export function inProgress(run: Run) {
++  return !run.completedAt && ["starting", "preparing", "running", "waiting"].includes(run.status);
++}
++
++// The server pages timeline rows independently from its run metadata.
++export type ReportHistory = {
++  hasMoreHistory: boolean;
++  gaps?: readonly { ordinal: number; seamItemId: string }[] | undefined;
++};
++function missingPage(p: ThreadStructure, run: Run, history?: ReportHistory) {
++  if (!history?.hasMoreHistory && !history?.gaps?.length) return null;
++  const start = p.turnItems.find(
++    (i) => i.type === "user_message" && i.messageId === run.userMessageId,
++  );
++  if (!start) return { throughEntryId: run.userMessageId, detach: true };
++  const end = p.visibleTurnItems.find(
++    ({ item, visibility }) =>
++      visibility === "local" &&
++      item.ordinal > start.ordinal &&
++      item.runId !== run.id &&
++      item.type === "user_message",
++  );
++  const gap = history.gaps?.find(
++    (g) => g.ordinal > start.ordinal && g.ordinal <= (end?.item.ordinal ?? Infinity),
++  );
++  return gap ? { gapSeamItemId: gap.seamItemId } : null;
++}
++
++export function report(p: ThreadStructure, run: Run, history?: ReportHistory) {
++  const entries = p.turnItems
++    .filter((item) => item.runId === run.id && !item.toolNonExecutionKind)
++    .sort((a, b) => a.ordinal - b.ordinal);
++  const commands = entries.filter((item) => item.type === "command_execution");
++  const calls = entries.filter((item) => tools.has(item.type));
++  const pending = entries.some(
++    (item) =>
++      (item.type === "approval_request" ||
++        item.type === "user_input_request" ||
++        item.type === "secret_request") &&
++      (item.status === "pending" || item.status === "waiting"),
++  );
++  const tests: { id: string; summary: string }[] = [];
++  const commits: { id: string; sha: string }[] = [];
++  for (const command of commands) {
++    const summary = commandProgress(command);
++    if (summary?.tests) tests.push({ id: command.id, summary: summary.tests });
++    if (summary?.commit) commits.push({ id: command.id, sha: summary.commit });
++  }
++  const root = new Set(
++    p.nodes.filter((n) => n.runId === run.id && n.kind === "root_turn").map((n) => n.id),
++  );
++  const attempts = new Set(p.attempts.filter((a) => a.runId === run.id).map((a) => a.id));
++  const turns = p.providerTurns.filter(
++    (t) =>
++      root.has(t.nodeId) ||
++      (t.runAttemptId &&
++        attempts.has(t.runAttemptId) &&
++        !p.nodes.some((n) => n.id === t.nodeId && n.kind !== "root_turn")),
++  );
++  const tokens =
++    turns.length && turns.every((t) => t.turnTokenUsage?.usageStatus === "complete")
++      ? turns.reduce(
++          (total, t) =>
++            total + (t.turnTokenUsage?.inputTokens ?? 0) + (t.turnTokenUsage?.outputTokens ?? 0),
++          0,
++        )
++      : null;
++  const checkpoint = p.checkpoints.findLast(
++    (c) => c.runId === run.id && c.appRunOrdinal !== null && c.status === "ready",
++  );
++  // A checkpoint is the net diff. Without one, show only counts reported by a single edit per path.
++  const edits = new Map<string, { additions: number; deletions: number } | null>();
++  if (!checkpoint) {
++    for (const item of entries) {
++      if (item.type !== "file_change") continue;
++      edits.set(
++        item.fileName,
++        !edits.has(item.fileName) && item.additions != null && item.deletions != null
++          ? { additions: item.additions, deletions: item.deletions }
++          : null,
++      );
++    }
++  }
++  const files = checkpoint?.files ?? Array.from(edits, ([path, counts]) => ({ path, ...counts }));
++  const totals =
++    checkpoint?.filesTotal ??
++    (checkpoint && {
++      count: files.length,
++      additions: checkpoint.files.reduce((n, f) => n + f.additions, 0),
++      deletions: checkpoint.files.reduce((n, f) => n + f.deletions, 0),
++    });
++  const anchor = entries.find((item) => item.deferredWork !== undefined);
++  const page = missingPage(p, run, history) ?? (anchor ? { workAnchorId: anchor.id } : null);
++  const partial = page !== null;
++  const count = (n: number) => (partial ? (n ? "≥" + n : null) : String(n));
++  const last = calls.findLast((item) => item.status === "running");
++  const state = !inProgress(run)
++    ? run.status
++    : pending
++      ? "Waiting for input"
++      : last?.type === "subagent"
++        ? "Waiting on agent"
++        : last?.type === "command_execution"
++          ? "Running command"
++          : last
++            ? "Calling tool"
++            : run.status === "running"
++              ? "Working"
++              : run.status;
++  return {
++    run,
++    state,
++    pending,
++    checkpoint,
++    files,
++    totals,
++    partial,
++    page,
++    log: commands,
++    tools: count(calls.length),
++    commands: count(commands.length),
++    tokens,
++    tests,
++    commits,
++  };
++}
++
++export function elapsed(run: ThreadStructure["runs"][number], now: number) {
++  if (!run.startedAt || (!run.completedAt && !inProgress(run))) return null;
++  return Math.max(0, (run.completedAt?.epochMilliseconds ?? now) - run.startedAt.epochMilliseconds);
++}
++
++export function sessionDuration(runs: readonly Run[], now: number) {
++  const times = runs.map((r) => elapsed(r, now));
++  const known = times.filter((t) => t !== null);
++  if (!known.length) return null;
++  return (known.length === times.length ? "" : "≥") + duration(known.reduce((a, b) => a + b, 0));
++}
++
++export function silentTurn(
++  run: Run,
++  items: readonly OrchestrationV2TurnItem[],
++  now: number,
++  preferences: ProgressPreferences,
++) {
++  if (run.status !== "running" || !run.startedAt || run.completedAt || !preferences.idleMinutes)
++    return null;
++  const since = turnProgressSince(run.id, run.startedAt.epochMilliseconds, items);
++  if (since === null) return null;
++  const due = noOutputDeadline(since, preferences);
++  return due !== null && now >= due && !quietCompletion(preferences, now)
++    ? { id: run.id, since }
++    : null;
++}
++
++export function watchesTurn(thread: EnvironmentThreadShell, run: Run) {
++  return (
++    run.status === "running" &&
++    thread.runtime?.activeRunId === run.id &&
++    !thread.latestRunBackgroundWake &&
++    !thread.latestRunStopRequested &&
++    thread.latestRun?.runId === run.id &&
++    !thread.latestRun.turnEnded &&
++    !thread.latestRun.providerStartingLabel &&
++    !thread.archivedAt &&
++    !thread.deletedAt &&
++    !thread.delegatedFrom &&
++    isListedThreadLineage(thread.lineage) &&
++    !thread.blockedOnThreadWait &&
++    !thread.hasPendingApprovals &&
++    !thread.hasPendingUserInput &&
++    !thread.pendingSubagentRequest
++  );
++}
++
++function needsInput(thread: EnvironmentThreadShell) {
++  return (
++    thread.hasPendingApprovals ||
++    thread.hasPendingUserInput ||
++    !!thread.pendingSubagentRequest ||
++    !!thread.pendingGuestMessageCount ||
++    thread.hasActionableProposedPlan
++  );
++}
++
++function working(thread: EnvironmentThreadShell) {
++  const status =
++    thread.runtime?.status ?? thread.latestRun?.status ?? thread.nativeProgress?.status;
++  return (
++    thread.remoteWorking ||
++    thread.blockedOnThreadWait ||
++    status === "pending" ||
++    thread.runtime?.status === "idle" ||
++    (status && ["running", "starting", "preparing", "waiting", "queued"].includes(status))
++  );
++}
++
++function unseenResult(thread: EnvironmentThreadShell) {
++  const run = thread.latestRun ?? thread.nativeProgress;
++  return thread.settledOverride !== "settled" &&
++    run?.completedAt &&
++    (!thread.lastVisitedAt || Date.parse(run.completedAt) > Date.parse(thread.lastVisitedAt)) &&
++    ["failed", "interrupted", "completed"].includes(run.status)
++    ? run
++    : null;
++}
++
++// Explicit navigation counts even if a focused window already advanced lastVisitedAt.
++export function completionVisit(thread: EnvironmentThreadShell) {
++  const run = thread.latestRun;
++  if (
++    !run?.completedAt ||
++    run.status !== "completed" ||
++    thread.connectionPhase !== "connected" ||
++    thread.lastVisitedAt === undefined
++  )
++    return null;
++  return {
++    environmentId: thread.environmentId,
++    input: { threadId: thread.id, visitedAt: run.completedAt, acknowledgedRunId: run.runId },
++  };
++}
++
++// Limit a batch to the result the user saw, even if another run starts during the write.
++export function resultVisit(thread: EnvironmentThreadShell) {
++  if (
++    thread.archivedAt ||
++    thread.deletedAt ||
++    needsInput(thread) ||
++    working(thread) ||
++    thread.lastVisitedAt === undefined ||
++    thread.connectionPhase !== "connected"
++  )
++    return null;
++  const visitedAt = unseenResult(thread)?.completedAt;
++  if (!visitedAt) return null;
++  return (
++    completionVisit(thread) ?? {
++      environmentId: thread.environmentId,
++      input: { threadId: thread.id, visitedAt },
++    }
++  );
++}
++
++export function catchUp(threads: readonly EnvironmentThreadShell[]) {
++  const groups = ["Needs input", "Failed", "Completed"] as const;
++  const sections = groups.map((title) => ({ title, rows: [] as EnvironmentThreadShell[] }));
++  for (const thread of threads) {
++    if (
++      thread.archivedAt ||
++      thread.deletedAt ||
++      thread.lineage.workflowStep ||
++      thread.settledOverride === "settled"
++    )
++      continue;
++    const run = unseenResult(thread);
++    if (needsInput(thread)) sections[0]!.rows.push(thread);
++    else if (run && !working(thread)) {
++      if (run.status === "failed" || run.status === "interrupted") sections[1]!.rows.push(thread);
++      if (run.status === "completed") sections[2]!.rows.push(thread);
++    }
++  }
++  for (const section of sections)
++    section.rows.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
++  return sections;
++}
++
++export function catchUpPage(threads: readonly EnvironmentThreadShell[], limit: number) {
++  const groups = catchUp(threads).map(({ title, rows }) => ({
++    title,
++    total: rows.length,
++    rows: rows.slice(0, limit),
++  }));
++  return {
++    groups,
++    count: groups.reduce((n, group) => n + group.total, 0),
++    unread: groups.flatMap(({ rows }) => rows.filter((row) => resultVisit(row) !== null)),
++    more: groups.some((group) => group.total > group.rows.length),
++  };
++}
++
++export function catchUpSummary(text: string) {
++  // The server already flattened line breaks. Keep inline code and link labels readable.
++  return text
++    .replace(/^#{1,6}\s+/, "")
++    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
++    .replace(/\x60+|\*\*/g, "")
++    .trim();
++}
++
++export function threadLabel(thread: EnvironmentThreadShell) {
++  const kind = thread.lineage.sideChat
++    ? "Side chat · "
++    : thread.lineage.relationshipToParent === "subagent" || thread.delegatedFrom
++      ? "Agent · "
++      : "";
++  return kind + thread.title;
++}
++
++export * from "./draftSync.ts";
++
++export function receiveTransfer(local: string | null, transfer?: ProgressTransfer) {
++  if (!transfer) return { error: "expired" } as const;
++  if (transfer._tag === "location") return { location: transfer.location } as const;
++  if (local === null) return { error: "busy" } as const;
++  if (local === transfer.text || local.endsWith("\n\n" + transfer.text))
++    return { error: "duplicate" } as const;
++  const text = local ? local + "\n\n" + transfer.text : transfer.text;
++  return text.length > 32768 ? ({ error: "tooLong" } as const) : ({ text } as const);
++}
++
++export function readingPosition(
++  state:
++    | { start: number; data: readonly unknown[]; isAtEnd?: boolean; isFollowingEnd?: boolean }
++    | undefined,
++): MessageId | null | undefined {
++  // Missing layout is not a signal to discard a position on the other device.
++  if (!state || state.start < 0 || !state.data.length || state.start >= state.data.length)
++    return undefined;
++  if (state.isAtEnd || state.isFollowingEnd) return null;
++  for (let i = state.start; i >= 0; --i) {
++    const row = state.data[i] as
++      | { kind?: string; type?: string; message?: { id?: MessageId } }
++      | undefined;
++    if ((row?.kind === "message" || row?.type === "message") && row.message?.id)
++      return row.message.id;
++  }
++  return undefined;
++}
+--- a/packages/client-runtime/src/state/models.ts
++++ b/packages/client-runtime/src/state/models.ts
+@@ -206,8 +206,11 @@
+   readonly workflowRun: OrchestrationV2ThreadShell["workflowRun"] | null;
+   readonly activeProviderThreadId: OrchestrationV2ThreadShell["activeProviderThreadId"];
+   readonly latestRun: ThreadRunSummary | null;
++  readonly nativeProgress?: OrchestrationV2ThreadShell["nativeProgress"];
+   readonly runtime: ThreadRuntimeSummary | null;
+   readonly blockedOnThreadWait?: boolean;
++  readonly latestRunBackgroundWake?: boolean;
++  readonly latestRunStopRequested?: boolean;
+   readonly latestUserMessageAt: string | null;
+   readonly latestUserAuthoredMessageAt?: string | null;
+   readonly hasPendingApprovals: boolean;
+@@ -345,6 +348,7 @@
+     environmentId,
+     id: thread.id,
+     projectId: thread.projectId,
++    nativeProgress: thread.nativeProgress,
+     title:
+       thread.lineage.relationshipToParent === "subagent"
+         ? formatSubagentDisplayTitle(thread.title)
+@@ -372,6 +376,8 @@
+     latestRun,
+     runtime,
+     blockedOnThreadWait: thread.blockedOnThreadWait ?? false,
++    ...(thread.latestRunBackgroundWake && { latestRunBackgroundWake: true }),
++    ...(thread.latestRunStopRequested && { latestRunStopRequested: true }),
+     latestUserMessageAt: nullableIso(thread.latestUserMessageAt),
+     ...(thread.latestUserAuthoredMessageAt === undefined
+       ? {}
+--- a/packages/client-runtime/src/state/server.ts
++++ b/packages/client-runtime/src/state/server.ts
+@@ -1590,6 +1590,23 @@
+ 
+   return {
+     configValueAtom,
++    subscribeDraft: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
++      label: "environment-data:server:subscribe-draft",
++      tag: WS_METHODS.subscribeDraft,
++      idleTtlMs: 0,
++    }),
++    writeDraft: createEnvironmentRpcCommand(runtime, {
++      label: "environment-data:server:write-draft",
++      tag: WS_METHODS.writeDraft,
++    }),
++    progressExchange: createEnvironmentRpcCommand(runtime, {
++      label: "environment-data:server:progress-exchange",
++      tag: WS_METHODS.progressExchange,
++    }),
++    progressPreview: createEnvironmentRpcCommand(runtime, {
++      label: "environment-data:server:progress-preview",
++      tag: WS_METHODS.progressPreview,
++    }),
+     runStorageCleanup: createEnvironmentRpcCommand(runtime, {
+       label: "environment-data:server:run-storage-cleanup",
+       tag: WS_METHODS.serverRunStorageCleanup,
+--- a/packages/client-runtime/src/state/threadShell.test.ts
++++ b/packages/client-runtime/src/state/threadShell.test.ts
+@@ -303,7 +303,7 @@
+   });
+
+   it("rolls a side chat's questions and approvals up to its parent row", () => {
+-    const { registry, threads, snapshotAtom } = makeHarness();
++    const { registry, threads, snapshotAtom, connectionPhaseAtom } = makeHarness();
+     const root = v2ThreadShell;
+     const sideChat = {
+       ...root,
+@@ -321,6 +321,7 @@
+     const request = { id: RuntimeRequestId.make("ask"), createdAt: v2Now };
+     const parentRef = { environmentId, threadId: root.id };
+     const parent = threads.threadShellAtom(parentRef);
++    const alerts = threads.notificationSubagentRequestsAtom(environmentId);
+     const inputs = threads.childThreadInputsAtom(parentRef);
+     const disposeParent = registry.mount(parent);
+     const disposeInputs = registry.mount(inputs);
+@@ -345,6 +346,7 @@
+       });
+
+     withRequest("user_input");
++    expect(registry.get(alerts).has(root.id)).toBe(false);
+     expect(registry.get(parent)?.pendingSubagentRequest).toBe("user_input");
+     expect(childThreadInputsTitle(registry.get(inputs))).toBe("Side chat needs input");
+     expect(registry.get(threads.navigationThreadShellsAtom).map((thread) => thread.id)).toEqual([
+@@ -355,6 +357,7 @@
+     expect(registry.get(parent)?.pendingSubagentRequest).toBe("user_input");
+
+     withRequest("command");
++    expect(registry.get(alerts).has(root.id)).toBe(false);
+     expect(registry.get(parent)?.pendingSubagentRequest).toBe("approval");
+     expect(childThreadInputsTitle(registry.get(inputs))).toBe("Side chat needs approval");
+
+@@ -376,6 +379,7 @@
+       ...v2ShellSnapshot,
+       threads: [root, sideChat, helper],
+     });
++    expect(registry.get(alerts).get(root.id)).toBe("approval");
+     expect(registry.get(parent)?.pendingSubagentRequest).toBe("approval");
+     expect(
+       registry.get(sideChats).map((thread) => [thread.id, thread.pendingSubagentRequest]),
+@@ -385,6 +389,20 @@
+     expect(registry.get(parent)?.pendingSubagentRequest).toBeNull();
+     expect(registry.get(sideChats).map((thread) => thread.pendingSubagentRequest)).toEqual([null]);
+     expect(registry.get(inputs)).toEqual([]);
++    const completed = {
++      ...sideChat,
++      status: "completed" as const,
++      activityRunStatus: null,
++      latestRunCompletedAt: v2Now,
++    };
++    registry.set(snapshotAtom(environmentId), { ...v2ShellSnapshot, threads: [root, completed] });
++    expect(registry.get(sideChats)[0]?.latestRun?.status).toBe("completed");
++    for (const phase of ["offline", "connected"] as const) {
++      registry.set(connectionPhaseAtom(environmentId), phase);
++      expect(registry.get(sideChats)[0]?.connectionPhase).toBe(phase);
++    }
++    registry.set(snapshotAtom(environmentId), { ...v2ShellSnapshot, threads: [root, sideChat] });
++    expect(registry.get(sideChats)[0]?.latestRun?.status).toBe("running");
+     disposeSideChats();
+     disposeNavigation();
+     disposeInputs();
+--- a/packages/client-runtime/src/state/threadShell.ts
++++ b/packages/client-runtime/src/state/threadShell.ts
+@@ -187,6 +187,7 @@
+  */
+ function pendingSubagentRequestsByThread(
+   threads: ReadonlyArray<OrchestrationV2ThreadShell>,
++  includeSideChats: boolean,
+   delegated: ReadonlyArray<{
+     readonly parentThreadId: ThreadId;
+     readonly request: RolledUpRequest;
+@@ -212,6 +213,7 @@
+   for (const child of threads) {
+     const parentId = child.lineage.parentThreadId;
+     if (child.lineage.sideChat === true) {
++      if (!includeSideChats) continue;
+       const request = sideChatRequest(child);
+       if (parentId !== null && request !== null && requests.get(parentId) !== "approval") {
+         requests.set(parentId, request);
+@@ -447,83 +449,92 @@
+     }).pipe(Atom.withLabel(`environment-side-chats-by-parent:${environmentId}`)),
+   );
+
+-  // What an environment's own subagents ask. Kept apart from the tasks other
+-  // environments run for it, so two environments delegating to each other
+-  // never read each other's totals.
+-  const localSubagentRequestsAtom = Atom.family((environmentId: EnvironmentId) => {
+-    let previous: ReadonlyMap<ThreadId, RolledUpRequest> = EMPTY_SUBAGENT_REQUESTS;
+-    return Atom.make((get) => {
+-      const next = pendingSubagentRequestsByThread(get(environmentThreadsAtom(environmentId)));
+-      if (sameRequests(previous, next)) return previous;
+-      previous = next;
+-      return next;
+-    }).pipe(Atom.withLabel(`environment-local-subagent-requests:${environmentId}`));
+-  });
+-
+-  // Flags for environments whose threads delegated tasks, counting what each task
+-  // or anything it delegated on asks. Each pass settles one more hop of a chain;
+-  // flags only grow, so environments delegating to each other settle too.
+-  const delegatedSubagentRequestsAtom = Atom.make((get) => {
+-    const tasksByDelegator = new Map<
+-      EnvironmentId,
+-      Array<{
+-        readonly runsIn: EnvironmentId;
+-        readonly thread: OrchestrationV2ThreadShell;
+-        readonly parentThreadId: ThreadId;
+-      }>
+-    >();
+-    for (const runsIn of enabledEnvironmentIds(get(input.catalogValueAtom))) {
+-      for (const thread of get(environmentThreadsAtom(runsIn))) {
+-        const from = thread.delegatedFrom;
+-        if (from === undefined || from.environmentId === runsIn) continue;
+-        const task = { runsIn, thread, parentThreadId: from.threadId };
+-        const tasks = tasksByDelegator.get(from.environmentId);
+-        if (tasks === undefined) tasksByDelegator.set(from.environmentId, [task]);
+-        else tasks.push(task);
+-      }
+-    }
+-    let flags = new Map<EnvironmentId, ReadonlyMap<ThreadId, RolledUpRequest>>();
+-    const requestsOf = (environmentId: EnvironmentId) =>
+-      flags.get(environmentId) ?? get(localSubagentRequestsAtom(environmentId));
+-    for (let changed = tasksByDelegator.size > 0; changed;) {
+-      changed = false;
+-      const next = new Map(flags);
+-      for (const [environmentId, tasks] of tasksByDelegator) {
+-        const delegated = tasks.flatMap(({ runsIn, thread, parentThreadId }) => {
+-          const own = rolledUpRequest(thread, subagentRequest(thread));
+-          const nested = requestsOf(runsIn).get(thread.id);
+-          const request = own === "approval" ? own : (nested ?? own);
+-          return request === null ? [] : [{ parentThreadId, request }];
+-        });
+-        if (delegated.length === 0) continue;
+-        const requests = pendingSubagentRequestsByThread(
++  // Desktop alerts observe each side chat directly, while sidebar flags include their requests.
++  const makeRequestAtoms = (includeSideChats: boolean) => {
++    // What an environment's own subagents ask. Kept apart from the tasks other
++    // environments run for it, so two environments delegating to each other
++    // never read each other's totals.
++    const localSubagentRequestsAtom = Atom.family((environmentId: EnvironmentId) => {
++      let previous: ReadonlyMap<ThreadId, RolledUpRequest> = EMPTY_SUBAGENT_REQUESTS;
++      return Atom.make((get) => {
++        const next = pendingSubagentRequestsByThread(
+           get(environmentThreadsAtom(environmentId)),
+-          delegated,
++          includeSideChats,
+         );
+-        if (sameRequests(requestsOf(environmentId), requests)) continue;
+-        next.set(environmentId, requests);
+-        changed = true;
+-      }
+-      flags = next;
+-    }
+-    return flags;
+-  }).pipe(Atom.withLabel("environment-delegated-subagent-requests"));
+-
+-  const pendingSubagentRequestsAtom = Atom.family((environmentId: EnvironmentId) => {
+-    let previous: ReadonlyMap<ThreadId, PendingSubagentRequest> = EMPTY_SUBAGENT_REQUESTS;
+-    return Atom.make((get) => {
+-      const rolledUp =
+-        get(delegatedSubagentRequestsAtom).get(environmentId) ??
+-        get(localSubagentRequestsAtom(environmentId));
+-      const next = new Map<ThreadId, PendingSubagentRequest>();
+-      for (const [threadId, request] of rolledUp) {
+-        next.set(threadId, request === "user_only_input" ? "user_input" : request);
+-      }
+-      if (sameRequests(previous, next)) return previous;
+-      previous = next;
+-      return next;
+-    }).pipe(Atom.withLabel(`environment-pending-subagent-requests:${environmentId}`));
+-  });
++        if (sameRequests(previous, next)) return previous;
++        previous = next;
++        return next;
++      }).pipe(Atom.withLabel(`environment-local-subagent-requests:${environmentId}`));
++    });
++
++    // Flags for environments whose threads delegated tasks, counting what each task
++    // or anything it delegated on asks. Each pass settles one more hop of a chain;
++    // flags only grow, so environments delegating to each other settle too.
++    const delegatedSubagentRequestsAtom = Atom.make((get) => {
++      const tasksByDelegator = new Map<
++        EnvironmentId,
++        Array<{
++          readonly runsIn: EnvironmentId;
++          readonly thread: OrchestrationV2ThreadShell;
++          readonly parentThreadId: ThreadId;
++        }>
++      >();
++      for (const runsIn of enabledEnvironmentIds(get(input.catalogValueAtom))) {
++        for (const thread of get(environmentThreadsAtom(runsIn))) {
++          const from = thread.delegatedFrom;
++          if (from === undefined || from.environmentId === runsIn) continue;
++          const task = { runsIn, thread, parentThreadId: from.threadId };
++          const tasks = tasksByDelegator.get(from.environmentId);
++          if (tasks === undefined) tasksByDelegator.set(from.environmentId, [task]);
++          else tasks.push(task);
++        }
++      }
++      let flags = new Map<EnvironmentId, ReadonlyMap<ThreadId, RolledUpRequest>>();
++      const requestsOf = (environmentId: EnvironmentId) =>
++        flags.get(environmentId) ?? get(localSubagentRequestsAtom(environmentId));
++      for (let changed = tasksByDelegator.size > 0; changed;) {
++        changed = false;
++        const next = new Map(flags);
++        for (const [environmentId, tasks] of tasksByDelegator) {
++          const delegated = tasks.flatMap(({ runsIn, thread, parentThreadId }) => {
++            const own = rolledUpRequest(thread, subagentRequest(thread));
++            const nested = requestsOf(runsIn).get(thread.id);
++            const request = own === "approval" ? own : (nested ?? own);
++            return request === null ? [] : [{ parentThreadId, request }];
++          });
++          if (delegated.length === 0) continue;
++          const requests = pendingSubagentRequestsByThread(
++            get(environmentThreadsAtom(environmentId)),
++            includeSideChats,
++            delegated,
++          );
++          if (sameRequests(requestsOf(environmentId), requests)) continue;
++          next.set(environmentId, requests);
++          changed = true;
++        }
++        flags = next;
++      }
++      return flags;
++    }).pipe(Atom.withLabel("environment-delegated-subagent-requests"));
++
++    return Atom.family((environmentId: EnvironmentId) => {
++      let previous: ReadonlyMap<ThreadId, PendingSubagentRequest> = EMPTY_SUBAGENT_REQUESTS;
++      return Atom.make((get) => {
++        const rolledUp =
++          get(delegatedSubagentRequestsAtom).get(environmentId) ??
++          get(localSubagentRequestsAtom(environmentId));
++        const next = new Map<ThreadId, PendingSubagentRequest>();
++        for (const [threadId, request] of rolledUp) {
++          next.set(threadId, request === "user_only_input" ? "user_input" : request);
++        }
++        if (sameRequests(previous, next)) return previous;
++        previous = next;
++        return next;
++      }).pipe(Atom.withLabel(`environment-pending-subagent-requests:${environmentId}`));
++    });
++  };
++  const pendingSubagentRequestsAtom = makeRequestAtoms(true);
++  const notificationSubagentRequestsAtom = makeRequestAtoms(false);
+
+   const environmentThreadRefsAtom = Atom.family((environmentId: EnvironmentId) => {
+     let previous: ReadonlyArray<ScopedThreadRef> = [];
+@@ -706,8 +717,7 @@
+     }).pipe(Atom.withLabel(`environment-child-thread-inputs:${key}`));
+   });
+
+-  // A parent's side chats. Rows read only ids, titles and whether one needs the user, so
+-  // streaming updates keep the old array.
++  // Retain the array through streamed text, but refresh the parent's result indicator.
+   const sideChatsAtomFamily = Atom.family((key: string) => {
+     const ref = parseThreadKey(key);
+     let previous = EMPTY_THREAD_SHELLS;
+@@ -732,6 +742,10 @@
+           (thread, index) =>
+             thread.id === next[index]?.id &&
+             thread.title === next[index]?.title &&
++            thread.connectionPhase === next[index]?.connectionPhase &&
++            thread.latestRun?.runId === next[index]?.latestRun?.runId &&
++            thread.latestRun?.status === next[index]?.latestRun?.status &&
++            thread.latestRun?.completedAt === next[index]?.latestRun?.completedAt &&
+             thread.hasPendingApprovals === next[index]?.hasPendingApprovals &&
+             thread.hasPendingUserInput === next[index]?.hasPendingUserInput &&
+             thread.pendingSubagentRequest === next[index]?.pendingSubagentRequest,
+@@ -958,6 +972,7 @@
+     navigationThreadShellsAtom,
+     delegatedUnderParentAtom,
+     pendingSubagentRequestsAtom,
++    notificationSubagentRequestsAtom,
+     threadShellsForProjectRefsAtom: (refs: ReadonlyArray<ScopedProjectRef>) =>
+       threadShellsForProjectRefsAtomFamily(projectRefCollectionKey(refs)),
+     threadShellAtom: (ref: ScopedThreadRef) => threadShellAtomFamily(threadKey(ref)),
+--- a/packages/contracts/src/clientRpcPermissions.ts
++++ b/packages/contracts/src/clientRpcPermissions.ts
+@@ -27,6 +27,9 @@
+   [WS_METHODS.previewClose]: AuthPreviewOperateScope,
+   // Stopping a server signals its processes, as closing a terminal does.
+   [WS_METHODS.previewStopLocalServer]: AuthTerminalOperateScope,
++  [WS_METHODS.progressExchange]: AuthSettingsWriteScope,
++  [WS_METHODS.subscribeDraft]: AuthSettingsWriteScope,
++  [WS_METHODS.writeDraft]: AuthSettingsWriteScope,
+   [WS_METHODS.serverRunStorageCleanup]: AuthSettingsWriteScope,
+   // Restarts the server, as an update does.
+   [WS_METHODS.serverReclaimDatabaseSpace]: AuthEnvironmentMaintainScope,
+--- a/packages/contracts/src/environment.ts
++++ b/packages/contracts/src/environment.ts
+@@ -226,6 +226,9 @@
+    */
+   shellThreadFamilies: Schema.optionalKey(Schema.Boolean),
+   shellOlderSettled: Schema.optionalKey(Schema.Boolean),
++  progressExchange: Schema.optionalKey(Schema.Boolean),
++  sharedDrafts: Schema.optionalKey(Schema.Boolean),
++  mobileCompletion: Schema.optionalKey(Schema.Boolean),
+   htmlPreviewTheme: Schema.optionalKey(Schema.Boolean),
+   /** Publishes a pull request refresh when linked-thread answers change; older servers need polling. */
+   linkedThreadRefreshes: Schema.optionalKey(Schema.Boolean),
+--- a/packages/contracts/src/orchestrationV2.ts
++++ b/packages/contracts/src/orchestrationV2.ts
+@@ -618,6 +618,7 @@
+   tags: Schema.optional(StoredThreadTags),
+   /** MCP servers and skills this thread switches on or off. Absent: tools follow settings. */
+   toolOverrides: Schema.optional(ThreadToolOverrides),
++  acknowledgedRunId: Schema.optional(RunId),
+   lastVisitedAt: Schema.NullOr(Schema.DateTimeUtc).pipe(
+     Schema.withDecodingDefault(Effect.succeed(null)),
+   ),
+@@ -659,6 +660,7 @@
+ export const OrchestrationV2ThreadVisit = Schema.Struct({
+   lastVisitedAt: OrchestrationV2AppThread.fields.lastVisitedAt,
+   opens: OrchestrationV2AppThread.fields.opens,
++  acknowledgedRunId: OrchestrationV2AppThread.fields.acknowledgedRunId,
+ });
+ export type OrchestrationV2ThreadVisit = typeof OrchestrationV2ThreadVisit.Type;
+ 
+@@ -670,6 +672,7 @@
+     ...thread,
+     lastVisitedAt: visit.lastVisitedAt,
+     ...(visit.opens === undefined ? {} : { opens: visit.opens }),
++    ...(visit.acknowledgedRunId ? { acknowledgedRunId: visit.acknowledgedRunId } : {}),
+   };
+ }
+ 
+@@ -1955,6 +1958,11 @@
+ 
+ const AssistantMessagePhase = Schema.Literals(["commentary", "partial_answer", "final_answer"]);
+ 
++const CommandProgressStats = Schema.Struct({
++  tests: Schema.optionalKey(Schema.String),
++  commit: Schema.optionalKey(Schema.String),
++});
++
+ const OrchestrationV2TurnItemBaseFields = {
+   /** Wire-only cursor for collapsed work; persisted items keep their complete history. */
+   deferredWork: Schema.optionalKey(
+@@ -2190,6 +2198,7 @@
+     /** Set on the wire when output was withheld; fetch it with getTurnItem. */
+     outputOmitted: Schema.optional(Schema.Boolean),
+     outputIndicatesFailure: Schema.optional(Schema.Boolean),
++    progressStats: Schema.optionalKey(CommandProgressStats),
+     exitCode: Schema.optional(Schema.Int),
+     /** Set when the command is a monitor, so background work lists it as a monitor. */
+     monitor: Schema.optional(Schema.Boolean),
+@@ -2640,6 +2649,10 @@
+   workflowRun: Schema.optional(OrchestrationV2WorkflowOrigin),
+   handoff: Schema.optional(OrchestrationV2ThreadHandoff),
+   latestRunId: Schema.NullOr(RunId),
++  nativeProgress: Schema.optionalKey(Schema.Struct({
++    status: OrchestrationV2ExecutionNode.fields.status,
++    completedAt: Schema.NullOr(IsoDateTime),
++  })),
+   latestRunRequestedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
+   latestRunStartedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
+   latestRunCompletedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
+@@ -2891,6 +2904,7 @@
+ export const OrchestrationV2ThreadVisitJson = Schema.Struct({
+   lastVisitedAt: OrchestrationV2AppThreadJson.fields.lastVisitedAt,
+   opens: OrchestrationV2AppThreadJson.fields.opens,
++  acknowledgedRunId: OrchestrationV2AppThreadJson.fields.acknowledgedRunId,
+ });
+ 
+ export const OrchestrationV2RunJson = OrchestrationV2Run.mapFields((fields) => ({
+@@ -3106,6 +3120,7 @@
+     /** Set on the wire when output was withheld; fetch it with getTurnItem. */
+     outputOmitted: Schema.optional(Schema.Boolean),
+     outputIndicatesFailure: Schema.optional(Schema.Boolean),
++    progressStats: Schema.optionalKey(CommandProgressStats),
+     exitCode: Schema.optional(Schema.Int),
+     /** Set when the command is a monitor, so background work lists it as a monitor. */
+     monitor: Schema.optional(Schema.Boolean),
+@@ -3698,6 +3713,8 @@
+     commandId: CommandId,
+     threadId: ThreadId,
+     visitedAt: IsoDateTime,
++    // Only an explicit user action acknowledges a completed run.
++    acknowledgedRunId: Schema.optional(RunId),
+     // The user opened the thread, as opposed to new activity on an open one.
+     // Older servers ignore both fields and only move the read watermark.
+     opened: Schema.optional(Schema.Boolean),
+--- a/packages/contracts/src/rpc.ts
++++ b/packages/contracts/src/rpc.ts
+@@ -52,6 +52,8 @@
+ import {
+   EnvironmentId,
+   IsoDateTime,
++  MessageId,
++  RunId,
+   NonNegativeInt,
+   ProjectId,
+   ThreadId,
+@@ -637,6 +639,10 @@
+   peerLinksPairClient: "peerLinks.pairClient",
+   peerLinksPairLink: "peerLinks.pairLink",
+   serverGetSettings: "server.getSettings",
++  progressExchange: "server.progressExchange",
++  subscribeDraft: "server.subscribeDraft",
++  writeDraft: "server.writeDraft",
++  progressPreview: "server.progressPreview",
+   serverUpdateSettings: "server.updateSettings",
+   serverDiscoverSourceControl: "server.discoverSourceControl",
+   serverCheckSecretSource: "server.checkSecretSource",
+@@ -1118,6 +1124,76 @@
+   error: Schema.Union([PeerLinkRequestError, EnvironmentAuthorizationError]),
+ });
+ 
++const ProgressLocation = Schema.Struct({
++  path: Schema.String.check(Schema.isMaxLength(1024)),
++  line: Schema.optionalKey(NonNegativeInt),
++  runId: Schema.optionalKey(RunId),
++  turn: Schema.optionalKey(NonNegativeInt),
++});
++export type ProgressLocation = typeof ProgressLocation.Type;
++const ProgressText = Schema.String.check(Schema.isMaxLength(32768));
++const DraftEditId = TrimmedNonEmptyString.check(Schema.isMaxLength(128));
++const SharedDraft = Schema.Struct({
++  version: NonNegativeInt,
++  text: ProgressText,
++  editId: Schema.NullOr(DraftEditId),
++});
++export type SharedDraft = typeof SharedDraft.Type;
++const DraftWrite = Schema.Struct({
++  threadId: ThreadId,
++  version: NonNegativeInt,
++  text: ProgressText,
++  editId: DraftEditId,
++  // A delivery can race the final debounced edit from the sending composer.
++  afterEdit: Schema.optionalKey(DraftEditId),
++});
++export type DraftWrite = typeof DraftWrite.Type;
++const WsSubscribeDraftRpc = Rpc.make(WS_METHODS.subscribeDraft, {
++  payload: Schema.Struct({ threadId: ThreadId }),
++  success: Schema.NullOr(SharedDraft),
++  error: EnvironmentAuthorizationError,
++  stream: true,
++});
++const WsWriteDraftRpc = Rpc.make(WS_METHODS.writeDraft, {
++  payload: DraftWrite,
++  success: Schema.NullOr(SharedDraft),
++  error: EnvironmentAuthorizationError,
++});
++const ProgressTransfer = Schema.Union([
++  Schema.TaggedStruct("draft", { text: ProgressText }),
++  Schema.TaggedStruct("quote", { text: ProgressText }),
++  Schema.TaggedStruct("location", { location: ProgressLocation }),
++]);
++export type ProgressTransfer = typeof ProgressTransfer.Type;
++const ProgressRequest = Schema.Struct({
++  threadId: ThreadId,
++  device: Schema.Literals(["desktop", "mobile"]),
++  action: Schema.Union([
++    Schema.TaggedStruct("view", { messageId: Schema.NullOr(MessageId) }),
++    Schema.TaggedStruct("send", { transfer: ProgressTransfer, automatic: Schema.Boolean }),
++    Schema.TaggedStruct("dismiss", { id: TrimmedNonEmptyString }),
++    Schema.TaggedStruct("clearAuto", {}),
++    Schema.TaggedStruct("read", {}),
++  ]),
++});
++export type ProgressRequest = typeof ProgressRequest.Type;
++const ProgressResponse = Schema.Struct({
++  messageId: Schema.NullOr(MessageId),
++  incoming: Schema.Array(Schema.Struct({ id: TrimmedNonEmptyString, transfer: ProgressTransfer, at: NonNegativeInt })),
++  accepted: Schema.Boolean,
++});
++export type ProgressResponse = typeof ProgressResponse.Type;
++const WsProgressExchangeRpc = Rpc.make(WS_METHODS.progressExchange, {
++  payload: ProgressRequest,
++  success: ProgressResponse,
++  error: EnvironmentAuthorizationError,
++});
++const WsProgressPreviewRpc = Rpc.make(WS_METHODS.progressPreview, {
++  payload: Schema.Struct({ threadId: ThreadId, runId: Schema.NullOr(RunId) }),
++  success: Schema.Struct({ text: Schema.String, messageId: Schema.NullOr(MessageId) }),
++  error: EnvironmentAuthorizationError,
++});
++
+ // No in-tree caller; installed Swift TestFlight builds still request it.
+ const WsServerGetSettingsRpc = Rpc.make(WS_METHODS.serverGetSettings, {
+   payload: Schema.Struct({}),
+@@ -2658,6 +2734,10 @@
+   WsServerRunStorageCleanupRpc,
+   WsServerGetStorageCleanupReportRpc,
+   WsServerGetDatabaseStorageRpc,
++  WsProgressExchangeRpc,
++  WsSubscribeDraftRpc,
++  WsWriteDraftRpc,
++  WsProgressPreviewRpc,
+   WsServerGetSettingsRpc,
+   WsServerReclaimDatabaseSpaceRpc,
+   WsServerUpdateSettingsRpc,
+--- a/packages/contracts/src/settings.ts
++++ b/packages/contracts/src/settings.ts
+@@ -3,6 +3,8 @@
+   AuthOrchestrationOperateScope,
+   AuthAccessWriteScope,
+   AuthSettingsWriteScope,
++  AuthOrchestrationReadScope,
++  AuthFilesystemReadScope,
+   AuthProvidersManageScope,
+   type AuthEnvironmentScope,
+ } from "./auth.ts";
+@@ -1433,7 +1435,25 @@
+   openrouter: CloudSpeechCredential,
+ });
+ 
++export const ProgressPreferences = Schema.Struct({
++  idleMinutes: Schema.Literals([0, 2, 5, 10, 15, 30]),
++  delaySeconds: Schema.Literals([5, 15, 30, 60]),
++  quietNights: Schema.Boolean,
++  utcOffsetMinutes: Schema.Int.check(Schema.isBetween({ minimum: -840, maximum: 840 })),
++  groupSideChats: Schema.Boolean,
++  mobileCompletion: Schema.optionalKey(Schema.Literals(["optimized", "always", "off"])),
++});
++export type ProgressPreferences = typeof ProgressPreferences.Type;
++export const defaultProgressPreferences: ProgressPreferences = { idleMinutes: 5, delaySeconds: 5, quietNights: false, utcOffsetMinutes: 0, groupSideChats: true, mobileCompletion: "optimized" };
++
++export function quietCompletion(settings: ProgressPreferences, now: number) {
++  const hour = Math.floor((now + settings.utcOffsetMinutes * 60_000) / 3600_000) % 24;
++  return settings.quietNights && (hour >= 22 || hour < 8);
++}
++
+ export const ServerSettings = Schema.Struct({
++  autoSyncDraft: Schema.optionalKey(Schema.Boolean),
++  progressPreferences: Schema.optionalKey(ProgressPreferences),
+   // Null means unmigrated; empty is authoritative and must not resurrect cleared preferences.
+   favorites: Schema.NullOr(ModelFavorites).pipe(Schema.withDecodingDefault(Effect.succeed(null))),
+   providerModelPreferences: Schema.NullOr(ProviderModelPreferences).pipe(
+@@ -1894,6 +1914,8 @@
+ });
+ 
+ export const ServerSettingsPatch = Schema.Struct({
++  autoSyncDraft: Schema.optionalKey(Schema.Boolean),
++  progressPreferences: Schema.optionalKey(ProgressPreferences),
+   setModelFavorites: Schema.optionalKey(
+     Schema.Array(Schema.Struct({ ...ModelFavorite.fields, favorite: Schema.Boolean })),
+   ),
+@@ -2155,7 +2177,8 @@
+     ...(changesProviders ? [AuthProvidersManageScope] : []),
+     ...(changesAccess ? [AuthAccessWriteScope] : []),
+     // Saving a script is choosing a command for the host to run, wherever the patch carries it.
+-    ...(carriesProjectScripts(patch) ? [AuthOrchestrationOperateScope] : []),
++    ...(carriesProjectScripts(patch) || patch.autoSyncDraft !== undefined ? [AuthOrchestrationOperateScope] : []),
++    ...(patch.autoSyncDraft !== undefined ? [AuthOrchestrationReadScope, AuthFilesystemReadScope] : []),
+   ];
+ }
+ 
+--- a/packages/shared/src/toolOutput.ts
++++ b/packages/shared/src/toolOutput.ts
+@@ -1,4 +1,5 @@
+ import {
++  type OrchestrationV2TurnItem,
+   isProviderSendTurnSupportedImageMimeType,
+   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
+ } from "@t3tools/contracts";
+@@ -356,6 +357,42 @@
+   );
+ }
+ 
++function testSummary(tail: string) {
++  // Count only explicit runner summaries. Exit code alone cannot prove a test count.
++  const rust = /test result: (?:ok|FAILED)\. (\d{1,9}) passed; (\d{1,9}) failed/.exec(tail);
++  if (rust) return rust[1] + " passed, " + rust[2] + " failed";
++  const python = /Ran (\d{1,9}) tests? in [^\n]+\s+OK\s*$/.exec(tail);
++  if (python) return python[1] + " passed";
++  const summary = tail
++    .split("\n")
++    .reverse()
++    .find((line) => /^\s*(?:Tests\s+|=+ )(?:\d{1,9} (?:passed|failed|skipped))/.test(line));
++  return summary
++    ?.match(/\d{1,9} (?:passed|failed|skipped|todo)/g)
++    ?.slice(0, 4)
++    .join(", ");
++}
++
++// Keep only recognized counts and commit ids in events and history, never raw log lines.
++export function commandProgress(
++  command: Extract<OrchestrationV2TurnItem, { type: "command_execution" }>,
++) {
++  if (command.status === "running") return undefined;
++  if (command.outputOmitted || !command.output) return command.progressStats;
++  const test = /\b(test|tests|vitest|jest|pytest|unittest|ctest|nextest)\b/.test(command.input);
++  // Some providers mark a command completed without reporting its exit code.
++  const commit =
++    command.status === "completed" &&
++    (command.exitCode === 0 || command.exitCode === undefined) &&
++    /\bgit\s+commit\b/.test(command.input);
++  if (!test && !commit) return undefined;
++  const tail = command.output.slice(-8192).replace(/\x1b\[[\d;]*m/g, "");
++  const tests = test ? testSummary(tail) : undefined;
++  const sha = commit ? /^\[[^\n\]]+ ([a-f\d]{7,40})\] /m.exec(tail)?.[1] : undefined;
++  if (!tests && !sha) return undefined;
++  return { ...(tests ? { tests } : {}), ...(sha ? { commit: sha } : {}) };
++}
++
+ /** Whether a command failed. A reported exit code outranks text in its output. */
+ export function commandIndicatesFailure(command: {
+   readonly exitCode?: number | undefined;
+--- a/packages/client-runtime/src/work-log/turnActivity.ts
++++ b/packages/client-runtime/src/work-log/turnActivity.ts
+@@ -407,10 +407,15 @@
+   const item = source(work);
+   if (!item?.startedAt || !item.completedAt) return null;
+   const ms = DateTime.toEpochMillis(item.completedAt) - DateTime.toEpochMillis(item.startedAt);
+-  if (ms <= 0) return null;
+-  if (ms < 1000) return ms + " ms";
++  return ms > 0 ? formatActivityDuration(ms) : null;
++}
++
++export function formatActivityDuration(ms: number) {
++  if (!Number.isFinite(ms) || ms <= 0) return "0 s";
++  if (ms < 1000) return Math.round(ms) + " ms";
+   if (ms < 60000) return Number((ms / 1000).toFixed(1)) + " s";
+-  return Math.floor(ms / 60000) + "m " + Math.floor((ms % 60000) / 1000) + "s";
++  const hours = Math.floor(ms / 3600000);
++  return (hours ? hours + "h " : "") + (Math.floor(ms / 60000) % 60) + "m " + Math.floor((ms % 60000) / 1000) + "s";
+ }
+ 
+ // Only shorten known, single commands. Preserve shell expressions and full inspector input.
+--- a/packages/client-runtime/src/operations/commands.ts
++++ b/packages/client-runtime/src/operations/commands.ts
+@@ -144,6 +144,7 @@
+ }
+ 
+ export interface VisitThreadInput extends ThreadCommandInput {
++  readonly acknowledgedRunId?: RunId;
+   readonly visitedAt: string;
+   /** Counts toward search frecency; `searchQuery` is the palette query that picked it. */
+   readonly opened?: boolean;
+@@ -734,6 +735,7 @@
+     commandId: yield* allocateCommandId(input),
+     threadId: input.threadId,
+     visitedAt: input.visitedAt,
++    ...(input.acknowledgedRunId ? { acknowledgedRunId: input.acknowledgedRunId } : {}),
+     ...(input.opened ? { opened: true } : {}),
+     ...(input.searchQuery ? { searchQuery: input.searchQuery } : {}),
+   });
+--- a/packages/client-runtime/src/state/threads-sync.test.ts
++++ b/packages/client-runtime/src/state/threads-sync.test.ts
+@@ -1233,6 +1233,82 @@
+       turnItems: [item],
+       visibleTurnItems: [localRow(item, 0)],
+     });
++    it.effect.each(["disk", "retained"] as const)(
++      "reloads a running side chat and restores an unphased OK after disconnect (%s)",
++      (kind) =>
++        Effect.gen(function* () {
++          const thread = {
++            ...BASE_PROJECTION.thread,
++            lineage: { ...BASE_PROJECTION.thread.lineage, sideChat: true, parentThreadId },
++          };
++          const run = {
++            id: RunId.make("side-run"),
++            threadId: THREAD_ID,
++            ordinal: 1,
++            providerInstanceId: thread.providerInstanceId,
++            modelSelection: thread.modelSelection,
++            providerThreadId: null,
++            userMessageId: MessageId.make("side-question"),
++            rootNodeId: null,
++            activeAttemptId: null,
++            status: "running" as const,
++            requestedAt: at,
++            startedAt: at,
++            completedAt: null,
++            checkpointId: null,
++            contextHandoffId: null,
++          };
++          const cached = { ...BASE_PROJECTION, thread, runs: [run] };
++          const harness = yield* makeHarness({
++            cached,
++            completionMarker: true,
++            ...(kind === "retained"
++              ? {
++                  resumeCache: {
++                    owner: undefined,
++                    snapshot: {
++                      state: {
++                        ...EMPTY_ENVIRONMENT_THREAD_STATE,
++                        data: Option.some(cached),
++                        status: "live",
++                      },
++                      sequence: CACHED_SNAPSHOT_SEQUENCE,
++                      persisted: false,
++                    },
++                  },
++                }
++              : {}),
++          });
++          expect((yield* SubscriptionRef.get(harness.threadState)).status).not.toBe("live");
++          const answer = {
++            ...command("side-answer", "completed"),
++            runId: run.id,
++            type: "assistant_message" as const,
++            messageId: MessageId.make("side-answer"),
++            text: "OK",
++            streaming: false,
++          };
++          yield* Queue.offer(
++            harness.inputs,
++            snapshot(
++              {
++                ...cachedItem(answer),
++                thread,
++                runs: [{ ...run, status: "completed", completedAt: at }],
++              },
++              CACHED_SNAPSHOT_SEQUENCE + 2,
++            ),
++          );
++          yield* Queue.offer(harness.inputs, synchronized());
++          const live = yield* awaitThreadState(harness.observed, (s) => s.status === "live");
++          expect(yield* Ref.get(harness.lastSubscribeAfterSequence)).toBeUndefined();
++          expect(Option.getOrThrow(live.data).visibleTurnItems[0]?.item).toMatchObject({
++            text: "OK",
++            streaming: false,
++            runId: run.id,
++          });
++        }),
++    );
+     const historyPage = (
+       request: Parameters<typeof HttpClientResponse.fromWeb>[0],
+       items: ReadonlyArray<ReturnType<typeof localRow>>,
+--- a/packages/client-runtime/src/state/threads.ts
++++ b/packages/client-runtime/src/state/threads.ts
+@@ -150,6 +150,12 @@
+   return { snapshotSequence, projection };
+ }
+
++function hasActiveRun(thread: OrchestrationV2ThreadProjection): boolean {
++  return thread.runs.some(
++    (run) => run.status === "preparing" || run.status === "starting" || run.status === "running",
++  );
++}
++
+ function shouldPersistThread(
+   thread: OrchestrationV2ThreadProjection,
+   history: ThreadHistoryMeta,
+@@ -159,9 +165,7 @@
+   if (history.expanded) {
+     return false;
+   }
+-  return !thread.runs.some(
+-    (run) => run.status === "preparing" || run.status === "starting" || run.status === "running",
+-  );
++  return !hasActiveRun(thread);
+ }
+
+ // Only still-active local copies take the server's item: events applied meanwhile win,
+@@ -220,8 +224,10 @@
+   return {
+     ...value,
+     data: Option.map(value.data, restoreCachedProjectionVisibility),
++    // Retained running data cannot confirm that a command is still idle.
+     status:
+-      value.status === "deleted" || (value.status === "live" && Option.isSome(value.data))
++      value.status === "deleted" ||
++      (value.status === "live" && Option.isSome(value.data) && !hasActiveRun(value.data.value))
+         ? value.status
+         : statusWithoutLiveData(value.data),
+     error: Option.none(),
+@@ -1214,7 +1220,12 @@
+         }
+
+         const sequence = yield* SubscriptionRef.get(lastSequence);
+-        const canResume = Option.isSome(current.data) && !(yield* Ref.get(forceSnapshot));
++        // A side chat can finish while only its parent is subscribed. Reload
++        // the latest window so a stale cursor cannot strand its final message.
++        const canResume =
++          Option.isSome(current.data) &&
++          !(current.data.value.thread.lineage.sideChat && hasActiveRun(current.data.value)) &&
++          !(yield* Ref.get(forceSnapshot));
+         yield* Ref.set(resuming, canResume);
+         const acceptBoundedSnapshot = yield* Ref.get(acceptsBoundedSocketSnapshots);
+
+--- a/packages/shared/package.json
++++ b/packages/shared/package.json
+@@ -167,6 +167,10 @@
+       "types": "./src/notebookOutput.ts",
+       "import": "./src/notebookOutput.ts"
+     },
++    "./turnProgress": {
++      "types": "./src/turnProgress.ts",
++      "import": "./src/turnProgress.ts"
++    },
+     "./toolOutput": {
+       "types": "./src/toolOutput.ts",
+       "import": "./src/toolOutput.ts"
+@@ -243,6 +247,10 @@
+       "types": "./src/dpopCommon.ts",
+       "import": "./src/dpopCommon.ts"
+     },
++    "./draftText": {
++      "types": "./src/draftText.ts",
++      "import": "./src/draftText.ts"
++    },
+     "./telemetryId": {
+       "types": "./src/telemetryId.ts",
+       "import": "./src/telemetryId.ts"
+--- /dev/null
++++ b/packages/shared/src/turnProgress.ts
+@@ -0,0 +1,63 @@
++import {
++  type OrchestrationV2TurnItem,
++  type ProgressPreferences,
++  type RunId,
++  quietCompletion,
++} from "@t3tools/contracts";
++
++// Shared by the targeted SQL read and the live projection. Shell visits, titles,
++// provider heartbeats and the Working clock are deliberately absent.
++export const progressItemTypes = [
++  "assistant_message",
++  "reasoning",
++  "proposed_plan",
++  "todo_list",
++  "command_execution",
++  "dynamic_tool",
++  "file_change",
++  "file_search",
++  "web_search",
++  "compaction",
++  "approval_request",
++  "user_input_request",
++  "secret_request",
++] as const satisfies readonly OrchestrationV2TurnItem["type"][];
++const progressTypes = new Set<string>(progressItemTypes);
++
++export function turnProgressSince(
++  runId: RunId,
++  startedAt: number,
++  items: readonly OrchestrationV2TurnItem[],
++  latestUpdate?: number,
++) {
++  let since = Math.max(startedAt, latestUpdate ?? startedAt);
++  for (const item of items) {
++    if (item.runId !== runId || item.toolNonExecutionKind) continue;
++    if (item.type === "run_interrupt_request" && item.status !== "cancelled") return null;
++    const pending =
++      item.status === "running" || item.status === "waiting" || item.status === "pending";
++    if (item.type === "subagent" || (item.type === "command_execution" && item.monitor)) {
++      if (pending) return null;
++      continue;
++    }
++    if (!progressTypes.has(item.type)) continue;
++    if (pending && item.type.endsWith("_request")) return null;
++    if (item.type === "reasoning" && !item.text.trim()) continue;
++    if (
++      item.type === "assistant_message" &&
++      !item.textOmitted &&
++      !item.text.trim() &&
++      !item.attachments?.length
++    )
++      continue;
++    since = Math.max(since, item.updatedAt.epochMilliseconds);
++  }
++  return Number.isFinite(since) ? since : null;
++}
++
++export function noOutputDeadline(since: number, prefs: ProgressPreferences) {
++  if (!prefs.idleMinutes) return null;
++  const due = since + prefs.idleMinutes * 60_000;
++  // A quiet-hours alert should not be replayed the next morning.
++  return quietCompletion(prefs, due) ? null : due;
++}
+--- /dev/null
++++ b/packages/client-runtime/src/draftSync.ts
+@@ -0,0 +1,234 @@
++// @effect-diagnostics globalTimers:off - The composer owns its debounce and cancels it synchronously on navigation.
++import type { DraftWrite, SharedDraft, ThreadId } from "@t3tools/contracts";
++import { draftDigest, plainDraft } from "@t3tools/shared/draftText";
++import * as Schema from "effect/Schema";
++
++// The base travels in the same local persistence transaction as the composer.
++export const DraftStamp = Schema.Struct({
++  version: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
++  digest: Schema.String,
++  pending: Schema.optionalKey(Schema.String),
++  delivered: Schema.optionalKey(Schema.String),
++});
++export type DraftStamp = typeof DraftStamp.Type;
++export type DraftLocal = { text: string; stamp: DraftStamp | undefined };
++export type DraftSource = {
++  read: () => DraftLocal | null;
++  save: (stamp: DraftStamp, text?: string) => void;
++  subscribe: (change: () => void) => () => void;
++  newId: () => string;
++};
++export type DraftStatus =
++  | { state: "offline" | "syncing" | "synced" | "paused" | "limit" }
++  | { state: "conflict"; local: string; remote: SharedDraft };
++export type DraftChoice = "local" | "remote" | "both";
++export type DraftWriter = (input: DraftWrite) => Promise<SharedDraft | null>;
++
++export function draftBase(remote: SharedDraft): DraftStamp {
++  return { version: remote.version, digest: draftDigest(remote.text) };
++}
++
++function clearing(threadId: ThreadId, base: DraftStamp, editId: string): DraftWrite {
++  return {
++    threadId,
++    version: base.version,
++    text: "",
++    editId,
++    ...(base.pending ? { afterEdit: base.pending } : {}),
++  };
++}
++
++// Called only after startTurn acknowledges the message. The composer may already
++// contain the next prompt, or its screen may have unmounted. Never reset its text.
++export async function deliveredDraft(
++  threadId: ThreadId,
++  editId: string,
++  sent: DraftStamp,
++  current: () => DraftStamp | undefined,
++  save: (stamp: DraftStamp) => void,
++  write: DraftWriter,
++) {
++  const live = current();
++  if (!live || live.version !== sent.version || live.delivered) return;
++  save({ ...sent, delivered: editId });
++  const reply = await write(clearing(threadId, sent, editId)).catch(() => null);
++  if (reply?.editId === editId && current()?.delivered === editId) save(draftBase(reply));
++}
++
++export function createDraftSync(
++  threadId: ThreadId,
++  source: DraftSource,
++  write: DraftWriter,
++  show: (status: DraftStatus) => void,
++) {
++  let remote: SharedDraft | null = null;
++  let status: DraftStatus = { state: "syncing" };
++  let active = false;
++  let writing = false;
++  let updating = false;
++  let failed = false;
++  let timer: ReturnType<typeof setTimeout> | undefined;
++  let unsubscribe: (() => void) | undefined;
++  let observed: DraftLocal | null = null;
++
++  function display(next: DraftStatus) {
++    if (status.state === next.state && next.state !== "conflict") return;
++    status = next;
++    show(next);
++  }
++  function save(stamp: DraftStamp, text?: string) {
++    updating = true;
++    try {
++      source.save(stamp, text);
++      observed = source.read();
++    } finally {
++      updating = false;
++    }
++  }
++  function accept(next: SharedDraft) {
++    if (!remote || next.version >= remote.version) remote = next;
++  }
++  function send(input: DraftWrite) {
++    writing = true;
++    display({ state: "syncing" });
++    void write(input)
++      .catch(() => null)
++      .then((reply) => {
++        writing = false;
++        if (!active) return;
++        if (reply) accept(reply);
++        failed = !reply;
++        reconcile();
++      });
++  }
++  function reconcile(flush = false) {
++    if (!active || updating) return;
++    clearTimeout(timer);
++    const local = source.read();
++    observed = local;
++    if (!local) return display({ state: "paused" });
++    if (local.text.length > 32768) return display({ state: "limit" });
++    if (!plainDraft(local.text)) return display({ state: "paused" });
++    if (!remote || writing) return display({ state: "syncing" });
++    const { text, stamp } = local;
++    // The send path commits an acknowledged clear directly to the local store.
++    // Its stream notification may still be in transit when the next edit arrives.
++    if (stamp && remote.version < stamp.version && stamp.digest === draftDigest("")) {
++      remote = { version: stamp.version, text: "", editId: null };
++    }
++    const head = remote;
++    if (failed) {
++      timer = setTimeout(() => {
++        failed = false;
++        reconcile();
++      }, 2000);
++      return display({ state: "offline" });
++    }
++    if (stamp && head.version < stamp.version) return display({ state: "syncing" });
++    if (stamp?.delivered) {
++      // Retry a lost delivery acknowledgement only against its original base or its own in-flight edit.
++      if (
++        stamp.version === head.version ||
++        (stamp.version + 1 === head.version && stamp.pending === head.editId)
++      ) {
++        const input = clearing(threadId, stamp, stamp.delivered);
++        if (flush) send(input);
++        else timer = setTimeout(() => reconcile(true), 500);
++        return display({ state: "syncing" });
++      }
++      if (head.editId === stamp.delivered || !text) {
++        save(draftBase(head), text || head.text);
++        return reconcile();
++      }
++    }
++    if (text === head.text) {
++      if (
++        !stamp ||
++        stamp.version !== head.version ||
++        stamp.pending ||
++        stamp.delivered ||
++        stamp.digest !== draftDigest(text)
++      ) {
++        save(draftBase(head));
++      }
++      return display({ state: "synced" });
++    }
++    const own =
++      stamp?.pending && stamp.pending === head.editId && stamp.version + 1 === head.version;
++    if (
++      (!stamp && !text) ||
++      (stamp &&
++        !own &&
++        !stamp.delivered &&
++        draftDigest(text) === stamp.digest &&
++        head.version > stamp.version)
++    ) {
++      save(draftBase(head), head.text);
++      return display({ state: "synced" });
++    }
++    if (
++      !own &&
++      (!stamp
++        ? head.version !== 0
++        : stamp.version !== head.version || stamp.digest !== draftDigest(head.text))
++    ) {
++      return display({ state: "conflict", local: text, remote: head });
++    }
++    if (!stamp || own) save(draftBase(head));
++    display({ state: "syncing" });
++    if (!flush) {
++      timer = setTimeout(() => reconcile(true), 350);
++      return;
++    }
++    const editId = source.newId();
++    save({ ...draftBase(head), pending: editId });
++    send({ version: head.version, threadId, text, editId });
++  }
++  function changed() {
++    if (updating) return;
++    const next = source.read();
++    if (observed?.text !== next?.text || observed?.stamp !== next?.stamp) reconcile();
++  }
++  return {
++    start() {
++      active = true;
++      unsubscribe = source.subscribe(changed);
++      reconcile();
++      return () => {
++        // Commit the last edit on navigation, before the composer callback is detached.
++        if (active && !failed && !writing && status.state === "syncing") reconcile(true);
++        active = false;
++        clearTimeout(timer);
++        unsubscribe?.();
++      };
++    },
++    refresh: changed,
++    receive(next: SharedDraft) {
++      if (!active || (remote && next.version <= remote.version)) return;
++      accept(next);
++      failed = false;
++      reconcile();
++    },
++    resolve(choice: DraftChoice, conflict: DraftStatus) {
++      const live = source.read();
++      if (
++        !active ||
++        !live ||
++        conflict.state !== "conflict" ||
++        conflict !== status ||
++        live.text !== conflict.local ||
++        remote !== conflict.remote
++      )
++        return;
++      const text =
++        choice === "local"
++          ? live.text
++          : choice === "remote"
++            ? remote.text
++            : [live.text, remote.text].filter(Boolean).join("\n\n");
++      if (text.length > 32768) return;
++      save(draftBase(remote), text);
++      reconcile(true);
++    },
++  };
++}
+--- /dev/null
++++ b/packages/shared/src/draftText.ts
+@@ -0,0 +1,15 @@
++import { sha256 } from "@noble/hashes/sha2";
++import * as Hex from "effect/encoding/Hex";
++import { collectComposerInlineTokens } from "./composerInlineTokens.ts";
++
++export function plainDraft(text: string): boolean {
++  return (
++    !/(?:^\s*\/|\uFFFC|t3-context:|file:\/\/)/iu.test(text) &&
++    collectComposerInlineTokens(text + " ").length === 0
++  );
++}
++
++// Persist only a fingerprint alongside the existing local composer.
++export function draftDigest(text: string): string {
++  return Hex.encode(sha256(new TextEncoder().encode(text)));
++}
+--- a/packages/client-runtime/src/rpc/client.ts
++++ b/packages/client-runtime/src/rpc/client.ts
+@@ -80,6 +80,7 @@
+   | typeof WS_METHODS.subscribeHtmlPreviewTheme
+   | typeof WS_METHODS.subscribeDiscoveredLocalServers
+   | typeof WS_METHODS.subscribeDeviceState
++  | typeof WS_METHODS.subscribeDraft
+   | typeof WS_METHODS.subscribeResourceTelemetry
+   | typeof WS_METHODS.pullRequestsSubscribeRefreshes
+   | typeof WS_METHODS.pullRequestsSubscribeLinkedThreadRefreshes

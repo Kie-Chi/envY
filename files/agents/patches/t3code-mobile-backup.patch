@@ -1,0 +1,4095 @@
+--- a/apps/mobile/index.ts
++++ b/apps/mobile/index.ts
+@@ -8,10 +8,11 @@
+ import "./src/features/observability/observe";
+ import { registerRootComponent } from "expo";
+ import "react-native-gesture-handler";
+-import { LogBox } from "react-native";
++import { createElement, useEffect, useState } from "react";
++import { Alert, LogBox, Platform } from "react-native";
++import * as SplashScreen from "expo-splash-screen";
+ import { featureFlags } from "react-native-screens";
+ 
+-import App from "./src/App";
+ 
+ // Enables iOS FormSheet sizing for nested native stacks in non-fitToContents sheets.
+ featureFlags.experiment.synchronousScreenUpdatesEnabled = true;
+@@ -20,4 +21,35 @@
+   LogBox.ignoreAllLogs();
+ }
+ 
+-registerRootComponent(App);
++type AppComponent = typeof import("./src/App").default;
++const loadApp = (): AppComponent => (require("./src/App") as typeof import("./src/App")).default;
++
++// Register synchronously for React Native. Delay evaluating App and its services until restore.
++function AndroidRoot() {
++  const [App, setApp] = useState<AppComponent | null>(null);
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- finish disk recovery before starting application services
++  useEffect(() => {
++    let active = true;
++    const start = async () => {
++      try {
++        const { finishStagedRestore } = await import("./src/features/backup/backup-restore");
++        await finishStagedRestore();
++        if (active) setApp(() => loadApp());
++      } catch {
++        if (active) Alert.alert("Backup restore interrupted", "Retry before opening T3 Code.", [
++          { text: "Retry", onPress: () => void start() },
++        ]);
++      }
++    };
++    void start();
++    return () => { active = false; };
++  }, []);
++  return App ? createElement(App) : null;
++}
++
++if (Platform.OS === "android") {
++  void SplashScreen.preventAutoHideAsync().catch(() => {});
++  registerRootComponent(AndroidRoot);
++} else {
++  registerRootComponent(loadApp());
++}
+--- a/apps/mobile/metro.config.js
++++ b/apps/mobile/metro.config.js
+@@ -35,6 +35,8 @@
+     "@t3tools/mobile-third-party-licenses": generatedLicenseModuleRoot,
+     "@t3tools/mobile-device-stream": generatedDeviceStreamRoot,
+     "@t3tools/mobile-preview-stream": generatedPreviewStreamRoot,
++    "@t3tools/mobile-backup-key": path.join(__dirname, ".generated", "backup-key"),
++    "@t3tools/mobile-backup-mix": path.join(__dirname, ".generated", "backup-mix"),
+   },
+ };
+ 
+@@ -70,13 +72,12 @@
+   ]);
+ }
+ 
+-async function prepareStreamScripts() {
+-  const { generateDeviceStreamScript, generatePreviewStreamScript } = await import(
+-    pathToFileURL(path.join(__dirname, "scripts", "generate-device-stream.mts")).href
+-  );
++async function prepareScripts() {
++  const { generateBackupKeyScript, generateDeviceStreamScript, generatePreviewStreamScript } =
++    await import(pathToFileURL(path.join(__dirname, "scripts", "generate-device-stream.mts")).href);
+   const generateAll = () =>
+     Promise.all([generateDeviceStreamScript(), generatePreviewStreamScript()]);
+-  await generateAll();
++  await Promise.all([generateAll(), generateBackupKeyScript()]);
+   if (process.env.NODE_ENV !== "production") {
+     let rebuild = Promise.resolve();
+     for (const [directory, files, generate] of [
+@@ -110,11 +111,10 @@
+   }
+ }
+ 
+-module.exports = Promise.all([generateMobileThirdPartyLicenses(), prepareStreamScripts()]).then(
+-  () =>
+-    withUniwindConfig(config, {
+-      cssEntryFile: "./global.css",
+-      extraThemes,
+-      polyfills: { rem: 14 },
+-    }),
++module.exports = Promise.all([generateMobileThirdPartyLicenses(), prepareScripts()]).then(() =>
++  withUniwindConfig(config, {
++    cssEntryFile: "./global.css",
++    extraThemes,
++    polyfills: { rem: 14 },
++  }),
+ );
+--- a/apps/mobile/package.json
++++ b/apps/mobile/package.json
+@@ -140,6 +140,7 @@
+     "react-native-worklets": "0.14.0",
+     "remark-gfm": "catalog:",
+     "remark-parse": "catalog:",
++    "saxes": "6.0.0",
+     "tailwind-merge": "^3.5.0",
+     "unified": "catalog:",
+     "uniwind": "1.13.2"
+--- a/apps/mobile/scripts/generate-device-stream.mts
++++ b/apps/mobile/scripts/generate-device-stream.mts
+@@ -1,22 +1,24 @@
++import { scryptSync } from "node:crypto";
++import { createRequire } from "node:module";
+ import * as NodeFSP from "node:fs/promises";
+ import * as NodePath from "node:path";
+ import * as NodeURL from "node:url";
+-import { build } from "vite-plus";
++import { build, type Plugin } from "vite-plus";
+ 
+ const mobileRoot = NodePath.resolve(NodePath.dirname(NodeURL.fileURLToPath(import.meta.url)), "..");
+ 
+-async function generateWebViewScript(feature: string, name: string) {
+-  const stem = `${name.toLowerCase()}-stream`;
++async function generateScript(stem: string, entry: string, name: string, plugins: Plugin[] = []) {
+   const result = await build({
+     configFile: false,
++    plugins,
+     logLevel: "silent",
+     build: {
+       write: false,
+       target: "es2022",
+       minify: true,
+       lib: {
+-        entry: NodePath.join(mobileRoot, "src/features", feature, `${stem}.browser.ts`),
+-        name: `T3${name}Stream`,
++        entry,
++        name,
+         formats: ["iife"],
+       },
+     },
+@@ -38,2 +40,50 @@
+   }
++  return chunk.code;
++}
++
++function generateWebViewScript(feature: string, name: string) {
++  const stem = `${name.toLowerCase()}-stream`;
++  return generateScript(
++    stem,
++    NodePath.join(mobileRoot, "src/features", feature, `${stem}.browser.ts`),
++    `T3${name}Stream`,
++  );
++}
++
++export async function generateBackupKeyScript() {
++  const entry = NodePath.resolve(mobileRoot, "../../packages/shared/src/backupPassword.ts");
++  const full = await generateScript("backup-key", entry, "T3BackupKey");
++  // Noble keeps ROMix private. In the renderer build only, move both PBKDF2 calls
++  // to the host, leaving the locked memory-hard loop and workspace cleanup intact.
++  const noble = await NodeFSP.realpath(createRequire(entry).resolve("@noble/hashes/scrypt"));
++  const mix = await generateScript("backup-mix", entry, "T3BackupMix", [
++    {
++      name: "backup-romix",
++      transform(code, id) {
++        if (id !== NodePath.join(NodePath.dirname(noble), "esm/scrypt.js")) return;
++        const start = "pbkdf2(sha256, password, salt, { c: 1, dkLen: blockSize * p })";
++        const end = "pbkdf2(sha256, password, B, { c: 1, dkLen })";
++        if (!code.includes(start) || !code.includes(end))
++          throw new Error("Review noble scrypt update");
++        return code.replace(start, "salt.slice()").replace(end, "B.slice()");
++      },
++    },
++  ]);
++  // Fail the export if the split KDF ever diverges from v1, including after bundler updates.
++  const host: typeof import("@t3tools/shared/backupPassword") = new Function(
++    full + "\nreturn T3BackupKey;",
++  )();
++  const renderer: typeof host = new Function(mix + "\nreturn T3BackupMix;")();
++  const password = new TextEncoder().encode("T3 backup test 🔒");
++  const salt = new Uint8Array(16);
++  const actual = await host.deriveWithBackupMixer(password, salt, async (block) =>
++    renderer.deriveBackupKey(new Uint8Array(), block),
++  );
++  const expected = scryptSync(password, salt, 32, {
++    N: 2 ** 17,
++    r: 8,
++    p: 1,
++    maxmem: 256 * 1024 ** 2,
++  });
++  if (!expected.equals(actual)) throw new Error("Incompatible backup mixer");
+ }
+--- a/apps/mobile/src/App.tsx
++++ b/apps/mobile/src/App.tsx
+@@ -1,3 +1,5 @@
++import { BackupMixer } from "./features/backup/BackupMixer";
++import { installAutomaticBackup } from "./features/backup/backup-files";
+ import { installPermissionUpdateNotice } from "./features/connection/permissionUpdateNotice";
+ import { installComposerAttachmentUploads } from "./state/composer-attachment-uploads";
+ import { installThreadOutboxDelivery } from "./state/threadOutboxDelivery";
+@@ -218,6 +220,7 @@
+   installAgentNotificationNavigation(linkToAppPath),
+   installAppShortcuts(linkToAppPath),
+   installAppUpdateChecks(),
++  installAutomaticBackup(),
+   installShowcaseCapture(rootPathnameFromState),
+ ];
+ disposeOnFoundationReplace(typeof module === "undefined" ? undefined : module.hot, () => {
+@@ -302,5 +305,6 @@
+   return (
+     <>
++      {Platform.OS === "android" ? <BackupMixer /> : null}
+       <SplashScreenCoordinator />
+       <QuickActionsLanguage />
+       <SubscriptionUsageCoordinator />
+--- a/apps/mobile/src/Stack.tsx
++++ b/apps/mobile/src/Stack.tsx
+@@ -148,6 +148,7 @@
+ import { UsageRouteScreen } from "./features/usage/UsageRouteScreen";
+ import { WorkflowRunRouteScreen } from "./features/workflows/WorkflowRunRouteScreen";
+ import { WorkflowStepSheet } from "./features/workflows/WorkflowStepSheet";
++import { SettingsBackupRouteScreen } from "./features/backup/SettingsBackupRouteScreen";
+ import { SettingsAboutRouteScreen } from "./features/settings/SettingsAboutRouteScreen";
+ import { SettingsNotificationsRouteScreen } from "./features/settings/SettingsNotificationsRouteScreen";
+ import { SettingsRouteScreen } from "./features/settings/SettingsRouteScreen";
+@@ -189,6 +190,7 @@
+   SettingsEnvironmentMaintenance: msg("Maintenance"),
+   SettingsNotifications: msg("Notifications"),
+   SettingsThreads: msg("Threads"),
++  SettingsBackup: msg("Backup & restore"),
+   SettingsAbout: msg("About"),
+   SettingsEnvironmentNew: msg("Add Environment"),
+   SettingsArchive: msg({ context: "noun, settings page of archived threads" })`Archive`,
+@@ -313,6 +315,11 @@
+     linking: "settings/thread-preferences",
+     options: settingsPage(),
+   }),
++  SettingsBackup: createNativeStackScreen({
++    screen: SettingsBackupRouteScreen,
++    linking: "settings/backup",
++    options: settingsPage(),
++  }),
+   SettingsAbout: createNativeStackScreen({
+     screen: SettingsAboutRouteScreen,
+     linking: "settings/about",
+--- a/apps/mobile/src/connection/catalog-store.ts
++++ b/apps/mobile/src/connection/catalog-store.ts
+@@ -5,6 +5,8 @@
+ } from "@t3tools/client-runtime/platform";
+ import { ConnectionTransientError } from "@t3tools/client-runtime/connection";
+ import * as Effect from "effect/Effect";
++import * as Equal from "effect/Equal";
++import { portableCatalog } from "../features/backup/backup-model";
+ import { msg } from "gt-react-native";
+ import * as Option from "effect/Option";
+ import * as Ref from "effect/Ref";
+@@ -12,6 +14,7 @@
+ import * as Semaphore from "effect/Semaphore";
+ 
+ import { m } from "../i18n/messages";
++import { notifyBackupChange } from "../features/backup/backup-change";
+ import * as MobileSecureStorage from "../persistence/mobile-secure-storage";
+ import { migrateLegacyConnectionCatalog } from "./migration";
+ 
+@@ -40,7 +43,7 @@
+   });
+ }
+ 
+-const ConnectionCatalogDocumentJson = Schema.fromJsonString(ConnectionCatalogDocument);
++export const ConnectionCatalogDocumentJson = Schema.fromJsonString(ConnectionCatalogDocument);
+ const decodeConnectionCatalogDocument = Schema.decodeEffect(ConnectionCatalogDocumentJson);
+ const encodeConnectionCatalogDocument = Schema.encodeEffect(ConnectionCatalogDocumentJson);
+ 
+@@ -58,7 +61,7 @@
+   );
+ });
+ 
+-interface CatalogStore {
++export interface CatalogStore {
+   readonly read: Effect.Effect<ConnectionCatalogDocumentType, ConnectionTransientError>;
+   readonly update: (
+     transform: (catalog: ConnectionCatalogDocumentType) => ConnectionCatalogDocumentType,
+@@ -125,10 +128,12 @@
+     function* (transform) {
+       yield* lock.withPermits(1)(
+         Effect.gen(function* () {
+-          const next = transform(yield* loadUnlocked());
++          const current = yield* loadUnlocked();
++          const next = transform(current);
+           const encoded = yield* encodeCatalog(next);
+           yield* setItem(CONNECTION_CATALOG_KEY, encoded);
+           yield* Ref.set(state, Option.some(next));
++          if (!Equal.equals(portableCatalog(current), portableCatalog(next))) notifyBackupChange();
+         }),
+       );
+     },
+--- a/apps/mobile/src/features/agent-awareness/remoteRegistration.test.ts
++++ b/apps/mobile/src/features/agent-awareness/remoteRegistration.test.ts
+@@ -267,6 +267,7 @@
+         try: () => loadPreferences(),
+         catch: (cause) => new MobilePreferencesLoadError({ cause }),
+       }),
++      replace: unexpectedStorage,
+       savePatch: unexpectedStorage,
+       update: unexpectedStorage,
+     }),
+--- a/apps/mobile/src/features/cloud/CloudAuthProvider.test.ts
++++ b/apps/mobile/src/features/cloud/CloudAuthProvider.test.ts
+@@ -32,6 +32,10 @@
+   },
+ }));
+ 
++vi.mock("../backup/backup-data", () => ({
++  readRestoredCloudOwner: vi.fn(async () => null),
++  clearRestoredCloudOwner: vi.fn(async () => undefined),
++}));
+ vi.mock("./cloud-drafts", () => ({ removeCloudEnvironments: {} }));
+ vi.mock("./connectOnboarding", () => ({
+   clearConnectOnboardingRequest: vi.fn(),
+--- a/apps/mobile/src/features/cloud/cloudAccountService.ts
++++ b/apps/mobile/src/features/cloud/cloudAccountService.ts
+@@ -26,6 +26,7 @@
+ import { removeCloudEnvironments } from "./cloud-drafts";
+ import { clearConnectOnboardingRequest, requestConnectOnboarding } from "./connectOnboarding";
+ import { resolveRelayClerkTokenOptions } from "./publicConfig";
++import { clearRestoredCloudOwner, readRestoredCloudOwner } from "../backup/backup-data";
+ 
+ type ClerkInstance = ReturnType<typeof getClerkInstance>;
+ 
+@@ -55,11 +56,14 @@
+   accountId: string | null,
+   wasActive: boolean,
+ ) => {
++  const restoredOwner = await readRestoredCloudOwner();
++  if (restoredOwner !== null && accountId === null && !wasActive) return;
+   const removal = await runAtomCommand(appAtomRegistry, removeCloudEnvironments, accountId, {
+     reportFailure: false,
+     reportDefect: false,
+   });
+   if (removal._tag !== "Success") throw squashAtomCommandFailure(removal);
++  if (restoredOwner !== null) await clearRestoredCloudOwner();
+   const results = await Promise.all([
+     settleAsyncResult(() =>
+       runtime.runPromiseExit(
+@@ -94,11 +98,15 @@
+   cleanUp: ({ source, accountId, wasActive }) => cleanUpCloudAccount(source, accountId, wasActive),
+   prepare: async ({ source, accountId, isCurrent }) => {
+     const storedAccount = await getComposerCloudAccountId();
+-    if (storedAccount !== null && storedAccount !== accountId) {
+-      await cleanUpCloudAccount(source, storedAccount, false);
++    const previousOwner = (await readRestoredCloudOwner()) ?? storedAccount;
++    if (previousOwner !== null && previousOwner !== accountId) {
++      await cleanUpCloudAccount(source, previousOwner, false);
+     }
+     if (!isCurrent()) return;
+     await restoreCloudComposerDrafts(accountId);
++    if (isCurrent() && previousOwner === accountId && (await readRestoredCloudOwner()) !== null) {
++      await clearRestoredCloudOwner();
++    }
+   },
+   activate: ({ source, accountId, isAccountTransition }) => {
+     activateCloudRelayAccount(accountId, clerkTokenReader(source));
+--- a/apps/mobile/src/features/cloud/dpop.ts
++++ b/apps/mobile/src/features/cloud/dpop.ts
+@@ -75,7 +75,7 @@
+   readonly publicJwk: DpopPublicJwk;
+ }
+ 
+-const DPOP_PROOF_KEY_STORAGE_KEY = "t3code.cloud.dpop-proof-key";
++export const DPOP_PROOF_KEY_STORAGE_KEY = "t3code.cloud.dpop-proof-key";
+ 
+ interface NativeDpopKeys {
+   /** A 32-byte private scalar followed by its 65-byte uncompressed public point. */
+@@ -143,6 +143,15 @@
+   },
+ );
+ 
++export async function validateBackupDpopKey(raw: string): Promise<string> {
++  const { d, ...publicJwk } = Schema.decodeSync(DpopPrivateJwkJson)(raw);
++  if (!(await (await nativeDpopKeys()).dpopKeyMatches(
++    coordinateBytes(d),
++    uncompressedPublicKeyFromJwk(publicJwk),
++  ))) throw new Error("Invalid backup DPoP key");
++  return JSON.stringify({ ...publicJwk, d });
++}
++
+ export const loadOrCreateDpopProofKeyPair = Effect.fn("dpop.loadOrCreateDpopProofKeyPair")(
+   function* (): Effect.fn.Return<DpopProofKeyPair, CloudDpopError> {
+     const stored = yield* Effect.tryPromise({
+--- a/apps/mobile/src/features/settings/SettingsRouteScreen.tsx
++++ b/apps/mobile/src/features/settings/SettingsRouteScreen.tsx
+@@ -297,6 +297,7 @@
+       rows: [
+         serverPage("SettingsEnvironmentMaintenance", "arrow.clockwise", gt`Maintenance`),
+         page("SettingsLabs", "flask", gt`Labs`),
++        ...(Platform.OS === "android" ? [page("SettingsBackup", "archivebox", gt`Backup & restore`)] : []),
+         page("SettingsAbout", "info.circle", gt`About`),
+         page("SettingsArchive", "archivebox", gt`Archive`),
+       ],
+--- a/apps/mobile/src/features/settings/components/SettingsRow.tsx
++++ b/apps/mobile/src/features/settings/components/SettingsRow.tsx
+@@ -1,4 +1,4 @@
+-import { useNavigation, useRoute } from "@react-navigation/native";
++import { CommonActions, useNavigation, useRoute } from "@react-navigation/native";
+ import { use, type ComponentProps } from "react";
+ import { Platform } from "react-native";
+ 
+@@ -37,7 +37,7 @@
+   const onPress = () => {
+     if (props.target) {
+       if (inList) openSettings(navigation, props.target);
+-      else navigation.navigate(props.target);
++      else navigation.dispatch(CommonActions.navigate(props.target));
+     } else if (props.fullScreenTarget) {
+       navigation.navigate(props.fullScreenTarget);
+     } else {
+--- a/apps/mobile/src/features/settings/components/settings-page-targets.ts
++++ b/apps/mobile/src/features/settings/components/settings-page-targets.ts
+@@ -3,6 +3,7 @@
+   "SettingsEnvironments",
+   "SettingsNotifications",
+   "SettingsThreads",
++  "SettingsBackup",
+   "SettingsAbout",
+   "SettingsArchive",
+   "SettingsAppearance",
+--- a/apps/mobile/src/persistence/imperative.ts
++++ b/apps/mobile/src/persistence/imperative.ts
+@@ -23,6 +23,8 @@
+ ) => runtime.runPromise(MobilePreferences.MobilePreferencesStore.pipe(Effect.flatMap(use)));
+ 
+ export const loadPreferences = () => runPreferences((store) => store.load);
++export const replacePreferences = (preferences: MobilePreferences.Preferences) =>
++  runPreferences((store) => store.replace(preferences));
+ export const savePreferencesPatch = (patch: Partial<MobilePreferences.Preferences>) =>
+   runPreferences((store) => store.savePatch(patch));
+ export const updatePreferences = (
+--- a/apps/mobile/src/persistence/mobile-preferences.ts
++++ b/apps/mobile/src/persistence/mobile-preferences.ts
+@@ -1,5 +1,6 @@
+ import * as Context from "effect/Context";
+ import * as Effect from "effect/Effect";
++import * as Equal from "effect/Equal";
+ import * as Layer from "effect/Layer";
+ import * as Option from "effect/Option";
+ import * as Ref from "effect/Ref";
+@@ -29,10 +30,23 @@
+ import type { FollowUpBehavior } from "../lib/followUpBehavior";
+ import { isMicrophoneKind, type MicrophoneEntry } from "../lib/microphonePriority";
+ import { MOBILE_THEME_IDS, type MobileThemeId, type MobileThemeMode } from "../lib/mobileTheme";
++import { notifyBackupChange } from "../features/backup/backup-change";
+ import * as MobileDatabase from "./mobile-database";
+ import * as MobileSecureStorage from "./mobile-secure-storage";
+ import { MobileStorageDecodeError, MobileStorageEncodeError } from "./mobile-storage";
+ 
++export function portablePreferences(preferences: Preferences): Preferences {
++  const {
++    connectOnboardingOptOutAccounts: _onboarding,
++    connectDevicesSeenThrough: _devices,
++    dismissedDatabaseStorageNotices: _notices,
++    hostPressureDismissals: _pressure,
++    workspaceSelections: _navigation,
++    ...portable
++  } = sanitizePreferences(preferences);
++  return portable;
++}
++
+ const PREFERENCES_KEY = "t3code.preferences";
+ const PREFERENCES_FALLBACK_KEY = "t3code.preferences.fallback";
+ const encodeJson = Schema.encodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
+@@ -233,6 +247,7 @@
+   MobilePreferencesStore,
+   {
+     readonly load: Effect.Effect<Preferences, MobilePreferencesLoadError>;
++    readonly replace: (preferences: Preferences) => Effect.Effect<void, MobilePreferencesSaveError>;
+     readonly savePatch: (
+       patch: Partial<Preferences>,
+     ) => Effect.Effect<Preferences, MobilePreferencesSaveError>;
+@@ -245,7 +260,7 @@
+ const isToolCallVisibility = Schema.is(ToolCallVisibility);
+ const isPullRequestMergeMethod = Schema.is(PullRequestMergeMethod);
+ 
+-function sanitizePreferences(parsed: Preferences): Preferences {
++export function sanitizePreferences(parsed: Preferences): Preferences {
+   const preferences: {
+     navigationTabOrder?: readonly string[];
+     hiddenNavigationTabs?: readonly string[];
+@@ -684,6 +699,7 @@
+             const next: Preferences = { ...current, ...patch };
+             const payload = yield* encode(PREFERENCES_KEY, next);
+             yield* saveJson(payload);
++            if (!Equal.equals(portablePreferences(current), portablePreferences(next))) notifyBackupChange();
+             return next;
+           }),
+         )
+@@ -696,6 +712,11 @@
+ 
+   return MobilePreferencesStore.of({
+     load,
++    replace: Effect.fn("MobilePreferencesStore.replace")((preferences) =>
++      lock.withPermits(1)(
++        encode(PREFERENCES_KEY, preferences).pipe(Effect.flatMap((payload) => saveJson(payload))),
++      ).pipe(Effect.mapError((cause) => new MobilePreferencesSaveError({ cause }))),
++    ),
+     update,
+     savePatch: Effect.fn("MobilePreferencesStore.savePatch")((patch) => update(() => patch)),
+   });
+--- a/apps/mobile/src/state/preferences.test.ts
++++ b/apps/mobile/src/state/preferences.test.ts
+@@ -41,11 +41,12 @@
+ }
+ 
+ function makePreferencesState(
+-  service: Omit<MobilePreferences.MobilePreferencesStore["Service"], "update"> &
++  service: Omit<MobilePreferences.MobilePreferencesStore["Service"], "update" | "replace"> &
+     Partial<Pick<MobilePreferences.MobilePreferencesStore["Service"], "update">>,
+ ) {
+   const completeService = MobilePreferences.MobilePreferencesStore.of({
+     ...service,
++    replace: () => Effect.die("unexpected"),
+     update:
+       service.update ??
+       ((transform) =>
+@@ -193,6 +194,7 @@
+               MobilePreferences.MobilePreferencesStore,
+               MobilePreferences.MobilePreferencesStore.of({
+                 ...store,
++                replace: () => Effect.die("unexpected"),
+                 update: () => Effect.die("unexpected"),
+               }),
+             ),
+--- a/apps/mobile/src/state/use-composer-drafts.ts
++++ b/apps/mobile/src/state/use-composer-drafts.ts
+@@ -24,6 +24,7 @@
+   type ThreadId,
+ } from "@t3tools/contracts";
+ import * as Schema from "effect/Schema";
++import * as Equal from "effect/Equal";
+ import { useEffect, useState } from "react";
+ import { AsyncResult, Atom, type AtomRegistry } from "effect/reactivity";
+ import * as Option from "effect/Option";
+@@ -35,6 +36,7 @@
+ import { draftModelPickMatchesThread } from "@t3tools/shared/model";
+ 
+ import { writeFileAtomically } from "../lib/atomic-file";
++import { notifyBackupChange } from "../features/backup/backup-change";
+ import { createComposerContextHistory, referencedComposerContext } from "../lib/composerContext";
+ import { isQueuedEditDraftKey } from "./queued-edit-draft-key";
+ import {
+@@ -537,7 +539,7 @@
+   project: Schema.optional(ComposerDraftProjectSchema),
+ });
+ 
+-const PersistedComposerDraftsSchema = Schema.Struct({
++export const PersistedComposerDraftsSchema = Schema.Struct({
+   schemaVersion: Schema.Literal(COMPOSER_DRAFTS_SCHEMA_VERSION),
+   drafts: Schema.Record(Schema.String, ComposerDraftSchema),
+   stickyModelSelection: Schema.optional(ModelSelectionSchema),
+@@ -562,3 +564,42 @@
++type DraftDocument = typeof PersistedComposerDraftsSchema.Type;
++type Drafts = DraftDocument["drafts"];
++
++export function clearDraftUpload(attachment: Drafts[string]["attachments"][number]) {
++  const { uploadedAttachmentId: _id, uploadEnvironmentId: _environment, ...local } = attachment;
++  return local;
++}
++
++function portableDrafts(drafts: Drafts): Drafts {
++  return Object.fromEntries(
++    Object.entries(drafts)
++      .filter(([key]) => !isQueuedEditDraftKey(key) && !key.startsWith("pending-task:"))
++      .map(([key, draft]) => [
++        key,
++        {
++          ...draft,
++          attachments: draft.attachments.map(clearDraftUpload),
++        },
++      ]),
++  );
++}
++
++type DraftContent = Omit<DraftDocument, "signedOutDrafts"> & {
++  readonly signedOutDrafts?: Readonly<Record<string, { readonly drafts: Drafts }>>;
++};
++
++export function portableDraftDocument(document: DraftContent): DraftDocument {
++  return {
++    ...document,
++    drafts: portableDrafts(document.drafts),
++    signedOutDrafts: Object.fromEntries(
++      Object.entries(document.signedOutDrafts ?? {}).map(([id, saved]) => [
++        id,
++        { drafts: portableDrafts(saved.drafts), queuedMessages: [] },
++      ]),
++    ),
++  };
++}
++
+ const decodePersistedComposerDraftsDocument = Schema.decodeUnknownSync(
+   PersistedComposerDraftsSchema,
+ );
+@@ -815,13 +856,15 @@
+   };
+ }
+ 
+-async function getComposerDraftsFile() {
++export async function getComposerDraftsFile() {
+   const { Directory, File, Paths } = await import("expo-file-system");
+   const directory = new Directory(Paths.document, COMPOSER_DRAFTS_DIRECTORY);
+   directory.create({ idempotent: true, intermediates: true });
+   return new File(directory, COMPOSER_DRAFTS_FILE);
+ }
+ 
++let lastPortableDrafts: ReturnType<typeof portableDraftDocument> | undefined;
++
+ async function loadPersistedComposerState(): Promise<
+   ReturnType<typeof decodePersistedComposerState>
+ > {
+@@ -839,7 +882,10 @@
+     operation = "read";
+     const raw = await file.text();
+     operation = "decode";
+-    return decodePersistedComposerState(JSON.parse(raw) as unknown);
++    const parsed: unknown = JSON.parse(raw);
++    const decoded = decodePersistedComposerState(parsed);
++    lastPortableDrafts = portableDraftDocument(decodePersistedComposerDraftsDocument(parsed));
++    return decoded;
+   } catch (cause) {
+     throw new ComposerDraftPersistenceError({
+       operation,
+@@ -887,6 +933,9 @@
+     const encoded = JSON.stringify(document);
+     operation = "write";
+     await writeFileAtomically(file, encoded);
++    const portable = portableDraftDocument(document);
++    if (!Equal.equals(lastPortableDrafts, portable)) notifyBackupChange();
++    lastPortableDrafts = portable;
+   } catch (cause) {
+     throw new ComposerDraftPersistenceError({
+       operation,
+--- a/packages/shared/package.json
++++ b/packages/shared/package.json
+@@ -3,6 +3,10 @@
+   "private": true,
+   "type": "module",
+   "exports": {
++    "./backupPassword": {
++      "types": "./src/backupPassword.ts",
++      "import": "./src/backupPassword.ts"
++    },
+     "./png": {
+       "types": "./src/png.ts",
+       "import": "./src/png.ts"
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -858,6 +858,9 @@
+       remark-parse:
+         specifier: 'catalog:'
+         version: 11.0.0(supports-color@8.1.1)
++      saxes:
++        specifier: 6.0.0
++        version: 6.0.0
+       tailwind-merge:
+         specifier: ^3.5.0
+         version: 3.6.0
+--- /dev/null
++++ b/apps/mobile/src/features/backup/backup-change.ts
+@@ -0,0 +1,12 @@
++let listener: (() => void) | undefined;
++
++export function watchBackupChanges(next: () => void): () => void {
++  listener = next;
++  return () => {
++    if (listener === next) listener = undefined;
++  };
++}
++
++export function notifyBackupChange(): void {
++  listener?.();
++}
+--- /dev/null
++++ b/apps/mobile/src/features/backup/backup-cloud.ts
+@@ -0,0 +1,122 @@
++import * as Schema from "effect/Schema";
++import { randomUUID } from "expo-crypto";
++import * as SecureStore from "expo-secure-store";
++import {
++  backupFileInfo,
++  openBackupWebDav,
++  webDavDirectory,
++  type NasConnectionStep,
++  type WebDavSettings,
++} from "./backup-webdav";
++
++const configKey = "t3code.backup.cloud";
++const stateKey = "t3code.backup.cloud-state";
++const seriesKey = "t3code.backup.cloud-series";
++const configuredConnection = Schema.fromJsonString(
++  Schema.Struct({
++    address: Schema.NonEmptyString,
++    folder: Schema.String,
++    username: Schema.NonEmptyString,
++    password: Schema.NonEmptyString,
++    backupPassword: Schema.NullOr(Schema.NonEmptyString),
++  }),
++);
++const cloudState = Schema.fromJsonString(
++  Schema.Struct({
++    scope: Schema.String,
++    digest: Schema.String,
++    name: Schema.String,
++    savedAt: Schema.String,
++  }),
++);
++
++export const readCloudConfig = async () => {
++  const value = await SecureStore.getItemAsync(configKey);
++  return value === null ? null : Schema.decodeSync(configuredConnection)(value);
++};
++
++export function encodeCloudConfig(value: typeof configuredConnection.Type) {
++  const encoded = Schema.encodeSync(configuredConnection)(value);
++  if (new TextEncoder().encode(encoded).length > 2048)
++    throw new Error("WebDAV settings are too long");
++  return encoded;
++}
++
++export const writeCloudConfig = (value: typeof configuredConnection.Type) =>
++  SecureStore.setItemAsync(configKey, encodeCloudConfig(value));
++
++export async function prepareCloudConnection(
++  input: WebDavSettings,
++  onStep?: (step: NasConnectionStep) => void,
++) {
++  const settings = {
++    ...input,
++    address: input.address.trim(),
++    folder: input.folder.trim(),
++    username: input.username.trim(),
++  };
++  encodeCloudConfig({ ...settings, backupPassword: null });
++  await openBackupWebDav(settings).verifyConnection(onStep);
++  return settings;
++}
++
++export async function disconnectCloudBackup() {
++  await SecureStore.deleteItemAsync(configKey);
++  await SecureStore.deleteItemAsync(stateKey);
++}
++
++export async function backupSeries() {
++  const existing = await SecureStore.getItemAsync(seriesKey);
++  if (existing !== null && /^[a-f0-9]{16}$/.test(existing)) return existing;
++  const series = randomUUID().replace(/-/g, "").slice(0, 16);
++  await SecureStore.setItemAsync(seriesKey, series);
++  return series;
++}
++
++export async function readCloudState(config: WebDavSettings) {
++  const value = await SecureStore.getItemAsync(stateKey);
++  if (value === null) return null;
++  const state = Schema.decodeSync(cloudState)(value);
++  return state.scope === cloudScope(config) ? state : null;
++}
++
++const cloudScope = (config: WebDavSettings) =>
++  JSON.stringify([webDavDirectory(config).url, config.username]);
++
++export function saveCloudState(
++  config: WebDavSettings,
++  digest: string,
++  name: string,
++  savedAt: string,
++) {
++  return SecureStore.setItemAsync(
++    stateKey,
++    Schema.encodeSync(cloudState)({ scope: cloudScope(config), digest, name, savedAt }),
++  );
++}
++
++export async function listCloudBackups() {
++  const config = await readCloudConfig();
++  if (config === null) throw new Error("Connect WebDAV first");
++  const [backups, deviceSeries] = await Promise.all([
++    openBackupWebDav(config).list(),
++    SecureStore.getItemAsync(seriesKey),
++  ]);
++  return {
++    backups,
++    deviceSeries,
++    initialSeries: backups.some((backup) => backup.series === deviceSeries) ? deviceSeries : null,
++  };
++}
++
++export async function downloadCloudBackup(
++  name: string,
++  checksum: (data: string) => Promise<string>,
++) {
++  const config = await readCloudConfig();
++  if (config === null) throw new Error("Connect WebDAV first");
++  const data = await openBackupWebDav(config).get(name);
++  if ((await checksum(data)) !== backupFileInfo(name).checksum)
++    throw new Error("Cloud backup verification failed");
++  return data;
++}
+--- /dev/null
++++ b/apps/mobile/src/features/backup/backup-crypto.ts
+@@ -0,0 +1,46 @@
++import { deriveBackupKey } from "./backup-key";
++import {
++  AESEncryptionKey,
++  AESSealedData,
++  aesDecryptAsync,
++  aesEncryptAsync,
++  getRandomBytesAsync,
++} from "expo-crypto";
++import * as Schema from "effect/Schema";
++
++export const MAX_BACKUP_BYTES = 48 * 1024 * 1024;
++const format = "t3code-mobile-backup-v1";
++const aad = new TextEncoder().encode(format);
++const envelope = Schema.Struct({
++  format: Schema.Literal(format),
++  salt: Schema.String.check(Schema.isPattern(/^[0-9a-f]{32}$/)),
++  data: Schema.NonEmptyString,
++});
++
++export async function sealWithKey(text: string, key: AESEncryptionKey): Promise<string> {
++  const bytes = new TextEncoder().encode(text);
++  if (bytes.length > MAX_BACKUP_BYTES * 0.74) throw new Error("backup-too-large");
++  return (await aesEncryptAsync(bytes, key, { additionalData: aad })).combined("base64");
++}
++
++export async function openWithKey(data: string, key: AESEncryptionKey): Promise<string> {
++  const bytes = await aesDecryptAsync(AESSealedData.fromCombined(data), key, {
++    additionalData: aad,
++  });
++  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
++}
++
++export async function encryptBackup(text: string, password: string): Promise<string> {
++  const bytes = await getRandomBytesAsync(16);
++  const salt = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
++  const key = await AESEncryptionKey.import(await deriveBackupKey(password, bytes));
++  return JSON.stringify({ format, salt, data: await sealWithKey(text, key) });
++}
++
++export async function decryptBackup(text: string, password: string): Promise<string> {
++  if (text.length > MAX_BACKUP_BYTES) throw new Error("backup-too-large");
++  const { salt, data } = Schema.decodeUnknownSync(envelope)(JSON.parse(text));
++  const bytes = Uint8Array.from(salt.match(/../g) ?? [], (pair) => Number.parseInt(pair, 16));
++  const key = await AESEncryptionKey.import(await deriveBackupKey(password, bytes));
++  return openWithKey(data, key);
++}
+--- /dev/null
++++ b/apps/mobile/src/features/backup/backup-data.ts
+@@ -0,0 +1,240 @@
++import type { ConnectionCatalogDocument } from "@t3tools/client-runtime/platform";
++import { managedRelaySessionAtom } from "@t3tools/client-runtime/relay";
++import * as Effect from "effect/Effect";
++import * as Schema from "effect/Schema";
++import * as SecureStore from "expo-secure-store";
++import {
++  ConnectionCatalogDocumentJson,
++  CONNECTION_CATALOG_KEY,
++  make as makeCatalog,
++} from "../../connection/catalog-store";
++import { getComposerCloudAccountId } from "../../state/use-composer-drafts";
++import { writeFileAtomically } from "../../lib/atomic-file";
++import { runtime } from "../../lib/runtime";
++import { loadPreferences, replacePreferences } from "../../persistence/imperative";
++import { portablePreferences } from "../../persistence/mobile-preferences";
++import { appAtomRegistry } from "../../state/atom-registry";
++import { getComposerDraftsFile } from "../../state/use-composer-drafts";
++import { DPOP_PROOF_KEY_STORAGE_KEY, validateBackupDpopKey } from "../cloud/dpop";
++import {
++  archivePortableCloudDrafts,
++  captureDrafts,
++  DraftDocument,
++  DraftFiles,
++  encodeDrafts,
++  prepareDrafts,
++  readDrafts,
++} from "./backup-drafts";
++import {
++  applyBackupSteps,
++  BackupError,
++  BackupSelections,
++  hasDpop,
++  mergeCatalog,
++  portableCatalog,
++} from "./backup-model";
++import { notifyBackupChange } from "./backup-change";
++
++const CLOUD_OWNER = "t3code.backup.cloud-owner";
++const preferencesSchema = Schema.Record(Schema.String, Schema.Unknown);
++const BackupData = Schema.Struct({
++  catalog: ConnectionCatalogDocumentJson,
++  dpopKey: Schema.NullOr(Schema.String),
++  cloudOwner: Schema.NullOr(Schema.String),
++  preferences: preferencesSchema,
++  drafts: DraftDocument,
++  draftFiles: DraftFiles,
++});
++export type BackupData = typeof BackupData.Type;
++export const BackupDocument = Schema.Struct({
++  createdAt: Schema.String,
++  data: BackupData,
++});
++export type BackupDocument = typeof BackupDocument.Type;
++export const RestoreDocument = Schema.Struct({
++  id: Schema.String.check(Schema.isPattern(/^[a-f0-9-]{36}$/i)),
++  data: BackupData,
++  selection: BackupSelections,
++  currentOwner: Schema.NullOr(Schema.String),
++});
++export type RestoreDocument = typeof RestoreDocument.Type;
++const encodeCatalog = Schema.encodeSync(ConnectionCatalogDocumentJson);
++
++export const readRestoredCloudOwner = () => SecureStore.getItemAsync(CLOUD_OWNER);
++export async function clearRestoredCloudOwner(): Promise<void> {
++  if ((await readRestoredCloudOwner()) === null) return;
++  await SecureStore.deleteItemAsync(CLOUD_OWNER);
++  notifyBackupChange();
++}
++
++function currentCloudOwner() {
++  return appAtomRegistry.get(managedRelaySessionAtom)?.accountId ?? null;
++}
++
++function readCatalog() {
++  return runtime.runPromise(Effect.flatMap(makeCatalog(), (store) => store.read));
++}
++
++async function readKey(): Promise<string | null> {
++  const raw = await SecureStore.getItemAsync(DPOP_PROOF_KEY_STORAGE_KEY);
++  return raw === null ? null : validateBackupDpopKey(raw);
++}
++
++export async function captureBackup(flushDrafts = true): Promise<BackupData> {
++  const [catalog, preferences, draftData, restoredOwner] = await Promise.all([
++    readCatalog().then(portableCatalog),
++    loadPreferences(),
++    captureDrafts(flushDrafts),
++    readRestoredCloudOwner(),
++  ]);
++  const dpopKey = hasDpop(catalog.credentials) ? await readKey() : null;
++  if (dpopKey === null && hasDpop(catalog.credentials))
++    throw new BackupError({ kind: "key-conflict" });
++  return {
++    catalog,
++    dpopKey,
++    preferences: { ...portablePreferences(preferences) },
++    cloudOwner: currentCloudOwner() ?? restoredOwner ?? draftData.drafts.cloudAccountId ?? null,
++    ...draftData,
++  };
++}
++
++async function writeSecret(key: string, value: string | null) {
++  if (value === null) await SecureStore.deleteItemAsync(key);
++  else await SecureStore.setItemAsync(key, value);
++}
++
++function withCloudRoutes(catalog: ConnectionCatalogDocument): boolean {
++  return (
++    catalog.targets.some((route) => route._tag === "RelayConnectionTarget") ||
++    catalog.profiles.some(
++      (profile) =>
++        profile._tag === "BearerConnectionProfile" && profile.authorization === "t3-connect",
++    )
++  );
++}
++
++async function planConnections(data: BackupData, owner: string | null) {
++  const current = await readCatalog();
++  const existingOwner =
++    (await readRestoredCloudOwner()) ?? owner ?? (await readDrafts()).cloudAccountId ?? null;
++  if (withCloudRoutes(current) && existingOwner === null && withCloudRoutes(data.catalog)) {
++    throw new BackupError({ kind: "account-conflict" });
++  }
++  const key =
++    hasDpop(current.credentials) || existingOwner !== null
++      ? await readKey()
++      : await SecureStore.getItemAsync(DPOP_PROOF_KEY_STORAGE_KEY);
++  const incomingKey =
++    hasDpop(data.catalog.credentials) && data.dpopKey !== null
++      ? await validateBackupDpopKey(data.dpopKey)
++      : null;
++  const merged = mergeCatalog(
++    current,
++    portableCatalog(data.catalog),
++    key,
++    incomingKey,
++    existingOwner,
++    data.cloudOwner,
++  );
++  return merged;
++}
++
++export async function prepareRestore(
++  id: string,
++  data: BackupData,
++  selection: BackupSelections,
++): Promise<RestoreDocument> {
++  const currentOwner = currentCloudOwner();
++  if (selection.connections) await planConnections(data, currentOwner);
++  const draftOwner = selection.drafts
++    ? (currentOwner ?? (await readRestoredCloudOwner()) ?? (await getComposerCloudAccountId()))
++    : null;
++  if (
++    selection.drafts &&
++    draftOwner !== null &&
++    data.cloudOwner !== null &&
++    draftOwner !== data.cloudOwner
++  ) {
++    throw new BackupError({ kind: "account-conflict" });
++  }
++  return { id, data, selection, currentOwner };
++}
++
++export const RestoreCounts = Schema.Struct({
++  environments: Schema.Number,
++  routes: Schema.Number,
++  credentials: Schema.Number,
++});
++
++export async function applyRestore(restore: RestoreDocument): Promise<typeof RestoreCounts.Type> {
++  const { id, data, selection, currentOwner } = restore;
++  const steps: Parameters<typeof applyBackupSteps>[0][number][] = [];
++  let counts = { environments: 0, routes: 0, credentials: 0 };
++  if (selection.drafts) {
++    const file = await getComposerDraftsFile();
++    const previous = file.exists ? await file.text() : null;
++    const current = await readDrafts();
++    const owner =
++      currentOwner ?? (await readRestoredCloudOwner()) ?? current.cloudAccountId ?? null;
++    if (owner !== null && data.cloudOwner !== null && owner !== data.cloudOwner) {
++      throw new BackupError({ kind: "account-conflict" });
++    }
++    const incoming = archivePortableCloudDrafts(data.drafts, data.catalog, data.cloudOwner);
++    const restored = prepareDrafts(current, incoming, data.draftFiles, id);
++    const drafts = restored.drafts;
++    for (const { file: attachment, contents } of restored.files) {
++      if (attachment.exists && (await attachment.base64()) === contents) continue;
++      steps.push({
++        apply: async () => {
++          restored.directory.create({ idempotent: true, intermediates: true });
++          attachment.create({ overwrite: true });
++          await attachment.write(contents, { encoding: "base64" });
++        },
++        undo: async () => {
++          if (attachment.exists) attachment.delete();
++        },
++      });
++    }
++    steps.push({
++      apply: () => writeFileAtomically(file, encodeDrafts(drafts)),
++      undo: async () => {
++        if (previous !== null) await writeFileAtomically(file, previous);
++        else if (file.exists) file.delete();
++      },
++    });
++  }
++  if (selection.preferences) {
++    const previous = await loadPreferences();
++    const next = { ...previous, ...portablePreferences(data.preferences) };
++    steps.push({
++      apply: () => replacePreferences(next),
++      undo: () => replacePreferences(previous),
++    });
++  }
++  if (selection.connections) {
++    const merged = await planConnections(data, currentOwner);
++    counts = merged.counts;
++    const previousKey = await SecureStore.getItemAsync(DPOP_PROOF_KEY_STORAGE_KEY);
++    if (merged.key !== previousKey) {
++      steps.push({
++        apply: () => writeSecret(DPOP_PROOF_KEY_STORAGE_KEY, merged.key),
++        undo: () => writeSecret(DPOP_PROOF_KEY_STORAGE_KEY, previousKey),
++      });
++    }
++    if (merged.addsCloud && data.cloudOwner !== null) {
++      const previousOwner = await readRestoredCloudOwner();
++      steps.push({
++        apply: () => writeSecret(CLOUD_OWNER, data.cloudOwner),
++        undo: () => writeSecret(CLOUD_OWNER, previousOwner),
++      });
++    }
++    const previous = await SecureStore.getItemAsync(CONNECTION_CATALOG_KEY);
++    steps.push({
++      apply: () => writeSecret(CONNECTION_CATALOG_KEY, encodeCatalog(merged.catalog)),
++      undo: () => writeSecret(CONNECTION_CATALOG_KEY, previous),
++    });
++  }
++  await applyBackupSteps(steps);
++  return counts;
++}
+--- /dev/null
++++ b/apps/mobile/src/features/backup/backup-drafts.ts
+@@ -0,0 +1,191 @@
++import type { ConnectionCatalogDocument } from "@t3tools/client-runtime/platform";
++import { composerDraftEnvironmentId } from "../../lib/composerAttachmentUploadQueue";
++import * as Schema from "effect/Schema";
++import { Directory, File, Paths } from "expo-file-system";
++import {
++  COMPOSER_ATTACHMENT_DIRECTORY,
++  resolveOwnedComposerAttachmentFileUri,
++} from "../../lib/composerAttachmentFiles";
++import { getInfoAsync } from "expo-file-system/legacy";
++import {
++  clearDraftUpload,
++  flushComposerDrafts,
++  portableDraftDocument,
++  getComposerDraftsFile,
++  PersistedComposerDraftsSchema,
++} from "../../state/use-composer-drafts";
++import { BackupError } from "./backup-model";
++import { MAX_BACKUP_BYTES } from "./backup-crypto";
++
++export const DraftDocument = PersistedComposerDraftsSchema;
++type DraftDocument = typeof DraftDocument.Type;
++type Drafts = DraftDocument["drafts"];
++export const emptyDrafts: DraftDocument = { schemaVersion: 1, drafts: {} };
++export const DraftFiles = Schema.Record(Schema.String, Schema.String);
++const decodeDraftDocument = Schema.decodeUnknownSync(DraftDocument);
++const encodeDraftDocument = Schema.encodeSync(DraftDocument);
++
++export async function readDrafts(): Promise<DraftDocument> {
++  const file = await getComposerDraftsFile();
++  return file.exists ? decodeDraftDocument(JSON.parse(await file.text())) : emptyDrafts;
++}
++
++export function encodeDrafts(drafts: DraftDocument): string {
++  return JSON.stringify(encodeDraftDocument(drafts));
++}
++
++function mapDrafts(drafts: Drafts, transform: (draft: Drafts[string]) => Drafts[string]): Drafts {
++  return Object.fromEntries(Object.entries(drafts).map(([key, draft]) => [key, transform(draft)]));
++}
++
++export async function captureDrafts(flush: boolean) {
++  if (flush) await flushComposerDrafts();
++  const draftDocument = portableDraftDocument(await readDrafts());
++  const files = new Map<string, string>();
++  let bytes = 0;
++  const active = draftDocument.drafts;
++  const archived = Object.entries(draftDocument.signedOutDrafts ?? {}).map(
++    ([id, saved]) => [id, saved.drafts] as const,
++  );
++  for (const draft of [
++    ...Object.values(active),
++    ...archived.flatMap(([, drafts]) => Object.values(drafts)),
++  ]) {
++    for (const attachment of draft.attachments) {
++      const uri = attachment.fileUri;
++      if (uri === undefined || files.has(uri)) continue;
++      const owned = resolveOwnedComposerAttachmentFileUri(uri, Paths.document.uri);
++      const info = owned ? await getInfoAsync(owned) : null;
++      if (!owned || !info?.exists || info.isDirectory) {
++        if (attachment.type === "image" && attachment.dataUrl) continue;
++        throw new BackupError({ kind: "attachment" });
++      }
++      bytes += info.size;
++      if (bytes > MAX_BACKUP_BYTES / 2) throw new BackupError({ kind: "too-large" });
++      files.set(uri, await new File(owned).base64());
++    }
++  }
++  const portable = (draft: Drafts[string]) => ({
++    ...draft,
++    attachments: draft.attachments.map((local) => {
++      if (local.fileUri !== undefined && files.has(local.fileUri)) return local;
++      if (local.type === "image" && local.dataUrl) {
++        const { fileUri: _uri, ...inline } = local;
++        return { ...inline, previewUri: local.dataUrl };
++      }
++      throw new BackupError({ kind: "attachment" });
++    }),
++  });
++  return {
++    draftFiles: Object.fromEntries(files),
++    drafts: {
++      ...draftDocument,
++      drafts: mapDrafts(active, portable),
++      signedOutDrafts: Object.fromEntries(
++        archived.map(([id, drafts]) => [
++          id,
++          { drafts: mapDrafts(drafts, portable), queuedMessages: [] },
++        ]),
++      ),
++    } satisfies DraftDocument,
++  };
++}
++
++export function archivePortableCloudDrafts(
++  incoming: DraftDocument,
++  catalog: ConnectionCatalogDocument,
++  owner: string | null,
++): DraftDocument {
++  const known = new Set(catalog.targets.map((route) => route.environmentId));
++  const directlyPaired = new Set(
++    catalog.targets.flatMap((route) => {
++      if (!("connectionId" in route)) return [];
++      const profile = catalog.profiles.find((entry) => entry.connectionId === route.connectionId);
++      return profile &&
++        (profile._tag !== "BearerConnectionProfile" || profile.authorization !== "t3-connect")
++        ? [route.environmentId]
++        : [];
++    }),
++  );
++  const active = new Map(Object.entries(incoming.drafts));
++  const cloud = new Map(
++    Object.entries(owner === null ? {} : (incoming.signedOutDrafts?.[owner]?.drafts ?? {})),
++  );
++  for (const [key, draft] of active) {
++    const id = composerDraftEnvironmentId(key, known, [], draft);
++    if (id === null || !known.has(id) || directlyPaired.has(id)) continue;
++    if (owner === null) throw new BackupError({ kind: "account-conflict" });
++    cloud.set(key, draft);
++    active.delete(key);
++  }
++  return {
++    ...incoming,
++    drafts: Object.fromEntries(active),
++    signedOutDrafts:
++      owner === null
++        ? incoming.signedOutDrafts
++        : {
++            ...incoming.signedOutDrafts,
++            [owner]: { drafts: Object.fromEntries(cloud), queuedMessages: [] },
++          },
++  };
++}
++
++export function prepareDrafts(
++  current: DraftDocument,
++  incoming: DraftDocument,
++  files: Readonly<Record<string, string>>,
++  restoreId: string,
++) {
++  const directory = new Directory(Paths.document, COMPOSER_ATTACHMENT_DIRECTORY);
++  const staged = new Map<string, { file: File; contents: string }>();
++  const relocate = (draft: Drafts[string]): Drafts[string] => ({
++    ...draft,
++    attachments: draft.attachments.map((attachment) => {
++      const local = clearDraftUpload(attachment);
++      if (
++        local.fileUri === undefined &&
++        local.type === "image" &&
++        local.dataUrl?.startsWith("data:image/")
++      ) {
++        return { ...local, previewUri: local.dataUrl };
++      }
++      const uri = local.fileUri;
++      if (uri === undefined || !Object.hasOwn(files, uri))
++        throw new BackupError({ kind: "attachment" });
++      let saved = staged.get(uri);
++      if (!saved) {
++        const contents = files[uri]!;
++        if (!/^[A-Za-z0-9+/]*={0,2}$/.test(contents) || contents.length % 4 !== 0) {
++          throw new BackupError({ kind: "attachment" });
++        }
++        const extension = /\.[a-z0-9]{1,10}$/i.exec(local.name)?.[0] ?? "";
++        const file = new File(directory, `${restoreId}-restored-${staged.size}${extension}`);
++        saved = { file, contents };
++        staged.set(uri, saved);
++      }
++      return local.type === "image"
++        ? { ...local, fileUri: saved.file.uri, previewUri: saved.file.uri }
++        : { ...local, fileUri: saved.file.uri };
++    }),
++  });
++  const signedOut = new Map(Object.entries(current.signedOutDrafts ?? {}));
++  for (const [id, saved] of Object.entries(incoming.signedOutDrafts ?? {})) {
++    const existing = signedOut.get(id);
++    signedOut.set(id, {
++      drafts: { ...mapDrafts(saved.drafts, relocate), ...existing?.drafts },
++      queuedMessages: existing?.queuedMessages ?? [],
++    });
++  }
++  return {
++    directory,
++    files: [...staged.values()],
++    drafts: {
++      ...current,
++      drafts: { ...mapDrafts(incoming.drafts, relocate), ...current.drafts },
++      stickyModelSelection: current.stickyModelSelection ?? incoming.stickyModelSelection,
++      modelOptionMemory: { ...incoming.modelOptionMemory, ...current.modelOptionMemory },
++      signedOutDrafts: Object.fromEntries(signedOut),
++    } satisfies DraftDocument,
++  };
++}
+--- /dev/null
++++ b/apps/mobile/src/features/backup/backup-files.test.ts
+@@ -0,0 +1,162 @@
++import { createHash } from "node:crypto";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
++import {
++  automaticBackupStatus,
++  configureAutomaticBackup,
++  installAutomaticBackup,
++  pauseForRestore,
++  writeAutomaticBackup,
++} from "./backup-files";
++import { notifyBackupChange } from "./backup-change";
++
++const mocks = vi.hoisted(() => ({
++  appState: { currentState: "active", addEventListener: () => ({ remove() {} }) },
++  store: new Map<string, string>(),
++  files: new Map<string, string>(),
++  capture: vi.fn(async () => ({ value: "test" })),
++  encrypt: vi.fn(async (_text: string, password: string) => password + ":" + Date.now()),
++  upload: vi.fn(async (_name: string, _body: string) => {}),
++}));
++vi.mock("react-native", () => ({
++  AppState: mocks.appState,
++  Platform: { OS: "android" },
++}));
++vi.mock("expo-sharing", () => ({}));
++vi.mock("expo-document-picker", () => ({}));
++vi.mock("expo-secure-store", () => ({
++  getItemAsync: async (key: string) => mocks.store.get(key) ?? null,
++  setItemAsync: async (key: string, value: string) => {
++    mocks.store.set(key, value);
++  },
++}));
++vi.mock("expo-file-system", () => ({
++  Directory: {
++    pickDirectoryAsync: async () => ({ uri: "content://com.android.externalstorage/picked" }),
++  },
++  File: class {
++    constructor(readonly uri: string) {}
++    async text() {
++      return mocks.files.get(this.uri);
++    }
++    async write(value: string) {
++      mocks.files.set(this.uri, value);
++    }
++  },
++}));
++vi.mock("expo-file-system/legacy", () => ({
++  getInfoAsync: async () => ({ exists: true, size: 80 }),
++  StorageAccessFramework: {
++    readDirectoryAsync: async () => [...mocks.files.keys()],
++    createFileAsync: async (dir: string, name: string) => dir + "/" + name,
++    deleteAsync: async (uri: string) => {
++      mocks.files.delete(uri);
++    },
++  },
++}));
++vi.mock("expo-crypto", () => ({
++  CryptoDigestAlgorithm: { SHA256: "sha256" },
++  digestStringAsync: async (algorithm: string, text: string) =>
++    createHash(algorithm).update(text).digest("hex"),
++  randomUUID: () => "0123456789abcdef0123456789abcdef",
++}));
++vi.mock("./backup-data", async () => {
++  const schema = await import("effect/Schema");
++  return { BackupDocument: schema.Unknown, captureBackup: mocks.capture };
++});
++vi.mock("./backup-crypto", () => ({ encryptBackup: mocks.encrypt, MAX_BACKUP_BYTES: 1024 }));
++vi.mock("./backup-webdav", () => ({
++  webDavDirectory: () => ({ url: "https://nas.example/" }),
++  openBackupWebDav: () => ({ put: mocks.upload, list: async () => [], exists: async () => true }),
++}));
++
++const password = "test password 1";
++function setupCloud(backupPassword: string) {
++  mocks.store.set(
++    "t3code.backup.cloud",
++    JSON.stringify({
++      address: "https://nas.example",
++      folder: "test",
++      username: "test",
++      password: "test",
++      backupPassword,
++    }),
++  );
++}
++let dispose: () => void;
++beforeEach(() => {
++  vi.useFakeTimers();
++  vi.clearAllMocks();
++  mocks.appState.currentState = "active";
++  mocks.store.clear();
++  mocks.files.clear();
++  mocks.store.set(
++    "t3code.backup.automatic",
++    JSON.stringify({
++      directory: "content://com.android.externalstorage/test",
++      series: "0123456789abcdef",
++      password,
++    }),
++  );
++  setupCloud(password);
++  dispose = installAutomaticBackup();
++});
++afterEach(async () => {
++  dispose();
++  await pauseForRestore(false);
++  vi.useRealTimers();
++});
++
++describe("automatic backup destinations", () => {
++  it("shares one snapshot and ciphertext per quiet period, skipping unchanged files", async () => {
++    await vi.advanceTimersByTimeAsync(30_000);
++    expect(mocks.capture).toHaveBeenCalledTimes(1);
++    expect(mocks.encrypt).toHaveBeenCalledTimes(1);
++    expect(mocks.upload.mock.calls[0]?.[1]).toBe([...mocks.files.values()][0]);
++    notifyBackupChange();
++    await vi.advanceTimersByTimeAsync(30_000);
++    expect(mocks.capture).toHaveBeenCalledTimes(2);
++    expect(mocks.encrypt).toHaveBeenCalledTimes(1);
++    expect(mocks.upload).toHaveBeenCalledTimes(1);
++    await Promise.all([writeAutomaticBackup(), writeAutomaticBackup()]);
++    expect(mocks.encrypt).toHaveBeenCalledTimes(2);
++    expect(mocks.capture).toHaveBeenLastCalledWith(true);
++    expect(mocks.files.size).toBe(2);
++  });
++  it("accepts the folder grant before the resume event, without scheduling background writes", async () => {
++    mocks.appState.currentState = "background";
++    await vi.advanceTimersByTimeAsync(30_000);
++    expect(mocks.capture).not.toHaveBeenCalled();
++    await configureAutomaticBackup(password, () => {});
++    expect(
++      [...mocks.files.keys()][0]?.startsWith("content://com.android.externalstorage/picked/"),
++    ).toBe(true);
++  });
++  it("uses separate ciphertexts for different passwords", async () => {
++    setupCloud("test password 2");
++    await vi.advanceTimersByTimeAsync(30_000);
++    expect(mocks.capture).toHaveBeenCalledTimes(1);
++    expect(mocks.encrypt).toHaveBeenCalledTimes(2);
++    expect(mocks.upload.mock.calls[0]?.[1]).toMatch(/^test password 2:/);
++    expect([...mocks.files.values()][0]).toMatch(/^test password 1:/);
++  });
++  it("still uploads when local configuration fails", async () => {
++    mocks.store.set("t3code.backup.automatic", "invalid");
++    await vi.advanceTimersByTimeAsync(30_000);
++    expect(mocks.upload).toHaveBeenCalledTimes(1);
++  });
++  it("keeps local success when a cloud upload fails", async () => {
++    mocks.upload.mockRejectedValueOnce(new Error("offline"));
++    await vi.advanceTimersByTimeAsync(30_000);
++    expect(mocks.files.size).toBe(1);
++    expect(await automaticBackupStatus()).toMatchObject({ failed: false, cloud: { failed: true } });
++  });
++  it("stops both destinations when restore starts during encryption", async () => {
++    mocks.encrypt.mockImplementationOnce(async () => {
++      void pauseForRestore(true);
++      return "interrupted";
++    });
++    await vi.advanceTimersByTimeAsync(30_000);
++    expect(mocks.files.size).toBe(0);
++    expect(mocks.upload).not.toHaveBeenCalled();
++  });
++});
+--- /dev/null
++++ b/apps/mobile/src/features/backup/backup-files.ts
+@@ -0,0 +1,494 @@
++import * as Schema from "effect/Schema";
++import { AppState, Platform } from "react-native";
++import { Directory, File, Paths } from "expo-file-system";
++import { getInfoAsync, StorageAccessFramework } from "expo-file-system/legacy";
++import { CryptoDigestAlgorithm, digestStringAsync, randomUUID } from "expo-crypto";
++import * as SecureStore from "expo-secure-store";
++import * as Picker from "expo-document-picker";
++import * as Sharing from "expo-sharing";
++import { SerializedAsyncQueue } from "../../lib/serialized-async-queue";
++import { watchBackupChanges } from "./backup-change";
++import {
++  backupSeries,
++  disconnectCloudBackup,
++  downloadCloudBackup,
++  encodeCloudConfig,
++  prepareCloudConnection,
++  readCloudConfig,
++  readCloudState,
++  saveCloudState,
++  writeCloudConfig,
++} from "./backup-cloud";
++import {
++  openBackupWebDav,
++  webDavDirectory,
++  type NasConnectionStep,
++  type WebDavSettings,
++} from "./backup-webdav";
++import { decryptBackup, encryptBackup, MAX_BACKUP_BYTES } from "./backup-crypto";
++import { BackupDocument, captureBackup } from "./backup-data";
++import { BackupError } from "./backup-model";
++import { createBackupScheduler } from "./backup-scheduler";
++
++const AUTO_CONFIG = "t3code.backup.automatic";
++const AUTO_STATE = "t3code.backup.automatic-state";
++const AutoConfig = Schema.fromJsonString(
++  Schema.Struct({
++    directory: Schema.String.check(Schema.isPattern(/^content:\/\//)),
++    password: Schema.NonEmptyString,
++    series: Schema.String.check(Schema.isPattern(/^[a-f0-9]{16}$/)),
++  }),
++);
++const AutoFile = Schema.Struct({
++  uri: Schema.String.check(Schema.isPattern(/^content:\/\//)),
++  checksum: Schema.String,
++});
++const AutoState = Schema.fromJsonString(
++  Schema.Struct({
++    series: Schema.String,
++    digest: Schema.String,
++    files: Schema.Array(AutoFile),
++    savedAt: Schema.String,
++  }),
++);
++const backupJson = Schema.fromJsonString(BackupDocument);
++const queue = new SerializedAsyncQueue();
++const minPasswordLength = 12;
++const statusListeners = new Set<() => void>();
++let scheduleBackup: (() => void) | undefined;
++type BackupDestination = "local" | "cloud";
++const manualWrites: Partial<Record<BackupDestination, Promise<boolean>>> = {};
++export type BackupPhase =
++  | "waiting"
++  | "preparing"
++  | "encrypting"
++  | "saving"
++  | "uploading"
++  | "verifying";
++type Progress = (phase: BackupPhase) => void;
++const phases: Partial<Record<BackupDestination, BackupPhase>> = {};
++const failed: Record<BackupDestination, boolean> = { local: false, cloud: false };
++let pendingRestore = false;
++
++function notifyStatus() {
++  for (const listener of statusListeners) listener();
++}
++
++export function watchAutomaticBackupStatus(listener: () => void) {
++  statusListeners.add(listener);
++  return () => {
++    statusListeners.delete(listener);
++  };
++}
++
++export function pauseForRestore(paused: boolean) {
++  pendingRestore = paused;
++  scheduleBackup?.();
++  return paused ? queue.run(async () => {}) : Promise.resolve();
++}
++
++function requirePassword(password: string) {
++  if (password.length < minPasswordLength || password.length > 256)
++    throw new Error("Invalid backup password length");
++}
++
++async function loadAutoConfig() {
++  const value = await SecureStore.getItemAsync(AUTO_CONFIG);
++  return value === null ? null : Schema.decodeSync(AutoConfig)(value);
++}
++
++async function loadAutoState() {
++  const value = await SecureStore.getItemAsync(AUTO_STATE);
++  return value === null ? null : Schema.decodeSync(AutoState)(value);
++}
++
++export async function automaticBackupStatus() {
++  const [config, state, cloud] = await Promise.all([
++    loadAutoConfig(),
++    loadAutoState(),
++    readCloudConfig(),
++  ]);
++  const cloudState = cloud ? await readCloudState(cloud) : null;
++  return {
++    enabled: config !== null,
++    savedAt: config !== null && state?.series === config.series ? state.savedAt : null,
++    failed: config !== null && failed.local,
++    writing: manualWrites.local !== undefined || phases.local !== undefined,
++    phase: phases.local ?? (manualWrites.local ? ("waiting" as const) : undefined),
++    cloud:
++      cloud === null
++        ? null
++        : {
++            address: cloud.address,
++            folder: cloud.folder,
++            username: cloud.username,
++            enabled: cloud.backupPassword !== null,
++            savedAt: cloudState?.savedAt ?? null,
++            failed: failed.cloud,
++            writing: manualWrites.cloud !== undefined || phases.cloud !== undefined,
++            phase: phases.cloud ?? (manualWrites.cloud ? ("waiting" as const) : undefined),
++          },
++  };
++}
++
++async function readBackupFile(file: File) {
++  const info = await getInfoAsync(file.uri);
++  if (!info.exists || info.isDirectory) throw new Error("Backup file is unavailable");
++  if (info.size > MAX_BACKUP_BYTES) throw new BackupError({ kind: "too-large" });
++  const contents = await file.text();
++  if (contents.length > MAX_BACKUP_BYTES) throw new BackupError({ kind: "too-large" });
++  return contents;
++}
++
++function serialize(data: BackupDocument["data"], createdAt: string) {
++  return Schema.encodeSync(backupJson)({ data, createdAt });
++}
++
++// Scope the plaintext and ciphertext to one queue entry. Never reuse them across changes.
++async function captureSnapshot(force: boolean) {
++  const data = await captureBackup(force);
++  const digest = await checksumOf(serialize(data, ""));
++  const time = Date.now();
++  const createdAt = new Date(time).toISOString();
++  let saved: { password: string; encrypted: string; checksum: string } | undefined;
++  return {
++    digest,
++    time,
++    createdAt,
++    force,
++    async seal(password: string, progress: Progress) {
++      if (saved?.password === password) return saved;
++      progress("encrypting");
++      const encrypted = await encryptBackup(serialize(data, createdAt), password);
++      saved = { password, encrypted, checksum: await checksumOf(encrypted) };
++      return saved;
++    },
++  };
++}
++
++type Snapshot = Awaited<ReturnType<typeof captureSnapshot>>;
++
++async function saveToDirectory(
++  config: typeof AutoConfig.Type,
++  snapshot: Snapshot,
++  progress: Progress,
++) {
++  // Expo's asynchronous SAF API supports the Android external-storage provider.
++  const external = config.directory.startsWith("content://com.android.externalstorage");
++  const directoryUri = config.directory.replace(/\/+$/, "");
++  const listed = new Set(
++    external
++      ? await StorageAccessFramework.readDirectoryAsync(directoryUri)
++      : new Directory(config.directory).list().map((entry) => entry.uri),
++  );
++  const deleteBackup = async (file: File) => {
++    if (external) await StorageAccessFramework.deleteAsync(file.uri, { idempotent: true });
++    else file.delete();
++  };
++  const { digest, force, createdAt } = snapshot;
++  const prior = await loadAutoState();
++  const files =
++    prior?.series === config.series ? prior.files.filter((entry) => listed.has(entry.uri)) : [];
++  const last = files[0];
++  if (!force && prior?.digest === digest && last) {
++    const previous = await readBackupFile(new File(last.uri)).catch(() => null);
++    if (
++      previous !== null &&
++      (await digestStringAsync(CryptoDigestAlgorithm.SHA256, previous)) === last.checksum
++    )
++      return true;
++  }
++  const { encrypted, checksum } = await snapshot.seal(config.password, progress);
++  if (pendingRestore) return false;
++  progress("saving");
++  const name = `T3-automatic-${config.series}-${Date.now()}-${checksum.slice(0, 12)}.t3backup`;
++  const file = external
++    ? new File(
++        await StorageAccessFramework.createFileAsync(
++          directoryUri,
++          name,
++          "application/octet-stream",
++        ),
++      )
++    : new Directory(config.directory).createFile(name, "application/octet-stream");
++  const retained = [
++    { uri: file.uri, checksum },
++    ...files.filter((entry) => entry.uri !== file.uri),
++  ];
++  const saveState = (entries: typeof retained) =>
++    SecureStore.setItemAsync(
++      AUTO_STATE,
++      Schema.encodeSync(AutoState)({
++        series: config.series,
++        digest,
++        files: entries,
++        savedAt: createdAt,
++      }),
++    );
++  try {
++    await file.write(encrypted);
++    progress("verifying");
++    if ((await readBackupFile(file)) !== encrypted) throw new Error("Backup verification failed");
++    await saveState(retained);
++  } catch (error) {
++    try {
++      await deleteBackup(file);
++    } catch {}
++    throw error;
++  }
++  for (const entry of retained.slice(7)) {
++    const old = new File(entry.uri);
++    const previous = await readBackupFile(old).catch(() => null);
++    if (
++      previous !== null &&
++      (await digestStringAsync(CryptoDigestAlgorithm.SHA256, previous)) === entry.checksum
++    )
++      await deleteBackup(old);
++  }
++  if (retained.length > 7) await saveState(retained.slice(0, 7));
++  return true;
++}
++
++const checksumOf = (contents: string) => digestStringAsync(CryptoDigestAlgorithm.SHA256, contents);
++
++type CloudConfig = NonNullable<Awaited<ReturnType<typeof readCloudConfig>>>;
++
++async function saveToCloud(
++  config: CloudConfig,
++  password: string,
++  snapshot: Snapshot,
++  progress: Progress,
++) {
++  const { digest, force, time, createdAt } = snapshot;
++  const prior = await readCloudState(config);
++  const dav = openBackupWebDav(config);
++  if (!force && prior?.digest === digest && (await dav.exists(prior.name))) return true;
++  const series = await backupSeries();
++  if (pendingRestore) return false;
++  const { encrypted, checksum } = await snapshot.seal(password, progress);
++  const name = `T3-cloud-${series}-${time}-${checksum}.t3backup`;
++  if (pendingRestore) return false;
++  progress("uploading");
++  await dav.put(
++    name,
++    encrypted,
++    async (contents) => (await checksumOf(contents)) === checksum,
++    () => progress("verifying"),
++  );
++  await saveCloudState(config, digest, name, createdAt);
++  try {
++    const ownBackups = (await dav.list()).filter(
++      (entry) => entry.series === series && entry.name !== name,
++    );
++    for (const old of ownBackups.slice(6)) await dav.remove(old.name);
++  } catch {
++    // The uploaded backup is already verified. Retry retention after the next upload.
++  }
++  return true;
++}
++
++async function writeDestination(
++  destination: BackupDestination,
++  force: boolean,
++  canStart: () => boolean,
++  capture: () => Promise<Snapshot>,
++) {
++  if (!canStart()) return false;
++  const progress: Progress = (phase) => {
++    phases[destination] = phase;
++    notifyStatus();
++  };
++  try {
++    const config = destination === "local" ? await loadAutoConfig() : await readCloudConfig();
++    if (!canStart()) return false;
++    if (config === null) return !force;
++    const password = "directory" in config ? config.password : config.backupPassword;
++    if (password === null) return !force;
++    progress("preparing");
++    const snapshot = await capture();
++    if (!canStart()) return false;
++    const completed =
++      "directory" in config
++        ? await saveToDirectory(config, snapshot, progress)
++        : await saveToCloud(config, password, snapshot, progress);
++    if (completed) failed[destination] = false;
++    return completed;
++  } catch (error) {
++    failed[destination] = true;
++    throw error;
++  } finally {
++    delete phases[destination];
++    notifyStatus();
++  }
++}
++
++function writeScheduledBackups(isDue: () => boolean) {
++  return queue.run(async () => {
++    let snapshot: Promise<Snapshot> | undefined;
++    const capture = () => (snapshot ??= captureSnapshot(false));
++    const local = await writeDestination("local", false, isDue, capture).catch(() => false);
++    const cloud = await writeDestination("cloud", false, isDue, capture).catch(() => false);
++    return local && cloud;
++  });
++}
++
++export function writeAutomaticBackup(destination: BackupDestination = "local") {
++  const existing = manualWrites[destination];
++  if (existing !== undefined) return existing;
++  const write = queue
++    .run(() =>
++      writeDestination(
++        destination,
++        true,
++        () => !pendingRestore,
++        () => captureSnapshot(true),
++      ),
++    )
++    .finally(() => {
++      delete manualWrites[destination];
++      notifyStatus();
++    });
++  manualWrites[destination] = write;
++  notifyStatus();
++  return write;
++}
++
++export async function configureCloudConnection(
++  input: WebDavSettings,
++  onStep?: (step: NasConnectionStep) => void,
++) {
++  const settings = await prepareCloudConnection(input, onStep);
++  onStep?.("save");
++  await queue.run(async () => {
++    const prior = await readCloudConfig();
++    const sameFolder =
++      prior &&
++      webDavDirectory(prior).url === webDavDirectory(settings).url &&
++      prior.username === settings.username;
++    await writeCloudConfig({
++      ...settings,
++      backupPassword: sameFolder ? prior.backupPassword : null,
++    });
++    failed.cloud = false;
++    notifyStatus();
++  });
++}
++
++export function disableCloudConnection() {
++  return queue.run(async () => {
++    await disconnectCloudBackup();
++    failed.cloud = false;
++    notifyStatus();
++  });
++}
++
++export function configureCloudAutomaticBackup(
++  password: string | null,
++  progress: Progress = () => {},
++) {
++  if (password !== null) requirePassword(password);
++  return queue.run(async () => {
++    const config = await readCloudConfig();
++    if (config === null) throw new Error("Connect WebDAV first");
++    const next = { ...config, backupPassword: password };
++    encodeCloudConfig(next);
++    if (
++      password !== null &&
++      !(await saveToCloud(config, password, await captureSnapshot(true), progress))
++    )
++      throw new Error("Backup was interrupted");
++    await writeCloudConfig(next);
++    failed.cloud = false;
++    notifyStatus();
++  });
++}
++
++export { listCloudBackups } from "./backup-cloud";
++export const fetchCloudBackup = (name: string) => downloadCloudBackup(name, checksumOf);
++
++export async function configureAutomaticBackup(
++  password: string,
++  progress: Progress,
++): Promise<void> {
++  requirePassword(password);
++  const directory = await Directory.pickDirectoryAsync();
++  await queue.run(async () => {
++    // Android can return the persisted SAF grant before React Native reports host resume.
++    if (pendingRestore) throw new Error("Backup was interrupted");
++    const config = {
++      directory: directory.uri,
++      password,
++      series: randomUUID().replace(/-/g, "").slice(0, 16),
++    };
++    if (!(await saveToDirectory(config, await captureSnapshot(true), progress)))
++      throw new Error("Backup was interrupted");
++    await SecureStore.setItemAsync(AUTO_CONFIG, Schema.encodeSync(AutoConfig)(config));
++    failed.local = false;
++    notifyStatus();
++  });
++}
++
++export async function disableAutomaticBackup(): Promise<void> {
++  return queue.run(async () => {
++    await SecureStore.deleteItemAsync(AUTO_CONFIG);
++    await SecureStore.deleteItemAsync(AUTO_STATE);
++    failed.local = false;
++    notifyStatus();
++  });
++}
++
++export async function exportBackup(password: string, progress: Progress): Promise<void> {
++  requirePassword(password);
++  const data = await queue.run(() => captureBackup());
++  const createdAt = new Date().toISOString();
++  progress("encrypting");
++  const encrypted = await encryptBackup(serialize(data, createdAt), password);
++  progress("saving");
++  const file = new File(
++    Paths.cache,
++    `T3-${createdAt.replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}.t3backup`,
++  );
++  try {
++    file.create();
++    await file.write(encrypted);
++    await Sharing.shareAsync(file.uri, { mimeType: "application/octet-stream" });
++  } catch (error) {
++    if (file.exists) file.delete();
++    throw error;
++  }
++}
++
++export async function pickBackup(): Promise<string | null> {
++  const result = await Picker.getDocumentAsync({ type: "*/*", copyToCacheDirectory: true });
++  if (result.canceled) return null;
++  const file = new File(result.assets[0]!.uri);
++  try {
++    return await readBackupFile(file);
++  } finally {
++    if (file.exists && file.uri.startsWith(Paths.cache.uri)) file.delete();
++  }
++}
++
++export async function unlockBackup(contents: string, password: string): Promise<BackupDocument> {
++  requirePassword(password);
++  return Schema.decodeSync(backupJson)(await decryptBackup(contents, password));
++}
++
++export function installAutomaticBackup(): () => void {
++  if (Platform.OS !== "android") return () => {};
++  const scheduler = createBackupScheduler(
++    writeScheduledBackups,
++    () => AppState.currentState === "active" && !pendingRestore,
++  );
++  scheduleBackup = scheduler.schedule;
++  const unwatch = watchBackupChanges(scheduler.changed);
++  const foreground = AppState.addEventListener("change", scheduler.schedule);
++  // Check for unbacked changes from a previous process after the same quiet period.
++  scheduler.changed();
++  return () => {
++    scheduleBackup = undefined;
++    unwatch();
++    foreground.remove();
++    scheduler.dispose();
++  };
++}
+--- /dev/null
++++ b/apps/mobile/src/features/backup/backup-key.android.ts
+@@ -0,0 +1,42 @@
++import { createWorkletRuntime, runOnRuntimeAsync } from "react-native-worklets";
++import keyScript from "@t3tools/mobile-backup-key";
++import { deriveWithBackupMixer } from "@t3tools/shared/backupPassword";
++import { SerializedAsyncQueue } from "../../lib/serialized-async-queue";
++import { mixBackupBlock } from "./BackupMixer";
++
++let runtime: ReturnType<typeof createWorkletRuntime> | undefined;
++const derivations = new SerializedAsyncQueue();
++
++// Preview, export and scheduled writes can overlap. Only allocate one 128 MiB workspace.
++export function deriveBackupKey(password: string, salt: Uint8Array) {
++  return derivations.run(async () => {
++    const bytes = new TextEncoder().encode(password);
++    try {
++      return await deriveWithBackupMixer(bytes, salt, mixBackupBlock);
++    } catch {
++      return await deriveOnWorklet(bytes, salt);
++    } finally {
++      bytes.fill(0);
++    }
++  });
++}
++
++async function deriveOnWorklet(password: Uint8Array, salt: Uint8Array) {
++  runtime ??= createWorkletRuntime({ name: "Backup key derivation" });
++  const passwordBytes = Array.from(password);
++  const key = await runOnRuntimeAsync(
++    runtime,
++    (script: string, passwordInput: number[], saltInput: number[]) => {
++      "worklet";
++      // The script is bundled with the app. Password and salt are passed only as data.
++      const derive: (password: Uint8Array, salt: Uint8Array) => Uint8Array = new Function(
++        script + "\nreturn T3BackupKey.deriveBackupKey;",
++      )();
++      return Array.from(derive(Uint8Array.from(passwordInput), Uint8Array.from(saltInput)));
++    },
++    keyScript,
++    passwordBytes,
++    Array.from(salt),
++  );
++  return Uint8Array.from(key);
++}
+--- /dev/null
++++ b/apps/mobile/src/features/backup/backup-key.ts
+@@ -0,0 +1,5 @@
++import { deriveBackupKey as scrypt } from "@t3tools/shared/backupPassword";
++
++export async function deriveBackupKey(password: string, salt: Uint8Array) {
++  return scrypt(new TextEncoder().encode(password), salt);
++}
+--- /dev/null
++++ b/apps/mobile/src/features/backup/BackupMixer.tsx
+@@ -0,0 +1,94 @@
++import { useRef, useSyncExternalStore } from "react";
++import { View } from "react-native";
++import { WebView } from "react-native-webview";
++import { fromBase64, toBase64 } from "@exodus/bytes/base64.js";
++import mixScript from "@t3tools/mobile-backup-mix";
++
++// Only signed, bundled code runs in this opaque-origin document. No password, key,
++// backup data or per-request values are interpolated into the document or its URL.
++const source = {
++  html: `<!doctype html><meta http-equiv="Content-Security-Policy"
++    content="default-src 'none'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
++    <script>
++    ${mixScript}
++    document.addEventListener('message', function(event) {
++      try {
++        const input = Uint8Array.from(atob(event.data), c => c.charCodeAt(0));
++        const output = T3BackupMix.deriveBackupKey(new Uint8Array(), input);
++        input.fill(0);
++        window.ReactNativeWebView.postMessage(btoa(String.fromCharCode(...output)));
++        output.fill(0);
++      } catch {
++        window.ReactNativeWebView.postMessage('error');
++      }
++    }, { once: true });
++    </script>`,
++};
++
++type Job = { id: number; block: Uint8Array; finish: (response?: string) => void };
++let nextId = 0;
++let current: Job | null = null;
++const snapshot = () => current;
++const listeners = new Set<() => void>();
++function subscribe(listener: () => void) {
++  listeners.add(listener);
++  return () => {
++    listeners.delete(listener);
++  };
++}
++
++export function mixBackupBlock(block: Uint8Array) {
++  return new Promise<Uint8Array>((resolve, reject) => {
++    if (current || !listeners.size) throw new Error("Backup renderer unavailable");
++    const job: Job = {
++      id: ++nextId,
++      block,
++      finish(response) {
++        if (current !== job) return;
++        clearTimeout(timeout);
++        current = null;
++        for (const notify of listeners) notify();
++        try {
++          const result = response?.length === 1368 ? fromBase64(response) : null;
++          if (result?.length === block.length) return resolve(result);
++        } catch {}
++        reject(new Error("Backup renderer failed"));
++      },
++    };
++    const timeout = setTimeout(() => job.finish(), 15_000);
++    current = job;
++    for (const notify of listeners) notify();
++  });
++}
++
++export function BackupMixer() {
++  const job = useSyncExternalStore(subscribe, snapshot);
++  const view = useRef<WebView<object>>(null);
++  if (!job) return null;
++  return (
++    <View
++      pointerEvents="none"
++      importantForAccessibility="no-hide-descendants"
++      style={{ position: "absolute", width: 1, height: 1, opacity: 0 }}
++    >
++      <WebView<object>
++        key={job.id}
++        ref={view}
++        source={source}
++        originWhitelist={["*"]}
++        onShouldStartLoadWithRequest={({ url }) => url === "about:blank"}
++        allowFileAccess={false}
++        javaScriptCanOpenWindowsAutomatically={false}
++        domStorageEnabled={false}
++        thirdPartyCookiesEnabled={false}
++        cacheEnabled={false}
++        onLoad={() => {
++          if (snapshot() === job) view.current?.postMessage(toBase64(job.block));
++        }}
++        onMessage={({ nativeEvent }) => job.finish(nativeEvent.data)}
++        onError={() => job.finish()}
++        onRenderProcessGone={() => job.finish()}
++      />
++    </View>
++  );
++}
+--- /dev/null
++++ b/apps/mobile/src/features/backup/backup-model.ts
+@@ -0,0 +1,137 @@
++import {
++  ConnectionCatalogDocument,
++  type StoredConnectionCredential,
++} from "@t3tools/client-runtime/platform";
++import { credentialConnectionId } from "@t3tools/client-runtime/connection";
++import * as Schema from "effect/Schema";
++
++export class BackupError extends Schema.TaggedError<
++  BackupError,
++  { readonly brand: unique symbol }
++>()("BackupError", {
++  kind: Schema.Literals([
++    "key-conflict",
++    "account-conflict",
++    "attachment",
++    "too-large",
++    "rollback",
++  ]),
++}) {}
++
++export const isBackupError = Schema.is(BackupError);
++
++export function portableCatalog(catalog: ConnectionCatalogDocument): ConnectionCatalogDocument {
++  const ids = new Set(
++    catalog.targets.flatMap((target) => ("connectionId" in target ? [target.connectionId] : [])),
++  );
++  const credentialIds = new Set([...ids].map(credentialConnectionId));
++  return {
++    schemaVersion: 1,
++    targets: catalog.targets,
++    profiles: catalog.profiles.filter((profile) => ids.has(profile.connectionId)),
++    credentials: catalog.credentials.filter((entry) => credentialIds.has(entry.connectionId)),
++    remoteDpopTokens: [],
++    disabledEnvironmentIds: catalog.disabledEnvironmentIds,
++  };
++}
++
++export function hasDpop(credentials: readonly StoredConnectionCredential[]): boolean {
++  return credentials.some(({ credential }) => credential._tag === "DpopConnectionCredential");
++}
++
++/** Keep existing environments intact. Backup environments that are new keep their full route order. */
++export function mergeCatalog(
++  current: ConnectionCatalogDocument,
++  incoming: ConnectionCatalogDocument,
++  currentKey: string | null,
++  incomingKey: string | null,
++  currentOwner: string | null,
++  incomingOwner: string | null,
++) {
++  const environments = new Set(current.targets.map((route) => route.environmentId));
++  const targets = incoming.targets.filter((route) => !environments.has(route.environmentId));
++  const ids = new Set(
++    targets.flatMap((route) => ("connectionId" in route ? [route.connectionId] : [])),
++  );
++  const usedIds = new Set([
++    ...current.profiles.map((profile) => profile.connectionId),
++    ...current.credentials.map((entry) => entry.connectionId),
++    ...current.targets.flatMap((route) => ("connectionId" in route ? [route.connectionId] : [])),
++  ]);
++  const credentialIds = new Set([...ids].map(credentialConnectionId));
++  if ([...ids, ...credentialIds].some((id) => usedIds.has(id)))
++    throw new Error("Conflicting route IDs");
++  const credentials = incoming.credentials.filter((entry) => credentialIds.has(entry.connectionId));
++  const profiles = incoming.profiles.filter((profile) => ids.has(profile.connectionId));
++  const addsCloud =
++    targets.some((route) => route._tag === "RelayConnectionTarget") ||
++    profiles.some(
++      (profile) =>
++        profile._tag === "BearerConnectionProfile" && profile.authorization === "t3-connect",
++    );
++  if (
++    addsCloud &&
++    (incomingOwner === null || (currentOwner !== null && currentOwner !== incomingOwner))
++  ) {
++    throw new BackupError({ kind: "account-conflict" });
++  }
++  let key = currentKey;
++  if (hasDpop(credentials)) {
++    if (
++      incomingKey === null ||
++      ((hasDpop(current.credentials) || currentOwner !== null) && incomingKey !== currentKey)
++    ) {
++      throw new BackupError({ kind: "key-conflict" });
++    }
++    key = incomingKey;
++  }
++  const added = new Set(targets.map((route) => route.environmentId));
++  return {
++    key,
++    addsCloud,
++    counts: { environments: added.size, routes: targets.length, credentials: credentials.length },
++    catalog: {
++      ...current,
++      targets: [...current.targets, ...targets],
++      profiles: [...current.profiles, ...profiles],
++      credentials: [...current.credentials, ...credentials],
++      disabledEnvironmentIds: [
++        ...current.disabledEnvironmentIds,
++        ...incoming.disabledEnvironmentIds.filter((id) => added.has(id)),
++      ],
++    },
++  };
++}
++
++export const BackupSelections = Schema.Struct({
++  connections: Schema.Boolean,
++  preferences: Schema.Boolean,
++  drafts: Schema.Boolean,
++});
++export type BackupSelections = typeof BackupSelections.Type;
++
++export async function applyBackupSteps(
++  steps: ReadonlyArray<{
++    apply(): Promise<void>;
++    undo(): Promise<void>;
++  }>,
++): Promise<void> {
++  const applied: (typeof steps)[number][] = [];
++  try {
++    for (const step of steps) {
++      applied.push(step);
++      await step.apply();
++    }
++  } catch (error) {
++    let rollbackFailed = false;
++    for (const step of applied.reverse()) {
++      try {
++        await step.undo();
++      } catch {
++        rollbackFailed = true;
++      }
++    }
++    if (rollbackFailed) throw new BackupError({ kind: "rollback" });
++    throw error;
++  }
++}
+--- /dev/null
++++ b/apps/mobile/src/features/backup/backup-restore.ts
+@@ -0,0 +1,57 @@
++import * as Schema from "effect/Schema";
++import { AESEncryptionKey } from "expo-crypto";
++import { File, Paths } from "expo-file-system";
++import * as SecureStore from "expo-secure-store";
++import { writeFileAtomically } from "../../lib/atomic-file";
++import { applyRestore, RestoreCounts, RestoreDocument } from "./backup-data";
++import { openWithKey, sealWithKey } from "./backup-crypto";
++import { isBackupError } from "./backup-model";
++
++const RESTORE_KEY = "t3code.backup.pending-key";
++const RESTORE_RESULT = "t3code.backup.restore-result";
++const pendingFile = () => new File(Paths.document, "t3code-backup-restore.enc");
++const restoreJson = Schema.fromJsonString(RestoreDocument);
++const resultJson = Schema.fromJsonString(Schema.Union([RestoreCounts, Schema.Literal("failed")]));
++
++export async function stageRestore(restore: RestoreDocument) {
++  const file = pendingFile();
++  const key = await AESEncryptionKey.generate();
++  const encrypted = await sealWithKey(Schema.encodeSync(restoreJson)(restore), key);
++  await SecureStore.setItemAsync(RESTORE_KEY, await key.encoded("base64"));
++  try {
++    await writeFileAtomically(file, encrypted);
++  } catch (error) {
++    await SecureStore.deleteItemAsync(RESTORE_KEY);
++    throw error;
++  }
++}
++
++export async function finishStagedRestore(): Promise<void> {
++  const file = pendingFile();
++  if (!file.exists) return;
++  let status: typeof resultJson.Type;
++  try {
++    const secret = await SecureStore.getItemAsync(RESTORE_KEY);
++    if (secret === null) throw new Error("Restore key unavailable");
++    const key = await AESEncryptionKey.import(secret, "base64");
++    const payload = await openWithKey(await file.text(), key);
++    status = await applyRestore(Schema.decodeSync(restoreJson)(payload));
++  } catch (error) {
++    if (isBackupError(error) && error.kind === "rollback") throw error;
++    status = "failed";
++  }
++  await SecureStore.setItemAsync(RESTORE_RESULT, Schema.encodeSync(resultJson)(status));
++  file.delete();
++  await SecureStore.deleteItemAsync(RESTORE_KEY);
++}
++
++export async function readRestoreResult() {
++  const value = await SecureStore.getItemAsync(RESTORE_RESULT);
++  return value === null ? null : Schema.decodeSync(resultJson)(value);
++}
++
++export async function cancelStagedRestore() {
++  const file = pendingFile();
++  if (file.exists) file.delete();
++  await SecureStore.deleteItemAsync(RESTORE_KEY);
++}
+--- /dev/null
++++ b/apps/mobile/src/features/backup/backup-scheduler.test.ts
+@@ -0,0 +1,96 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
++import { createBackupScheduler } from "./backup-scheduler";
++
++beforeEach(() => {
++  vi.useFakeTimers();
++  vi.setSystemTime(0);
++});
++
++afterEach(() => vi.useRealTimers());
++
++describe("automatic backup quiet period", () => {
++  it("coalesces route and preference changes relative to the last change", async () => {
++    const write = vi.fn(async () => true);
++    const scheduler = createBackupScheduler(write, () => true);
++    scheduler.changed();
++    await vi.advanceTimersByTimeAsync(20_000);
++    scheduler.changed();
++    await vi.advanceTimersByTimeAsync(29_999);
++    expect(write).not.toHaveBeenCalled();
++    await vi.advanceTimersByTimeAsync(1);
++    expect(write).toHaveBeenCalledTimes(1);
++    await vi.advanceTimersByTimeAsync(30_000);
++    expect(write).toHaveBeenCalledTimes(1);
++  });
++
++  it("keeps the deadline when switching apps", async () => {
++    const write = vi.fn(async () => true);
++    let active = true;
++    const scheduler = createBackupScheduler(write, () => active);
++    scheduler.changed();
++    await vi.advanceTimersByTimeAsync(5_000);
++    active = false;
++    scheduler.schedule();
++    await vi.advanceTimersByTimeAsync(10_000);
++    active = true;
++    scheduler.schedule();
++    await vi.advanceTimersByTimeAsync(14_999);
++    expect(write).not.toHaveBeenCalled();
++    await vi.advanceTimersByTimeAsync(1);
++    expect(write).toHaveBeenCalledTimes(1);
++  });
++
++  it("rechecks the deadline after waiting for a manual backup", async () => {
++    let release!: () => void;
++    const manual = new Promise<void>((resolve) => {
++      release = resolve;
++    });
++    const capture = vi.fn();
++    const scheduler = createBackupScheduler(
++      async (isDue) => {
++        await manual;
++        if (!isDue()) return false;
++        capture();
++        return true;
++      },
++      () => true,
++    );
++    scheduler.changed();
++    await vi.advanceTimersByTimeAsync(31_000);
++    scheduler.changed();
++    release();
++    await vi.advanceTimersByTimeAsync(29_999);
++    expect(capture).not.toHaveBeenCalled();
++    await vi.advanceTimersByTimeAsync(1);
++    expect(capture).toHaveBeenCalledTimes(1);
++  });
++
++  it("saves a follow-up snapshot after changes during a write", async () => {
++    let complete!: () => void;
++    const gate = new Promise<void>((resolve) => {
++      complete = resolve;
++    });
++    const routes = ["first"];
++    const snapshots: string[][] = [];
++    const scheduler = createBackupScheduler(
++      async () => {
++        snapshots.push([...routes]);
++        await gate;
++        return true;
++      },
++      () => true,
++    );
++    scheduler.changed();
++    await vi.advanceTimersByTimeAsync(30_000);
++    routes.push("second");
++    scheduler.changed();
++    await vi.advanceTimersByTimeAsync(25_000);
++    routes.push("third");
++    scheduler.changed();
++    complete();
++    await vi.advanceTimersByTimeAsync(29_999);
++    expect(snapshots).toEqual([["first"]]);
++    await vi.advanceTimersByTimeAsync(1);
++    expect(snapshots).toEqual([["first"], ["first", "second", "third"]]);
++  });
++});
+--- /dev/null
++++ b/apps/mobile/src/features/backup/backup-scheduler.ts
+@@ -0,0 +1,68 @@
++const quietPeriodMs = 30_000;
++
++export function createBackupScheduler(
++  write: (isDue: () => boolean) => Promise<boolean>,
++  canRun: () => boolean,
++) {
++  let timer: ReturnType<typeof setTimeout> | undefined;
++  let dueAt: number | undefined;
++  let revision = 0;
++  let writing = false;
++  let resumedWhileWriting = false;
++  let disposed = false;
++
++  function clearTimer() {
++    clearTimeout(timer);
++    timer = undefined;
++  }
++
++  function schedule() {
++    clearTimer();
++    if (disposed || writing || !canRun() || dueAt === undefined) return;
++    timer = setTimeout(
++      () => {
++        timer = undefined;
++        const startedRevision = revision;
++        const isDue = () =>
++          !disposed &&
++          canRun() &&
++          revision === startedRevision &&
++          dueAt !== undefined &&
++          Date.now() >= dueAt;
++        if (!isDue()) {
++          schedule();
++          return;
++        }
++        writing = true;
++        resumedWhileWriting = false;
++        void write(isDue).then(
++          (completed) => finish(completed),
++          () => finish(false),
++        );
++        function finish(completed: boolean) {
++          writing = false;
++          if (revision === startedRevision && completed) dueAt = undefined;
++          // Keep failures pending for the next resume or change without endlessly retrying.
++          if (revision !== startedRevision || completed || resumedWhileWriting) schedule();
++        }
++      },
++      Math.max(0, dueAt - Date.now()),
++    );
++  }
++
++  return {
++    changed() {
++      revision++;
++      dueAt = Date.now() + quietPeriodMs;
++      schedule();
++    },
++    schedule() {
++      if (writing && canRun()) resumedWhileWriting = true;
++      schedule();
++    },
++    dispose() {
++      disposed = true;
++      clearTimer();
++    },
++  };
++}
+--- /dev/null
++++ b/apps/mobile/src/features/backup/backup.test.ts
+@@ -0,0 +1,187 @@
++import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
++import * as Schema from "effect/Schema";
++import { describe, expect, it, vi } from "vite-plus/test";
++import {
++  ConnectionCatalogDocument,
++  EMPTY_CONNECTION_CATALOG_DOCUMENT,
++} from "@t3tools/client-runtime/platform";
++import { decryptBackup, encryptBackup } from "./backup-crypto";
++import { applyBackupSteps, mergeCatalog, portableCatalog } from "./backup-model";
++
++vi.mock("expo-crypto", () => ({
++  getRandomBytesAsync: async (size: number) => randomBytes(size),
++  AESEncryptionKey: { import: async (bytes: Uint8Array) => bytes },
++  AESSealedData: { fromCombined: (data: string) => Buffer.from(data, "base64") },
++  aesEncryptAsync: async (
++    data: Uint8Array,
++    key: Uint8Array,
++    options: { additionalData: Uint8Array },
++  ) => {
++    const iv = randomBytes(12);
++    const cipher = createCipheriv("aes-256-gcm", key, iv).setAAD(options.additionalData);
++    const encrypted = Buffer.concat([iv, cipher.update(data), cipher.final(), cipher.getAuthTag()]);
++    return { combined: async () => encrypted.toString("base64") };
++  },
++  aesDecryptAsync: async (
++    data: Buffer,
++    key: Uint8Array,
++    options: { additionalData: Uint8Array },
++  ) => {
++    const cipher = createDecipheriv("aes-256-gcm", key, data.subarray(0, 12))
++      .setAAD(options.additionalData)
++      .setAuthTag(data.subarray(-16));
++    return Buffer.concat([cipher.update(data.subarray(12, -16)), cipher.final()]);
++  },
++}));
++
++const catalogJson = Schema.fromJsonString(ConnectionCatalogDocument);
++const decodeCatalog = Schema.decodeSync(catalogJson);
++const encodeCatalog = Schema.encodeSync(catalogJson);
++const catalog = decodeCatalog(
++  JSON.stringify({
++    schemaVersion: 1,
++    targets: [
++      {
++        _tag: "BearerConnectionTarget",
++        environmentId: "host",
++        connectionId: "lan",
++        label: "Workstation",
++      },
++      {
++        _tag: "BearerConnectionTarget",
++        environmentId: "host",
++        connectionId: "vpn",
++        label: "Workstation",
++      },
++      { _tag: "RelayConnectionTarget", environmentId: "host", label: "Workstation" },
++      {
++        _tag: "BearerConnectionTarget",
++        environmentId: "other",
++        connectionId: "direct",
++        label: "Notebook",
++      },
++    ],
++    profiles: [
++      {
++        _tag: "BearerConnectionProfile",
++        connectionId: "lan",
++        environmentId: "host",
++        httpBaseUrl: "http://192.0.2.1",
++        wsBaseUrl: "ws://192.0.2.1",
++        label: "Workstation",
++      },
++      {
++        _tag: "BearerConnectionProfile",
++        connectionId: "vpn",
++        environmentId: "host",
++        httpBaseUrl: "https://vpn.example.org",
++        wsBaseUrl: "wss://vpn.example.org",
++        label: "Workstation",
++      },
++      {
++        _tag: "BearerConnectionProfile",
++        connectionId: "direct",
++        environmentId: "other",
++        httpBaseUrl: "https://direct.example.org",
++        wsBaseUrl: "wss://direct.example.org",
++        label: "Notebook",
++      },
++    ],
++    credentials: [
++      {
++        connectionId: "lan",
++        credential: { _tag: "BearerConnectionCredential", token: "opaque-credential" },
++      },
++      {
++        connectionId: "vpn",
++        credential: {
++          _tag: "DpopConnectionCredential",
++          accessToken: "paired-credential",
++          expiresAtEpochMs: 123000,
++        },
++      },
++      {
++        connectionId: "direct",
++        credential: { _tag: "BearerConnectionCredential", token: "other-credential" },
++      },
++    ],
++    disabledEnvironmentIds: ["other"],
++    remoteDpopTokens: [],
++  }),
++);
++
++describe("encrypted mobile backup", () => {
++  it("recovers a fresh install's ordered routes, disabled environment, and pairing identity", async () => {
++    const encoded = encodeCatalog(portableCatalog(catalog));
++    const secret = "synthetic backup password";
++    const encrypted = await encryptBackup(encoded, secret);
++    expect(encrypted).not.toContain("opaque-credential");
++    expect(encrypted).not.toContain("192.0.2.1");
++    const restored = decodeCatalog(await decryptBackup(encrypted, secret));
++    const result = mergeCatalog(
++      EMPTY_CONNECTION_CATALOG_DOCUMENT,
++      restored,
++      null,
++      "original-key",
++      null,
++      "owner",
++    );
++    expect(result.catalog).toEqual(catalog);
++    expect(result.key).toBe("original-key");
++    expect(result.addsCloud).toBe(true);
++  }, 30_000);
++
++  it("rejects wrong passwords and modified ciphertext", async () => {
++    const password = "synthetic backup password";
++    const original = await encryptBackup("configuration", password);
++    await expect(decryptBackup(original, "different backup password")).rejects.toThrow();
++    const envelope = JSON.parse(original) as { data: string };
++    envelope.data = (envelope.data.startsWith("A") ? "B" : "A") + envelope.data.slice(1);
++    await expect(decryptBackup(JSON.stringify(envelope), password)).rejects.toThrow();
++  }, 30_000);
++
++  it("keeps existing environments and rejects foreign keys and cloud accounts", () => {
++    const empty = EMPTY_CONNECTION_CATALOG_DOCUMENT;
++    const existing = {
++      ...empty,
++      targets: catalog.targets.slice(0, 3),
++      credentials: catalog.credentials.slice(0, 2),
++    };
++    const result = mergeCatalog(existing, catalog, "existing-key", "other-key", "owner", "owner");
++    expect(result.key).toBe("existing-key");
++    expect(result.catalog.targets).toEqual(catalog.targets);
++    expect(result.catalog.credentials).toEqual(catalog.credentials);
++    expect(() =>
++      mergeCatalog(empty, catalog, "existing-key", "other-key", "owner", "owner"),
++    ).toThrow();
++    expect(() =>
++      mergeCatalog(empty, catalog, "existing-key", "existing-key", "different-owner", "owner"),
++    ).toThrow();
++  });
++
++  it("undoes completed and partially failed writes in reverse order", async () => {
++    const events: string[] = [];
++    await expect(
++      applyBackupSteps([
++        {
++          apply: async () => {
++            events.push("drafts");
++          },
++          undo: async () => {
++            events.push("undo drafts");
++          },
++        },
++        {
++          apply: async () => {
++            events.push("catalog");
++            throw new Error("storage full");
++          },
++          undo: async () => {
++            events.push("undo catalog");
++          },
++        },
++      ]),
++    ).rejects.toThrow("storage full");
++    expect(events).toEqual(["drafts", "catalog", "undo catalog", "undo drafts"]);
++  });
++});
+--- /dev/null
++++ b/apps/mobile/src/features/backup/backup-webdav.test.ts
+@@ -0,0 +1,259 @@
++import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
++import * as SecureStore from "expo-secure-store";
++import { listCloudBackups } from "./backup-cloud";
++import {
++  backupFileInfo,
++  defaultBackupNasFolder,
++  isWebDavError,
++  openBackupWebDav,
++  webDavDirectory,
++} from "./backup-webdav";
++
++const { mockFetch } = vi.hoisted(() => ({ mockFetch: vi.fn<typeof globalThis.fetch>() }));
++vi.mock("expo/fetch", () => ({ fetch: mockFetch }));
++vi.mock("expo-secure-store", () => ({ getItemAsync: vi.fn() }));
++vi.mock("expo-crypto", () => ({ randomUUID: () => "5fd9e521-6f91-4c07-944b-904328d78182" }));
++
++const settings = {
++  address: "https://nas.example:9444",
++  folder: "Backups/我的手机",
++  username: "phone",
++  password: "test-pass",
++};
++const directory = "/Backups/%E6%88%91%E7%9A%84%E6%89%8B%E6%9C%BA/";
++const name = "T3-cloud-0123456789abcdef-1797230000000-" + "f".repeat(64) + ".t3backup";
++const collection = "<d:collection/>";
++function response(href: string, resource = "") {
++  return (
++    "<d:response><d:href>" +
++    href +
++    "</d:href><d:propstat><d:prop><d:resourcetype>" +
++    resource +
++    "</d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
++  );
++}
++
++function collectionListing(path: string) {
++  return new Response(
++    '<d:multistatus xmlns:d="DAV:">' + response(path, collection) + "</d:multistatus>",
++    { status: 207 },
++  );
++}
++
++beforeEach(() => {
++  mockFetch.mockReset();
++  vi.mocked(SecureStore.getItemAsync).mockReset();
++});
++
++describe("WebDAV backups", () => {
++  it("normalizes paths and rejects cleartext or credentials in the URL", () => {
++    expect(webDavDirectory(settings).url).toBe(settings.address + directory);
++    for (const address of [
++      "http://nas.example",
++      "https://user@nas.example",
++      "https://nas.example/%2e%2e/",
++    ]) {
++      expect(() => webDavDirectory({ ...settings, address })).toThrow();
++    }
++  });
++
++  it("lists only completed backups in the configured folder", async () => {
++    const xml =
++      '<d:multistatus xmlns:d="DAV:">' +
++      response(directory, collection) +
++      response(directory + name) +
++      response(directory + "T3-upload-123.partial") +
++      response("https://other.example" + directory + name) +
++      response(directory + "nested/" + name) +
++      "</d:multistatus>";
++    mockFetch.mockResolvedValueOnce(new Response(xml, { status: 207 }));
++    await expect(openBackupWebDav(settings).list()).resolves.toEqual([backupFileInfo(name)]);
++    expect(mockFetch).toHaveBeenCalledWith(
++      settings.address + directory,
++      expect.objectContaining({
++        method: "PROPFIND",
++        credentials: "omit",
++        redirect: "error",
++        headers: expect.objectContaining({
++          Depth: "1",
++          Authorization: "Basic cGhvbmU6dGVzdC1wYXNz",
++        }),
++      }),
++    );
++  });
++
++  it.each([
++    ["0123456789abcdef", "0123456789abcdef"],
++    ["2222222222222222", null],
++    [null, null],
++  ])(
++    "selects the local series %s only when it has backups",
++    async (deviceSeries, initialSeries) => {
++      vi.mocked(SecureStore.getItemAsync).mockImplementation(async (key) =>
++        key === "t3code.backup.cloud"
++          ? JSON.stringify({ ...settings, backupPassword: null })
++          : deviceSeries,
++      );
++      const another = name.replace(
++        "0123456789abcdef-1797230000000",
++        "1111111111111111-1797230000001",
++      );
++      const newest = name.replace("1797230000000", "1797230000002");
++      mockFetch.mockResolvedValueOnce(
++        new Response(
++          '<d:multistatus xmlns:d="DAV:">' +
++            response(directory, collection) +
++            response(directory + name) +
++            response(directory + another) +
++            response(directory + newest) +
++            "</d:multistatus>",
++          { status: 207 },
++        ),
++      );
++      await expect(listCloudBackups()).resolves.toEqual({
++        backups: [backupFileInfo(newest), backupFileInfo(another), backupFileInfo(name)],
++        deviceSeries,
++        initialSeries,
++      });
++    },
++  );
++
++  it("creates the default folders under the configured WebDAV base path", async () => {
++    const dav = openBackupWebDav({
++      ...settings,
++      address: settings.address + "/share",
++      folder: defaultBackupNasFolder,
++    });
++    const parent = "/share/T3Code%20Backups/";
++    const child = parent + "Android/";
++    mockFetch
++      .mockResolvedValueOnce(new Response(null, { status: 404 }))
++      .mockResolvedValueOnce(new Response(null, { status: 404 }))
++      .mockResolvedValueOnce(new Response(null, { status: 201 }))
++      .mockResolvedValueOnce(new Response(null, { status: 201 }))
++      .mockResolvedValueOnce(collectionListing(child));
++    await dav.verifyConnection();
++    expect(mockFetch.mock.calls.map(([url, init]) => [init?.method, url])).toEqual([
++      ["PROPFIND", settings.address + child],
++      ["PROPFIND", settings.address + parent],
++      ["MKCOL", settings.address + parent],
++      ["MKCOL", settings.address + child],
++      ["PROPFIND", settings.address + child],
++    ]);
++  });
++
++  it("accepts a default folder created by another client during setup", async () => {
++    const dav = openBackupWebDav({ ...settings, folder: defaultBackupNasFolder });
++    const parent = "/T3Code%20Backups/";
++    const child = parent + "Android/";
++    mockFetch
++      .mockResolvedValueOnce(new Response(null, { status: 404 }))
++      .mockResolvedValueOnce(collectionListing(parent))
++      .mockResolvedValueOnce(new Response(null, { status: 405 }))
++      .mockResolvedValueOnce(collectionListing(child))
++      .mockResolvedValueOnce(collectionListing(child));
++    await dav.verifyConnection();
++    expect(mockFetch.mock.calls.map(([, init]) => init?.method)).toEqual([
++      "PROPFIND",
++      "PROPFIND",
++      "MKCOL",
++      "PROPFIND",
++      "PROPFIND",
++    ]);
++  });
++
++  it("leaves custom folders alone and never creates a folder after access is denied", async () => {
++    mockFetch.mockResolvedValueOnce(new Response(null, { status: 404 }));
++    await expect(openBackupWebDav(settings).verifyConnection()).rejects.toThrow("request failed");
++    mockFetch.mockResolvedValueOnce(new Response(null, { status: 403 }));
++    await expect(
++      openBackupWebDav({ ...settings, folder: defaultBackupNasFolder }).verifyConnection(),
++    ).rejects.toThrow("access denied");
++    expect(mockFetch.mock.calls.map(([, init]) => init?.method)).toEqual(["PROPFIND", "PROPFIND"]);
++  });
++
++  it("reports the server status without exposing its response body", async () => {
++    mockFetch.mockResolvedValueOnce(new Response("private NAS details", { status: 401 }));
++    const operation = openBackupWebDav(settings).verifyConnection();
++    await expect(operation).rejects.toMatchObject({
++      kind: "http",
++      status: 401,
++      message: "WebDAV access denied",
++    });
++    expect(isWebDavError(await operation.catch((error: unknown) => error))).toBe(true);
++  });
++
++  it("distinguishes a transport failure from an invalid WebDAV response", async () => {
++    const dav = openBackupWebDav(settings);
++    mockFetch.mockRejectedValueOnce(new Error("private TLS details"));
++    await expect(dav.verifyConnection()).rejects.toMatchObject({
++      kind: "network",
++      message: "WebDAV request failed",
++    });
++    mockFetch.mockResolvedValueOnce(new Response("not a WebDAV directory", { status: 207 }));
++    await expect(dav.verifyConnection()).rejects.toMatchObject({ kind: "response", status: 207 });
++  });
++
++  it("reports a failed folder creation after checking for a concurrent creator", async () => {
++    const parent = "/T3Code%20Backups/";
++    const steps = vi.fn();
++    mockFetch
++      .mockResolvedValueOnce(new Response(null, { status: 404 }))
++      .mockResolvedValueOnce(collectionListing(parent))
++      .mockResolvedValueOnce(new Response(null, { status: 405 }))
++      .mockResolvedValueOnce(new Response(null, { status: 404 }));
++    await expect(
++      openBackupWebDav({ ...settings, folder: defaultBackupNasFolder }).verifyConnection(steps),
++    ).rejects.toMatchObject({ kind: "http", status: 405 });
++    expect(steps.mock.calls).toEqual([["check-folder"], ["create-folder"]]);
++  });
++
++  it("uses one deadline for the connection test even if fetch never settles", async () => {
++    vi.useFakeTimers();
++    try {
++      mockFetch
++        .mockImplementationOnce(async () => {
++          await new Promise((resolve) => setTimeout(resolve, 14_000));
++          return new Response(null, { status: 404 });
++        })
++        .mockImplementationOnce(() => new Promise(() => {}));
++      const operation = openBackupWebDav({
++        ...settings,
++        folder: defaultBackupNasFolder,
++      }).verifyConnection();
++      const rejection = expect(operation).rejects.toMatchObject({ kind: "timeout" });
++      await vi.advanceTimersByTimeAsync(15_000);
++      await rejection;
++      expect(mockFetch).toHaveBeenCalledTimes(2);
++      expect(mockFetch.mock.calls[1]?.[1]?.signal?.aborted).toBe(true);
++    } finally {
++      vi.useRealTimers();
++    }
++  });
++
++  it("publishes a verified staged file with overwrite disabled", async () => {
++    mockFetch.mockResolvedValueOnce(new Response(null, { status: 201 }));
++    mockFetch.mockResolvedValueOnce(new Response("encrypted backup"));
++    mockFetch.mockResolvedValueOnce(new Response(null, { status: 201 }));
++    const dav = openBackupWebDav(settings);
++    await dav.put(name, "encrypted backup", async (contents) => contents === "encrypted backup");
++    expect(mockFetch.mock.calls.map(([, init]) => init?.method)).toEqual(["PUT", "GET", "MOVE"]);
++    expect(mockFetch.mock.calls[2]?.[1]?.headers).toMatchObject({
++      Destination: settings.address + directory + name,
++      Overwrite: "F",
++    });
++  });
++
++  it("deletes a failed staging upload and leaves existing backups alone", async () => {
++    mockFetch.mockResolvedValueOnce(new Response(null, { status: 201 }));
++    mockFetch.mockResolvedValueOnce(new Response("corrupted backup"));
++    mockFetch.mockResolvedValueOnce(new Response(null, { status: 204 }));
++    const dav = openBackupWebDav(settings);
++    await expect(dav.put(name, "encrypted backup", async () => false)).rejects.toThrow(
++      "verification failed",
++    );
++    expect(mockFetch.mock.calls.map(([, init]) => init?.method)).toEqual(["PUT", "GET", "DELETE"]);
++    expect(mockFetch.mock.calls[2]?.[0]).toBe(mockFetch.mock.calls[0]?.[0]);
++    expect(mockFetch.mock.calls[2]?.[0]).toMatch(/\.partial$/);
++  });
++});
+--- /dev/null
++++ b/apps/mobile/src/features/backup/backup-webdav.ts
+@@ -0,0 +1,352 @@
++import { toBase64 } from "@exodus/bytes/base64.js";
++import { TextDecoder as SpecTextDecoder } from "@exodus/bytes/encoding.js";
++import { fetch, type FetchRequestInit } from "expo/fetch";
++import { randomUUID } from "expo-crypto";
++import { SaxesParser } from "saxes";
++import * as Schema from "effect/Schema";
++import { MAX_BACKUP_BYTES } from "./backup-crypto";
++import { BackupError, isBackupError } from "./backup-model";
++
++export const defaultBackupNasAddress = "https://nas.home.xikai.site:9444";
++const defaultBackupRoot = "T3Code Backups";
++export const defaultBackupNasFolder = defaultBackupRoot + "/Android";
++const listingLimit = 2 * 1024 * 1024;
++const requestTimeoutMs = 30_000;
++const connectionTimeoutMs = 15_000;
++
++export type NasConnectionStep = "check-folder" | "create-folder" | "save";
++
++export class WebDavError extends Schema.TaggedError<
++  WebDavError,
++  { readonly brand: unique symbol }
++>()("WebDavError", {
++  kind: Schema.Literals(["timeout", "network", "http", "response"]),
++  status: Schema.optionalKey(Schema.Number),
++}) {
++  override get message() {
++    return this.kind === "http" && (this.status === 401 || this.status === 403)
++      ? "WebDAV access denied"
++      : "WebDAV request failed";
++  }
++}
++
++export const isWebDavError = Schema.is(WebDavError);
++
++const collectionProperties =
++  '<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/></D:prop></D:propfind>';
++const namePattern = /^T3-cloud-([a-f0-9]{16})-(\d{13})-([a-f0-9]{64})\.t3backup$/;
++
++export type WebDavSettings = {
++  readonly address: string;
++  readonly folder: string;
++  readonly username: string;
++  readonly password: string;
++};
++
++export type CloudBackup = {
++  readonly name: string;
++  readonly series: string;
++  readonly time: number;
++  readonly checksum: string;
++};
++
++export function backupFileInfo(name: string): CloudBackup {
++  const match = namePattern.exec(name);
++  if (!match || match[0] !== name) throw new Error("Invalid cloud backup name");
++  return { name, series: match[1]!, time: Number(match[2]), checksum: match[3]! };
++}
++
++export function webDavDirectory(settings: WebDavSettings) {
++  const endpoint = settings.address
++    .trim()
++    .match(
++      /^(https:\/\/(?:[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?|\[[0-9a-f:.]+\])(?::\d{1,5})?)(\/[^?#\\\s]*)?$/i,
++    );
++  if (!endpoint || /[\u0000-\u0020\u007f]/.test(settings.address.trim())) {
++    throw new Error("Expected an HTTPS WebDAV address");
++  }
++  const origin = endpoint[1]!.toLowerCase().replace(/:443$/, "");
++  const port = /:(\d+)$/.exec(origin)?.[1];
++  if (port !== undefined && (Number(port) < 1 || Number(port) > 65535)) {
++    throw new Error("Invalid WebDAV port");
++  }
++  const baseParts = (endpoint[2] ?? "").split("/").filter(Boolean).map(decodeURIComponent);
++  const folderParts = settings.folder.trim().split("/").filter(Boolean);
++  const parts = [...baseParts, ...folderParts];
++  if (
++    parts.some((part) => part === "." || part === ".." || /[/\\\u0000-\u001f\u007f]/.test(part))
++  ) {
++    throw new Error("Invalid WebDAV folder");
++  }
++  const path = "/" + (parts.length > 0 ? parts.map(encodeURIComponent).join("/") + "/" : "");
++  if (
++    !settings.username.trim() ||
++    /[:\u0000-\u001f\u007f]/.test(settings.username) ||
++    !settings.password
++  ) {
++    throw new Error("Invalid WebDAV credentials");
++  }
++  return { origin, path, url: origin + path };
++}
++
++type DavDirectory = ReturnType<typeof webDavDirectory>;
++
++function readListing(xml: string, directory: DavDirectory) {
++  const parser = new SaxesParser({ xmlns: true });
++  const entries = new Map<string, CloudBackup>();
++  const stack: string[] = [];
++  let hasCollection = false;
++  let href = "";
++  let collection = false;
++  let isOk = false;
++  let isCollection = false;
++  let status = "";
++  const base = decodeURIComponent(directory.path);
++  const root = "DAV:multistatus";
++  const response = "/DAV:response";
++  const propstat = "/DAV:propstat";
++
++  parser.on("doctype", () => {
++    throw new Error("Unexpected WebDAV document type");
++  });
++  parser.on("opentag", ({ uri, local }) => {
++    stack.push(uri === "DAV:" ? "DAV:" + local : "");
++    if (stack.length > 24) throw new Error("Invalid WebDAV response depth");
++    const tag = stack.join("/");
++    if (stack.length === 1 && tag !== root) throw new Error("Invalid WebDAV response");
++    if (tag === root + response) {
++      href = "";
++      collection = false;
++      isOk = false;
++    }
++    if (tag === root + response + propstat) {
++      isCollection = false;
++      status = "";
++    }
++    if (tag === root + response + propstat + "/DAV:prop/DAV:resourcetype/DAV:collection") {
++      isCollection = true;
++    }
++  });
++  function capture(value: string) {
++    const tag = stack.join("/");
++    if (tag === root + response + "/DAV:href") href += value;
++    if (tag === root + response + propstat + "/DAV:status") status += value;
++  }
++  parser.on("text", capture);
++  parser.on("cdata", capture);
++  parser.on("closetag", () => {
++    const tag = stack.join("/");
++    stack.pop();
++    if (tag === root + response + propstat && /^HTTP\/\d(?:\.\d)?\s+200\b/.test(status.trim())) {
++      isOk = true;
++      collection ||= isCollection;
++    }
++    if (tag !== root + response || !isOk) return;
++    const reference = href.trim();
++    const path = reference.startsWith(directory.origin + "/")
++      ? reference.slice(directory.origin.length)
++      : reference.startsWith("/") && !reference.startsWith("//")
++        ? reference
++        : "";
++    if (!path || /[?#\\]/.test(path)) return;
++    let decoded: string;
++    try {
++      decoded = decodeURIComponent(path);
++    } catch {
++      return;
++    }
++    if (collection && (decoded === base || decoded + "/" === base)) hasCollection = true;
++    if (collection || !decoded.startsWith(base)) return;
++    const name = decoded.slice(base.length);
++    if (namePattern.test(name) && !/[\r\n]/.test(name)) entries.set(name, backupFileInfo(name));
++  });
++  parser.write(xml).close();
++  if (!hasCollection) throw new Error("WebDAV backup folder was not found");
++  return [...entries.values()].sort((a, b) => b.time - a.time || b.name.localeCompare(a.name));
++}
++
++async function readBounded(response: Awaited<ReturnType<typeof fetch>>, limit: number) {
++  if (Number(response.headers.get("content-length")) > limit) {
++    throw new BackupError({ kind: "too-large" });
++  }
++  if (!response.body) throw new Error("Missing WebDAV response body");
++  const reader = response.body.getReader();
++  const decoder = new SpecTextDecoder("utf-8", { fatal: true });
++  const text: string[] = [];
++  let size = 0;
++  try {
++    for (;;) {
++      const chunk = await reader.read();
++      if (chunk.done) break;
++      size += chunk.value.byteLength;
++      if (size > limit) throw new BackupError({ kind: "too-large" });
++      text.push(decoder.decode(chunk.value, { stream: true }));
++    }
++    text.push(decoder.decode());
++    return text.join("");
++  } finally {
++    void reader.cancel().catch(() => {});
++  }
++}
++
++export function openBackupWebDav(settings: WebDavSettings) {
++  const directory = webDavDirectory(settings);
++  const authorization =
++    "Basic " + toBase64(new TextEncoder().encode(settings.username + ":" + settings.password));
++
++  async function request(
++    path: string,
++    init: FetchRequestInit,
++    accepted: readonly number[],
++    limit?: number,
++    deadline = Date.now() + requestTimeoutMs,
++  ) {
++    const remaining = deadline - Date.now();
++    if (remaining <= 0) throw new WebDavError({ kind: "timeout" });
++    const controller = new AbortController();
++    let timer: ReturnType<typeof setTimeout> | undefined;
++    const timeout = new Promise<never>((_, reject) => {
++      timer = setTimeout(() => reject(new WebDavError({ kind: "timeout" })), remaining);
++    });
++    try {
++      const response = await Promise.race([
++        fetch(path, {
++          ...init,
++          credentials: "omit",
++          redirect: "error",
++          signal: controller.signal,
++          headers: { ...init.headers, Authorization: authorization },
++        }).catch(() => {
++          throw new WebDavError({ kind: "network" });
++        }),
++        timeout,
++      ]);
++      if (!accepted.includes(response.status))
++        throw new WebDavError({ kind: "http", status: response.status });
++      const text =
++        limit !== undefined && response.ok
++          ? await Promise.race([
++              readBounded(response, limit).catch((error: unknown) => {
++                if (isBackupError(error)) throw error;
++                throw new WebDavError({ kind: "response", status: response.status });
++              }),
++              timeout,
++            ])
++          : undefined;
++      return { status: response.status, text };
++    } finally {
++      clearTimeout(timer);
++      controller.abort();
++    }
++  }
++
++  function fileUrl(name: string) {
++    return directory.url + backupFileInfo(name).name;
++  }
++
++  async function listAt(
++    target: DavDirectory,
++    depth: "0" | "1",
++    allowMissing = false,
++    deadline?: number,
++  ) {
++    const { status, text } = await request(
++      target.url,
++      {
++        method: "PROPFIND",
++        headers: { Depth: depth, "Content-Type": "application/xml; charset=utf-8" },
++        body: collectionProperties,
++      },
++      allowMissing ? [207, 404] : [207],
++      listingLimit,
++      deadline,
++    );
++    if (status === 404) return null;
++    try {
++      return readListing(text!, target);
++    } catch {
++      throw new WebDavError({ kind: "response", status });
++    }
++  }
++
++  async function ensureCollection(target: DavDirectory, deadline: number) {
++    const { status } = await request(
++      target.url,
++      { method: "MKCOL" },
++      [201, 405],
++      undefined,
++      deadline,
++    );
++    if (status === 405 && (await listAt(target, "0", true, deadline)) === null) {
++      throw new WebDavError({ kind: "http", status });
++    }
++  }
++
++  return {
++    async verifyConnection(onStep?: (step: NasConnectionStep) => void) {
++      const deadline = Date.now() + connectionTimeoutMs;
++      onStep?.("check-folder");
++      if (settings.folder !== defaultBackupNasFolder) {
++        await listAt(directory, "0", false, deadline);
++        return;
++      }
++      if ((await listAt(directory, "0", true, deadline)) !== null) return;
++      const parent = webDavDirectory({ ...settings, folder: defaultBackupRoot });
++      onStep?.("create-folder");
++      if ((await listAt(parent, "0", true, deadline)) === null)
++        await ensureCollection(parent, deadline);
++      await ensureCollection(directory, deadline);
++      onStep?.("check-folder");
++      await listAt(directory, "0", false, deadline);
++    },
++    async list() {
++      return (await listAt(directory, "1"))!;
++    },
++    async get(name: string) {
++      const { text } = await request(fileUrl(name), { method: "GET" }, [200], MAX_BACKUP_BYTES);
++      return text!;
++    },
++    async exists(name: string) {
++      const { status } = await request(fileUrl(name), { method: "HEAD" }, [200, 404]);
++      return status === 200;
++    },
++    async put(
++      name: string,
++      contents: string,
++      verify: (received: string) => Promise<boolean>,
++      onVerify?: () => void,
++    ) {
++      if (contents.length > MAX_BACKUP_BYTES) throw new BackupError({ kind: "too-large" });
++      const destination = fileUrl(name);
++      const staging = directory.url + "T3-upload-" + randomUUID() + ".partial";
++      try {
++        await request(
++          staging,
++          {
++            method: "PUT",
++            headers: { "Content-Type": "application/octet-stream", "If-None-Match": "*" },
++            body: contents,
++          },
++          [201, 204],
++        );
++        onVerify?.();
++        const { text } = await request(staging, { method: "GET" }, [200], MAX_BACKUP_BYTES);
++        if (!(await verify(text!))) throw new Error("Cloud backup verification failed");
++        await request(
++          staging,
++          {
++            method: "MOVE",
++            headers: { Destination: destination, Overwrite: "F" },
++          },
++          [201, 204],
++        );
++      } catch (error) {
++        await request(staging, { method: "DELETE" }, [200, 204, 404]).catch(() => {});
++        throw error;
++      }
++    },
++    async remove(name: string) {
++      await request(fileUrl(name), { method: "DELETE" }, [200, 204, 404]);
++    },
++  };
++}
+--- /dev/null
++++ b/apps/mobile/src/features/backup/mobile-backup-key.d.ts
+@@ -0,0 +1,9 @@
++declare module "@t3tools/mobile-backup-key" {
++  const script: string;
++  export default script;
++}
++
++declare module "@t3tools/mobile-backup-mix" {
++  const script: string;
++  export default script;
++}
+--- /dev/null
++++ b/apps/mobile/src/features/backup/SettingsBackupRouteScreen.tsx
+@@ -0,0 +1,771 @@
++import { useEffect, useRef, useState } from "react";
++import { AppState, Switch, TextInput, View } from "react-native";
++import { reloadAppAsync } from "expo";
++import { randomUUID } from "expo-crypto";
++import { T, useGT, useLocale } from "gt-react-native";
++import { useSafeAreaInsets } from "react-native-safe-area-context";
++import { AppText as Text } from "../../components/ui/AppText";
++import { SettingsRow } from "../settings/components/SettingsRow";
++import { ListActionRow } from "../../components/ui/ListActionRow";
++import { ListToggleRow } from "../../components/ui/ListToggleRow";
++import { ListFilterMenu } from "../layout/workspace/ListFilterMenu";
++import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
++import { flushComposerDrafts } from "../../state/use-composer-drafts";
++import { SettingsScreen } from "../settings/components/SettingsScreen";
++import { SettingsSection } from "../settings/components/SettingsSection";
++import { type BackupDocument, prepareRestore } from "./backup-data";
++import {
++  type BackupPhase,
++  automaticBackupStatus,
++  configureAutomaticBackup,
++  configureCloudAutomaticBackup,
++  configureCloudConnection,
++  disableAutomaticBackup,
++  disableCloudConnection,
++  exportBackup,
++  fetchCloudBackup,
++  listCloudBackups,
++  pauseForRestore,
++  pickBackup,
++  unlockBackup,
++  watchAutomaticBackupStatus,
++  writeAutomaticBackup,
++} from "./backup-files";
++import { isBackupError, type BackupSelections } from "./backup-model";
++import { cancelStagedRestore, readRestoreResult, stageRestore } from "./backup-restore";
++import {
++  defaultBackupNasAddress,
++  defaultBackupNasFolder,
++  isWebDavError,
++  type NasConnectionStep,
++  type WebDavSettings,
++} from "./backup-webdav";
++
++type NasConnectionResult =
++  | { state: "testing"; step: NasConnectionStep }
++  | { state: "failed"; step: NasConnectionStep; detail: string; status?: number; seconds: number }
++  | { state: "connected"; seconds: number };
++
++export function SettingsBackupRouteScreen() {
++  const gt = useGT();
++  const insets = useSafeAreaInsets();
++  const [password, setPassword] = useState("");
++  const [confirmation, setConfirmation] = useState("");
++  const [mode, setMode] = useState<"automatic" | "cloud" | "export" | "import" | null>(null);
++  const [cloudForm, setCloudForm] = useState<WebDavSettings | null>(null);
++  const [nasConnectionResult, setNasConnectionResult] = useState<NasConnectionResult | null>(null);
++  const [cloudBackups, setCloudBackups] = useState<Awaited<
++    ReturnType<typeof listCloudBackups>
++  > | null>(null);
++  const [selectedSeries, setSelectedSeries] = useState<string | null>(null);
++  const [contents, setContents] = useState<string | null>(null);
++  const [preview, setPreview] = useState<BackupDocument | null>(null);
++  const [selection, setSelection] = useState<BackupSelections>({
++    connections: true,
++    preferences: true,
++    drafts: true,
++  });
++  const [automatic, setAutomatic] = useState<Awaited<
++    ReturnType<typeof automaticBackupStatus>
++  > | null>(null);
++  const [result, setResult] = useState<Awaited<ReturnType<typeof readRestoreResult>>>(null);
++  const [feedback, setFeedback] = useState<string | null>(null);
++  const [busy, setBusy] = useState(false);
++  const [phase, setPhase] = useState<BackupPhase | "decrypting" | "restoring" | null>(null);
++  const zh = useLocale().startsWith("zh");
++  const phaseText = {
++    waiting: zh ? "等待上一项备份完成…" : gt`Waiting for backup…`,
++    preparing: zh ? "正在准备备份…" : gt`Preparing backup…`,
++    encrypting: zh ? "正在加密…" : gt`Encrypting…`,
++    saving: zh ? "正在写入备份…" : gt`Saving backup…`,
++    uploading: zh ? "正在上传…" : gt`Uploading…`,
++    verifying: zh ? "正在校验备份…" : gt`Verifying backup…`,
++    decrypting: zh ? "正在解密…" : gt`Decrypting…`,
++    restoring: zh ? "正在恢复…" : gt`Restoring…`,
++  };
++  const running = useRef(false);
++  const statusRequest = useRef(0);
++  const lastSaved = automatic?.savedAt ? new Date(automatic.savedAt).toLocaleString() : null;
++  const cloud = automatic?.cloud ?? null;
++  const lastUploaded = cloud?.savedAt ? new Date(cloud.savedAt).toLocaleString() : null;
++  const backupDevices = [...new Set(cloudBackups?.backups.map((backup) => backup.series))];
++  const visibleBackups = cloudBackups?.backups.filter(
++    (backup) => selectedSeries === null || backup.series === selectedSeries,
++  );
++  const allDevicesLabel = gt`All devices`;
++
++  function deviceLabel(series: string) {
++    const id = series.slice(0, 8);
++    return series === cloudBackups?.deviceSeries
++      ? gt`This device (${{ id }})`
++      : gt`Device ${{ id }}`;
++  }
++
++  async function refreshStatus() {
++    const request = ++statusRequest.current;
++    await automaticBackupStatus().then(
++      (value) => {
++        if (request === statusRequest.current) setAutomatic(value);
++      },
++      () => {},
++    );
++  }
++
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to background backup state outside the component
++  useEffect(() => {
++    let active = true;
++    const refresh = () => {
++      void refreshStatus();
++      void readRestoreResult().then(
++        (value) => {
++          if (active) setResult(value);
++        },
++        () => {},
++      );
++    };
++    refresh();
++    const unwatch = watchAutomaticBackupStatus(() => {
++      void refreshStatus();
++    });
++    const lifecycle = AppState.addEventListener("change", (state) => {
++      if (state === "active") refresh();
++    });
++    return () => {
++      active = false;
++      statusRequest.current++;
++      unwatch();
++      lifecycle.remove();
++    };
++  }, []);
++
++  function reset() {
++    setPassword("");
++    setConfirmation("");
++    setMode(null);
++    setContents(null);
++    setPreview(null);
++    setCloudForm(null);
++    setNasConnectionResult(null);
++    setCloudBackups(null);
++    setSelectedSeries(null);
++  }
++
++  async function run(operation: () => Promise<void>, failure: string | ((error: unknown) => void)) {
++    if (running.current) return;
++    running.current = true;
++    setBusy(true);
++    setFeedback(null);
++    try {
++      await operation();
++    } catch (error) {
++      if (typeof failure === "function") failure(error);
++      else if (isBackupError(error)) {
++        const errors = {
++          "key-conflict": gt`This backup uses a different pairing key. Restore it on a fresh installation or deselect Environments.`,
++          "account-conflict": gt`The backup belongs to a different T3 Account. Use the matching account to restore its routes or drafts.`,
++          attachment: gt`A draft attachment is unavailable. Check the local drafts before trying again.`,
++          "too-large": gt`The backup is too large for this version of the app.`,
++          rollback: failure,
++        };
++        setFeedback(errors[error.kind]);
++      } else setFeedback(failure);
++    }
++    await refreshStatus();
++    running.current = false;
++    setPhase(null);
++    setBusy(false);
++  }
++
++  const begin = (next: "automatic" | "cloud" | "export" | "import") => {
++    reset();
++    setFeedback(null);
++    setMode(next);
++  };
++  const passwordReady = password.length >= 12 && (mode === "import" || password === confirmation);
++  const catalog = preview?.data.catalog;
++  const environments = catalog
++    ? [...new Set(catalog.targets.map((target) => target.environmentId))]
++    : [];
++  const draftCount = preview
++    ? Object.keys(preview.data.drafts.drafts).length +
++      Object.values(preview.data.drafts.signedOutDrafts ?? {}).reduce(
++        (sum, item) => sum + Object.keys(item.drafts).length,
++        0,
++      )
++    : 0;
++
++  function openCloudSettings() {
++    reset();
++    setFeedback(null);
++    setCloudForm({
++      address: cloud?.address ?? defaultBackupNasAddress,
++      folder: cloud?.folder ?? defaultBackupNasFolder,
++      username: cloud?.username ?? "",
++      password: "",
++    });
++  }
++
++  function testCloudConnection(settings: WebDavSettings) {
++    const started = Date.now();
++    const elapsed = () => Math.round((Date.now() - started) / 100) / 10;
++    let step: NasConnectionStep = "check-folder";
++    return run(
++      async () => {
++        setNasConnectionResult({ state: "testing", step });
++        await configureCloudConnection(settings, (nextStep) => {
++          step = nextStep;
++          setNasConnectionResult({ state: "testing", step });
++        });
++        reset();
++        setNasConnectionResult({ state: "connected", seconds: elapsed() });
++      },
++      (error) => {
++        let detail: string;
++        let status: number | undefined;
++        if (step === "save") {
++          detail = gt`NAS responded, but the app could not save the connection.`;
++        } else if (isWebDavError(error)) {
++          status = error.status;
++          if (error.kind === "timeout") detail = gt`NAS connection timed out.`;
++          else if (error.kind === "network")
++            detail = gt`Could not reach the NAS over HTTPS. Check your network, address, and certificate.`;
++          else if (status === 401) detail = gt`NAS rejected the username or password.`;
++          else if (status === 403)
++            detail = gt`NAS denied access. Check the account's folder permissions.`;
++          else if (step === "create-folder")
++            detail = gt`Could not create the backup folder. Choose an existing writable folder.`;
++          else if (status === 404) detail = gt`Backup folder not found. Check the WebDAV path.`;
++          else if (error.kind === "response")
++            detail = gt`NAS did not return a valid WebDAV folder.`;
++          else detail = gt`NAS rejected the WebDAV folder check.`;
++        } else if (isBackupError(error) && error.kind === "too-large") {
++          detail = gt`The NAS folder response is too large.`;
++        } else {
++          detail = gt`Check the HTTPS address, folder path, and NAS credentials.`;
++        }
++        setNasConnectionResult({ state: "failed", step, detail, status, seconds: elapsed() });
++      },
++    );
++  }
++
++  const nasStepLabels = {
++    "check-folder": gt`Checking NAS folder…`,
++    "create-folder": gt`Creating backup folder…`,
++    save: gt`Saving NAS connection…`,
++  };
++  const nasFailureSteps = {
++    "check-folder": gt`Check folder`,
++    "create-folder": gt`Create folder`,
++    save: gt`Save connection`,
++  };
++
++  return (
++    <SettingsScreen title={gt`Backup & restore`}>
++      <ScrollView
++        className="flex-1"
++        contentContainerClassName="gap-6 px-5 pt-4"
++        contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 18) + 18 }}
++      >
++        <SettingsSection title={gt`Automatic backup`}>
++          <Text className="px-4 py-3 text-sm text-foreground-muted">
++            <T>While open, backs up 30 seconds after changes. Keeps 7 backups.</T>
++          </Text>
++          {lastSaved ? (
++            <Text className="px-4 pb-2 text-sm text-foreground-muted">{gt`Last backup ${{ date: lastSaved }}`}</Text>
++          ) : null}
++          {automatic?.failed ? (
++            <Text className="px-4 pb-2 text-sm text-foreground" accessibilityRole="alert">
++              <T>Automatic backup failed. Check folder access and try again.</T>
++            </Text>
++          ) : null}
++          {automatic?.phase ? (
++            <Text
++              className="px-4 pb-2 text-sm text-foreground-muted"
++              accessibilityLiveRegion="polite"
++            >
++              {phaseText[automatic.phase]}
++            </Text>
++          ) : null}
++          {automatic?.enabled ? (
++            <>
++              <ListActionRow
++                icon="arrow.clockwise"
++                label={gt`Back up now`}
++                disabled={busy || automatic.writing}
++                loading={automatic.writing}
++                onPress={() =>
++                  void run(
++                    async () => {
++                      if (!(await writeAutomaticBackup()))
++                        throw new Error("Backup was interrupted");
++                      setFeedback(gt`Backup saved.`);
++                    },
++                    gt`Could not save the backup. Check folder access and available space.`,
++                  )
++                }
++              />
++              <ListActionRow
++                icon="folder"
++                label={gt`Change folder or password`}
++                disabled={busy}
++                onPress={() => begin("automatic")}
++              />
++              <ListActionRow
++                icon="xmark"
++                label={gt`Turn off automatic backup`}
++                disabled={busy}
++                onPress={() =>
++                  void run(disableAutomaticBackup, gt`Could not turn off automatic backup.`)
++                }
++              />
++            </>
++          ) : (
++            <ListActionRow
++              icon="folder"
++              label={gt`Choose a backup folder`}
++              disabled={busy}
++              onPress={() => begin("automatic")}
++            />
++          )}
++        </SettingsSection>
++
++        <SettingsSection title={gt`Cloud backup`}>
++          {nasConnectionResult?.state === "connected" ? (
++            <Text className="px-4 py-3 text-sm text-foreground" accessibilityRole="alert">
++              {gt`Connected to the NAS (${{ seconds: nasConnectionResult.seconds }} s).`}
++            </Text>
++          ) : null}
++          <ListActionRow
++            icon="internaldrive"
++            label={cloud ? gt`Change NAS connection` : gt`Connect to NAS`}
++            disabled={busy}
++            onPress={openCloudSettings}
++          />
++          {cloud ? (
++            <>
++              <ListToggleRow
++                label={gt`Automatic upload`}
++                description={gt`Uploads 30 seconds after changes while the app is open.`}
++                value={cloud.enabled}
++                disabled={busy || cloud.writing}
++                onValueChange={(enabled) => {
++                  if (enabled) begin("cloud");
++                  else
++                    void run(
++                      () => configureCloudAutomaticBackup(null),
++                      gt`Could not turn off cloud backup.`,
++                    );
++                }}
++              />
++              {lastUploaded ? (
++                <Text className="px-4 pb-2 text-sm text-foreground-muted">
++                  {gt`Last upload ${{ date: lastUploaded }}`}
++                </Text>
++              ) : null}
++              {cloud.failed && cloud.enabled ? (
++                <Text className="px-4 pb-2 text-sm text-foreground" accessibilityRole="alert">
++                  <T>Upload failed. Check NAS access and try again.</T>
++                </Text>
++              ) : null}
++              {cloud.phase ? (
++                <Text
++                  className="px-4 pb-2 text-sm text-foreground-muted"
++                  accessibilityLiveRegion="polite"
++                >
++                  {phaseText[cloud.phase]}
++                </Text>
++              ) : null}
++              {cloud.enabled ? (
++                <ListActionRow
++                  icon="arrow.clockwise"
++                  label={gt`Upload backup now`}
++                  disabled={busy || cloud.writing}
++                  loading={cloud.writing}
++                  onPress={() =>
++                    void run(
++                      async () => {
++                        if (!(await writeAutomaticBackup("cloud")))
++                          throw new Error("Backup was interrupted");
++                        setFeedback(gt`Cloud backup saved.`);
++                      },
++                      gt`Could not upload the backup. Check NAS access and available space.`,
++                    )
++                  }
++                />
++              ) : null}
++              <ListActionRow
++                icon="arrow.down.circle"
++                label={gt`Browse NAS backups`}
++                disabled={busy}
++                onPress={() =>
++                  void run(
++                    async () => {
++                      reset();
++                      const listing = await listCloudBackups();
++                      setCloudBackups(listing);
++                      setSelectedSeries(listing.initialSeries);
++                    },
++                    gt`Could not list NAS backups. Check the address and folder permissions.`,
++                  )
++                }
++              />
++              <ListActionRow
++                icon="xmark"
++                label={gt`Disconnect NAS`}
++                disabled={busy}
++                onPress={() =>
++                  void run(
++                    async () => {
++                      await disableCloudConnection();
++                      reset();
++                    },
++                    gt`Could not disconnect the NAS.`,
++                  )
++                }
++              />
++            </>
++          ) : null}
++        </SettingsSection>
++
++        {cloudForm ? (
++          <SettingsSection title={gt`NAS connection`}>
++            {(
++              [
++                ["address", gt`HTTPS WebDAV address`],
++                ["folder", gt`Shared folder path`],
++                ["username", gt`NAS username`],
++                ["password", gt`NAS password`],
++              ] as const
++            ).map(([field, label]) => (
++              <TextInput
++                key={field}
++                accessibilityLabel={label}
++                className="mx-4 my-2 min-h-12 rounded-lg bg-subtle px-3 text-foreground"
++                placeholder={label}
++                value={cloudForm[field]}
++                onChangeText={(value) => {
++                  setNasConnectionResult(null);
++                  setCloudForm((form) => (form ? { ...form, [field]: value } : null));
++                }}
++                editable={!busy}
++                secureTextEntry={field === "password"}
++                autoCapitalize="none"
++                autoCorrect={false}
++                spellCheck={false}
++                keyboardType={field === "address" ? "url" : "default"}
++                maxLength={field === "address" || field === "folder" ? 360 : 256}
++              />
++            ))}
++            <ListActionRow
++              icon="checkmark"
++              label={
++                nasConnectionResult?.state === "testing"
++                  ? nasStepLabels[nasConnectionResult.step]
++                  : gt`Test and save connection`
++              }
++              disabled={
++                !cloudForm.address.trim() || !cloudForm.username.trim() || !cloudForm.password
++              }
++              loading={busy}
++              onPress={() => void testCloudConnection(cloudForm)}
++            />
++            {nasConnectionResult?.state === "failed" ? (
++              <View className="gap-1 px-4 py-2" accessibilityRole="alert">
++                <Text className="text-sm text-foreground">{nasConnectionResult.detail}</Text>
++                <Text className="text-sm text-foreground-muted">
++                  {nasConnectionResult.status === undefined
++                    ? gt`${{ step: nasFailureSteps[nasConnectionResult.step] }} · ${{ seconds: nasConnectionResult.seconds }} s`
++                    : gt`${{ step: nasFailureSteps[nasConnectionResult.step] }} · HTTP ${{ status: nasConnectionResult.status }} · ${{ seconds: nasConnectionResult.seconds }} s`}
++                </Text>
++              </View>
++            ) : null}
++            <ListActionRow icon="xmark" label={gt`Cancel`} disabled={busy} onPress={reset} />
++          </SettingsSection>
++        ) : null}
++
++        {visibleBackups !== undefined ? (
++          <SettingsSection title={gt`NAS backups`}>
++            {backupDevices.length > 0 ? (
++              <View className="items-start px-4 py-2">
++                <ListFilterMenu
++                  label={selectedSeries === null ? allDevicesLabel : deviceLabel(selectedSeries)}
++                  accessibilityLabel={gt`Filter backups by device`}
++                  active={selectedSeries !== null}
++                  actions={[
++                    {
++                      id: "all",
++                      title: allDevicesLabel,
++                      state: selectedSeries === null ? "on" : "off",
++                    },
++                    ...backupDevices.map((series) => ({
++                      id: series,
++                      title: deviceLabel(series),
++                      state: series === selectedSeries ? ("on" as const) : ("off" as const),
++                    })),
++                  ]}
++                  onSelect={(id) => setSelectedSeries(id === "all" ? null : id)}
++                />
++              </View>
++            ) : null}
++            {visibleBackups.length === 0 ? (
++              <Text className="px-4 py-3 text-sm text-foreground-muted">
++                <T>No backups in this folder.</T>
++              </Text>
++            ) : (
++              visibleBackups.map((backup) => (
++                <ListActionRow
++                  key={backup.name}
++                  icon="arrow.down.circle"
++                  label={new Date(backup.time).toLocaleString()}
++                  description={selectedSeries === null ? deviceLabel(backup.series) : undefined}
++                  disabled={busy}
++                  onPress={() =>
++                    void run(
++                      async () => {
++                        const file = await fetchCloudBackup(backup.name);
++                        begin("import");
++                        setContents(file);
++                      },
++                      gt`Could not download or verify this NAS backup.`,
++                    )
++                  }
++                />
++              ))
++            )}
++            <ListActionRow icon="xmark" label={gt`Close`} disabled={busy} onPress={reset} />
++          </SettingsSection>
++        ) : null}
++
++        <SettingsSection title={gt`Encrypted backup file`}>
++          <ListActionRow
++            icon="square.and.arrow.up"
++            label={gt`Export backup`}
++            disabled={busy}
++            onPress={() => begin("export")}
++          />
++          <ListActionRow
++            icon="folder"
++            label={gt`Import backup`}
++            disabled={busy}
++            onPress={() =>
++              void run(
++                async () => {
++                  const file = await pickBackup();
++                  if (file === null) return;
++                  begin("import");
++                  setContents(file);
++                },
++                gt`Could not read the selected backup file.`,
++              )
++            }
++          />
++        </SettingsSection>
++
++        {mode !== null && preview === null ? (
++          <SettingsSection
++            title={mode === "import" ? gt`Enter backup password` : gt`Set backup password`}
++          >
++            {mode !== "import" ? (
++              <Text className="px-4 py-2 text-sm text-foreground-muted">
++                <T>Use at least 12 characters and keep the password for restore.</T>
++              </Text>
++            ) : null}
++            <TextInput
++              accessibilityLabel={gt`Backup password`}
++              className="mx-4 my-2 min-h-12 rounded-lg bg-subtle px-3 text-foreground"
++              placeholder={gt`Backup password`}
++              value={password}
++              onChangeText={setPassword}
++              editable={!busy}
++              secureTextEntry
++              autoCapitalize="none"
++              autoCorrect={false}
++              maxLength={256}
++            />
++            {mode !== "import" ? (
++              <TextInput
++                accessibilityLabel={gt`Confirm password`}
++                className="mx-4 my-2 min-h-12 rounded-lg bg-subtle px-3 text-foreground"
++                placeholder={gt`Confirm password`}
++                value={confirmation}
++                onChangeText={setConfirmation}
++                editable={!busy}
++                secureTextEntry
++                autoCapitalize="none"
++                autoCorrect={false}
++                maxLength={256}
++              />
++            ) : null}
++            <ListActionRow
++              icon="checkmark"
++              label={
++                mode === "import"
++                  ? gt`Restore preview`
++                  : mode === "automatic"
++                    ? gt`Choose folder and back up`
++                    : mode === "cloud"
++                      ? gt`Enable and upload backup`
++                      : gt`Export backup`
++              }
++              description={phase ? phaseText[phase] : undefined}
++              disabled={!passwordReady}
++              loading={busy}
++              onPress={() =>
++                void run(
++                  async () => {
++                    if (mode === "import" && contents !== null) {
++                      setPhase("decrypting");
++                      setPreview(await unlockBackup(contents, password));
++                      setPassword("");
++                      setContents(null);
++                      return;
++                    }
++                    setPhase("preparing");
++                    if (mode === "automatic") await configureAutomaticBackup(password, setPhase);
++                    else if (mode === "cloud")
++                      await configureCloudAutomaticBackup(password, setPhase);
++                    else await exportBackup(password, setPhase);
++                    reset();
++                  },
++                  mode === "import"
++                    ? gt`The password is incorrect or this backup is damaged or unsupported.`
++                    : mode === "cloud"
++                      ? gt`Could not upload the backup. Check NAS access and available space.`
++                      : gt`Could not create the backup. Check folder access and available space.`,
++                )
++              }
++            />
++            <ListActionRow icon="xmark" label={gt`Cancel`} disabled={busy} onPress={reset} />
++          </SettingsSection>
++        ) : null}
++
++        {preview && catalog ? (
++          <SettingsSection title={gt`Restore preview`}>
++            <Text className="px-4 py-3 text-sm text-foreground-muted">
++              {new Date(preview.createdAt).toLocaleString()}
++            </Text>
++            {(
++              [
++                [
++                  "connections",
++                  gt`Environments (${{ count: environments.length }}) · ${{ routes: catalog.targets.length }} routes · ${{ credentials: catalog.credentials.length }} credentials`,
++                ],
++                ["preferences", gt`App preferences and favorites`],
++                ["drafts", gt`Drafts and attachments (${{ count: draftCount }})`],
++              ] as const
++            ).map(([key, title]) => (
++              <View className="flex-row items-center justify-between gap-3 px-4 py-2" key={key}>
++                <Text className="flex-1 text-foreground">{title}</Text>
++                <Switch
++                  accessibilityLabel={title}
++                  value={selection[key]}
++                  disabled={busy}
++                  onValueChange={(value) =>
++                    setSelection((current) => ({ ...current, [key]: value }))
++                  }
++                />
++              </View>
++            ))}
++            {selection.connections
++              ? environments.map((id) => {
++                  const routes = catalog.targets.filter((route) => route.environmentId === id);
++                  return (
++                    <View key={id} className="gap-1 px-4 py-2">
++                      <Text className="font-semibold text-foreground">
++                        {routes[0]?.label}
++                        {catalog.disabledEnvironmentIds.includes(id) ? gt` · Disabled` : ""}
++                      </Text>
++                      {routes.map((route, index) => {
++                        const profile =
++                          "connectionId" in route
++                            ? catalog.profiles.find(
++                                (candidate) => candidate.connectionId === route.connectionId,
++                              )
++                            : undefined;
++                        const address =
++                          profile?._tag === "BearerConnectionProfile"
++                            ? profile.httpBaseUrl
++                            : route._tag === "RelayConnectionTarget"
++                              ? "T3 Connect"
++                              : route.label;
++                        return (
++                          <Text key={index} className="text-sm text-foreground-muted">
++                            {index + 1}. {address}
++                          </Text>
++                        );
++                      })}
++                    </View>
++                  );
++                })
++              : null}
++            {selection.preferences || selection.connections ? (
++              <View className="gap-1 px-4 py-3">
++                {selection.preferences ? (
++                  <Text className="text-sm text-foreground-muted">
++                    <T>Restored preferences replace matching settings.</T>
++                  </Text>
++                ) : null}
++                {selection.connections ? (
++                  <Text className="text-sm text-foreground-muted">
++                    <T>Sign in again to use T3 Connect after restoring.</T>
++                  </Text>
++                ) : null}
++              </View>
++            ) : null}
++            <ListActionRow
++              icon="arrow.clockwise"
++              label={gt`Restore and restart`}
++              description={phase ? phaseText[phase] : undefined}
++              disabled={!Object.values(selection).some(Boolean)}
++              loading={busy}
++              onPress={() =>
++                void run(
++                  async () => {
++                    setPhase("restoring");
++                    const restore = await prepareRestore(randomUUID(), preview.data, selection);
++                    try {
++                      setPhase("waiting");
++                      await pauseForRestore(true);
++                      setPhase("restoring");
++                      await flushComposerDrafts();
++                      await stageRestore(restore);
++                      await reloadAppAsync();
++                    } catch (error) {
++                      await cancelStagedRestore().catch(() => {});
++                      await pauseForRestore(false);
++                      throw error;
++                    }
++                  },
++                  gt`Could not start the restore. Existing data was kept.`,
++                )
++              }
++            />
++            <ListActionRow icon="xmark" label={gt`Cancel`} disabled={busy} onPress={reset} />
++          </SettingsSection>
++        ) : null}
++        {feedback ? (
++          <Text className="px-3 text-sm text-foreground" accessibilityRole="alert">
++            {feedback}
++          </Text>
++        ) : null}
++        {result === "failed" ? (
++          <Text className="px-3 text-sm text-foreground" accessibilityRole="alert">
++            <T>The restore failed. Review the backup and try again.</T>
++          </Text>
++        ) : result ? (
++          <SettingsSection title={gt`Restore complete`}>
++            <Text
++              className="px-4 py-3 text-sm text-foreground"
++              accessibilityRole="alert"
++            >{gt`${{ environments: result.environments }} environments, ${{ routes: result.routes }} routes, and ${{ credentials: result.credentials }} credentials added.`}</Text>
++            <SettingsRow
++              icon="desktopcomputer"
++              label={gt`Check environment connections`}
++              target="SettingsEnvironments"
++            />
++          </SettingsSection>
++        ) : null}
++      </ScrollView>
++    </SettingsScreen>
++  );
++}
+--- /dev/null
++++ b/packages/shared/src/backupPassword.ts
+@@ -0,0 +1,25 @@
++import { pbkdf2 } from "@noble/hashes/pbkdf2";
++import { scrypt } from "@noble/hashes/scrypt";
++import { sha256 } from "@noble/hashes/sha2";
++
++/** T3 mobile backup v1 uses scrypt with a fresh 16-byte salt for each file. */
++export const deriveBackupKey = (password: Uint8Array, salt: Uint8Array) =>
++  scrypt(password, salt, { N: 2 ** 17, r: 8, p: 1, dkLen: 32 });
++
++// RFC 7914 section 6. Only the 1024-byte ROMix block crosses the renderer boundary.
++export async function deriveWithBackupMixer(
++  password: Uint8Array,
++  salt: Uint8Array,
++  mix: (block: Uint8Array) => Promise<Uint8Array>,
++) {
++  const block = pbkdf2(sha256, password, salt, { c: 1, dkLen: 128 * 8 });
++  let mixed: Uint8Array | undefined;
++  try {
++    mixed = await mix(block);
++    if (mixed.length !== block.length) throw new Error("Invalid backup block");
++    return pbkdf2(sha256, password, mixed, { c: 1, dkLen: 32 });
++  } finally {
++    block.fill(0);
++    mixed?.fill(0);
++  }
++}

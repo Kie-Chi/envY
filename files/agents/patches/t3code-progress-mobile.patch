@@ -1,0 +1,2202 @@
+--- /dev/null
++++ b/apps/mobile/src/ProgressUI.tsx
+@@ -0,0 +1,428 @@
++import type {
++  MenuProps,
++  CatchUpProps,
++  ResultProps,
++  ControlProps,
++  Glyph,
++  Status,
++  MetricProps,
++  ChangeProps,
++  OptionProps,
++} from "./ProgressTypes";
++import { SymbolView, type AppSymbolName } from "./components/ui/AppSymbol";
++import { IconButton } from "./components/ui/IconButton";
++import { SegmentedControl } from "./components/ui/SegmentedControl";
++import { formatDiffCount } from "@t3tools/client-runtime/diff-count";
++import { markdownFileIconSource } from "./lib/markdownFileIcons";
++import { resolveMarkdownFileIcon } from "./lib/markdownLinks";
++import { useSafeAreaInsets } from "react-native-safe-area-context";
++import { Sheet } from "./components/ui/Sheet";
++import { ThemedSwitch } from "./components/ui/ThemedSwitch";
++import { cn } from "./lib/cn";
++import { useGT } from "gt-react-native";
++import { ThreadListV2Section } from "./features/threads/thread-list-v2-items";
++import { usePaneRole } from "./components/ui/Pane";
++import { use, type ReactNode } from "react";
++import { NativePrimaryColumnContext } from "./native/v5-workspace-context";
++import { Image, Pressable, ScrollView, View } from "react-native";
++import { useIsFocused } from "@react-navigation/native";
++import type { MessageId, ScopedThreadRef } from "@t3tools/contracts";
++import { AppText } from "./components/ui/AppText";
++import * as Dialog from "./components/ui/Dialog";
++import { useAppActive } from "./lib/appState";
++import { scopedThreadKey } from "./lib/scopedEntities";
++import { requestThreadMessageJump } from "./features/threads/threadMessageJump";
++export { useVisibleSecondClock as useTick } from "./features/threads/use-visible-second-clock";
++export { useGT };
++export const device: "desktop" | "mobile" = "mobile";
++export function jump(ref: ScopedThreadRef, id: MessageId) {
++  requestThreadMessageJump(scopedThreadKey(ref.environmentId, ref.threadId), id);
++}
++export function notify(title: string) {
++  Dialog.alert(title);
++}
++export function useViewing() {
++  const active = useAppActive();
++  const focused = useIsFocused();
++  return active && focused;
++}
++
++type Children = { children: ReactNode };
++export function Panel({ children }: Children) {
++  return <View className="flex-row items-center gap-1 px-2">{children}</View>;
++}
++const icons = {
++  done: "checkmark.circle",
++  failed: "exclamationmark.circle",
++  working: "circle.dashed",
++  waiting: "clock",
++  draft: "pencil",
++  sync: "arrow.clockwise",
++  file: "doc.text",
++  diff: "file.diff",
++  quote: "text.bubble",
++  open: "arrow.up.right",
++  add: "plus",
++  dismiss: "xmark",
++  alerts: "bell.badge",
++  moon: "moon",
++  chats: "bubble.left.and.bubble.right",
++  terminal: "terminal",
++  clock: "timer",
++  tools: "hammer",
++  tokens: "brain",
++  tests: "flask",
++  commit: "git.commit",
++  prev: "chevron.left",
++  next: "chevron.right",
++  more: "chevron.down",
++  less: "chevron.up",
++  read: "checkmark",
++} as const satisfies Record<Glyph, AppSymbolName>;
++const tones = {
++  done: "text-adaptive-emerald-700-300",
++  failed: "text-adaptive-rose-700-300",
++  working: "text-primary-text",
++  waiting: "text-warning-foreground",
++} satisfies Record<Status, string>;
++const tints = {
++  done: "accent-adaptive-emerald-600-400",
++  failed: "accent-danger-foreground",
++  working: "accent-primary-text",
++  waiting: "accent-warning-foreground",
++} satisfies Record<Status, string>;
++export function Menu({
++  title,
++  state,
++  status = "working",
++  time,
++  open,
++  onOpen,
++  count,
++  alert,
++  actions,
++  children,
++}: MenuProps) {
++  const insets = useSafeAreaInsets();
++  const current = alert ? "waiting" : status;
++  return (
++    <>
++      <Pressable
++        accessibilityRole="button"
++        accessibilityLabel={
++          state
++            ? [title, state, time, alert].filter(Boolean).join(", ")
++            : title + (count ? ", " + count + " received" : "")
++        }
++        accessibilityState={{ expanded: open }}
++        onPress={() => onOpen(true)}
++        className={cn(
++          "min-h-11 min-w-11 flex-row items-center gap-1.5 rounded-lg px-2 active:bg-secondary",
++          state ? "flex-1" : "ml-auto shrink-0 justify-center",
++        )}
++      >
++        <SymbolView
++          name={state ? icons[current] : "desktopcomputer"}
++          size={state ? 16 : 18}
++          tintColorClassName={state ? tints[current] : "accent-icon-muted"}
++        />
++        {state && (
++          <>
++            <AppText
++              numberOfLines={1}
++              className="max-w-[50%] shrink-0 text-xs font-t3-medium text-foreground-secondary"
++            >
++              {title}
++            </AppText>
++            <SymbolView name="chevron.up" size={11} tintColorClassName="accent-icon-muted" />
++            {alert && (
++              <AppText
++                numberOfLines={1}
++                className="shrink text-xs tabular-nums text-warning-foreground"
++              >
++                {alert}
++              </AppText>
++            )}
++            {time && (
++              <AppText
++                numberOfLines={1}
++                className="shrink text-xs tabular-nums text-foreground-muted"
++              >
++                {time}
++              </AppText>
++            )}
++          </>
++        )}
++        {!!count && <AppText className="text-xs tabular-nums text-primary-text">{count}</AppText>}
++      </Pressable>
++      {open && (
++        <Sheet title={title} onClose={() => onOpen(false)}>
++          <ScrollView
++            contentInsetAdjustmentBehavior="automatic"
++            contentContainerStyle={{
++              paddingHorizontal: 20,
++              paddingBottom: Math.max(insets.bottom, 20),
++            }}
++          >
++            {state && (
++              <Line>
++                <SymbolView name={icons[current]} size={17} tintColorClassName={tints[current]} />
++                <AppText numberOfLines={1} className={cn("flex-1 text-sm", tones[current])}>
++                  {alert || state}
++                </AppText>
++                {time && (
++                  <AppText className="text-sm tabular-nums text-foreground-secondary">
++                    {time}
++                  </AppText>
++                )}
++                {actions}
++              </Line>
++            )}
++            {children}
++          </ScrollView>
++        </Sheet>
++      )}
++    </>
++  );
++}
++export function Block({ children }: Children) {
++  return <View className="gap-1 border-t border-border-subtle py-2">{children}</View>;
++}
++export function Line({ children }: Children) {
++  return <View className="flex-row flex-wrap items-center gap-1">{children}</View>;
++}
++export function Label({ children }: Children) {
++  return <AppText className="text-xs text-foreground-secondary">{children}</AppText>;
++}
++export function Output({ children }: Children) {
++  return (
++    <AppText selectable className="rounded-lg bg-secondary p-2 font-mono text-xs text-foreground">
++      {children}
++    </AppText>
++  );
++}
++export function Metric({ icon, label, value, status }: MetricProps) {
++  return (
++    <View className={cn("min-h-8 flex-row items-center gap-2", !value && "flex-1")}>
++      <SymbolView
++        name={icons[icon]}
++        size={17}
++        tintColorClassName={status ? tints[status] : "accent-icon-muted"}
++      />
++      <AppText className="text-sm text-foreground-secondary">{label}</AppText>
++      {value && (
++        <AppText
++          className={cn(
++            "ml-auto shrink text-right text-sm tabular-nums",
++            status ? tones[status] : "text-foreground",
++            icon === "commit" && "font-mono",
++          )}
++        >
++          {value}
++        </AppText>
++      )}
++    </View>
++  );
++}
++export function ChangeRow({ path, count, additions, deletions, onPress }: ChangeProps) {
++  const gt = useGT();
++  const contents = (
++    <>
++      {path ? (
++        <Image
++          source={markdownFileIconSource(resolveMarkdownFileIcon(path))}
++          className="size-5"
++          resizeMode="contain"
++        />
++      ) : (
++        <SymbolView name="file.diff" size={18} tintColorClassName="accent-icon-muted" />
++      )}
++      {path ? (
++        <AppText numberOfLines={1} ellipsizeMode="head" className="flex-1 text-sm text-foreground">
++          {path}
++        </AppText>
++      ) : (
++        <View className="flex-1 flex-row items-center gap-2">
++          <AppText className="text-sm font-t3-medium text-foreground">{gt`Changes`}</AppText>
++          <AppText className="text-sm tabular-nums text-foreground-muted">{count}</AppText>
++        </View>
++      )}
++      {additions !== undefined && deletions !== undefined && (
++        <>
++          <AppText className="font-mono text-xs tabular-nums text-adaptive-emerald-700-300">
++            +{formatDiffCount(additions)}
++          </AppText>
++          <AppText className="font-mono text-xs tabular-nums text-adaptive-rose-700-300">
++            −{formatDiffCount(deletions)}
++          </AppText>
++        </>
++      )}
++    </>
++  );
++  return onPress ? (
++    <Pressable
++      accessibilityRole="button"
++      accessibilityHint={path ? gt`Open file diff` : gt`Open diff`}
++      onPress={onPress}
++      className="min-h-11 flex-row items-center gap-2 active:opacity-60"
++    >
++      {contents}
++    </Pressable>
++  ) : (
++    <View className="min-h-8 flex-row items-center gap-2">{contents}</View>
++  );
++}
++export function Action({
++  children,
++  icon,
++  iconOnly,
++  onPress,
++  disabled,
++  expanded,
++  status,
++  detail,
++}: ControlProps) {
++  if (iconOnly)
++    return (
++      <IconButton
++        accessibilityLabel={children}
++        icon={icons[icon]}
++        disabled={!!disabled}
++        onPress={onPress}
++        tintColorClassName="accent-icon-muted"
++      />
++    );
++  return (
++    <Pressable
++      accessibilityRole="button"
++      accessibilityState={{ disabled, expanded }}
++      disabled={disabled}
++      onPress={onPress}
++      className={cn(
++        "min-h-11 max-w-full flex-row items-center gap-2 rounded-lg active:opacity-60",
++        expanded === undefined && "px-2",
++        disabled && "opacity-50",
++      )}
++    >
++      <SymbolView
++        name={icons[icon]}
++        size={18}
++        tintColorClassName={
++          status
++            ? tints[status]
++            : expanded === undefined
++              ? "accent-primary-text"
++              : "accent-icon-muted"
++        }
++      />
++      <AppText
++        numberOfLines={expanded ? undefined : 1}
++        className={cn(
++          "shrink text-sm",
++          status && "font-mono",
++          expanded === undefined ? "text-primary-text" : "flex-1 text-foreground",
++        )}
++      >
++        {children}
++      </AppText>
++      {!!detail && (
++        <AppText
++          className={cn("text-xs tabular-nums", status ? tones[status] : "text-foreground-muted")}
++        >
++          {detail}
++        </AppText>
++      )}
++      {expanded !== undefined && (
++        <SymbolView
++          name={expanded ? "chevron.down" : "chevron.right"}
++          size={13}
++          tintColorClassName="accent-icon-muted"
++        />
++      )}
++    </Pressable>
++  );
++}
++export function Options<V extends number | string>({
++  label,
++  values,
++  selected,
++  labels,
++  unit = "",
++  onSelect,
++}: OptionProps<V>) {
++  const gt = useGT();
++  return (
++    <View className="gap-2 py-1">
++      <Label>{label}</Label>
++      <SegmentedControl
++        size="compact"
++        selected={selected}
++        onSelect={onSelect}
++        options={values.map((value) => ({ value, label: labels?.[value] ?? (value ? String(value) + unit : gt`Off`) }))}
++      />
++    </View>
++  );
++}
++export function Toggle({ children, icon, selected, onPress, disabled }: ControlProps) {
++  return (
++    <View className="min-h-11 flex-row items-center gap-2">
++      <SymbolView name={icons[icon]} size={18} tintColorClassName="accent-icon-muted" />
++      <AppText className="flex-1 text-sm text-foreground">{children}</AppText>
++      <ThemedSwitch
++        accessibilityLabel={children}
++        value={!!selected}
++        disabled={disabled}
++        onValueChange={onPress}
++      />
++    </View>
++  );
++}
++export function Shelf({ expanded, onToggle, count, children, footer }: CatchUpProps) {
++  const gt = useGT();
++  const primaryColumn = use(NativePrimaryColumnContext);
++  const sidebar = usePaneRole() === "sidebar" && primaryColumn !== null;
++  return (
++    <View>
++      <ThreadListV2Section
++        pane={sidebar ? "sidebar" : "screen"}
++        label={gt`Catch up (${{ count }})`}
++        disclosure={{
++          expanded,
++          onToggle,
++          accessibilityLabel: gt`Catch up, ${{ count }}`,
++          accessibilityHint: expanded ? gt`Collapse results` : gt`Show results`,
++        }}
++      />
++      {expanded && children}
++      {expanded && footer && <View className={sidebar ? "px-1" : "px-3"}>{footer}</View>}
++    </View>
++  );
++}
++export function Result({ title, text, onPress, onRead }: ResultProps) {
++  const gt = useGT();
++  return (
++    <View className={cn("flex-row items-center gap-1", onRead && "-mr-3")}>
++      {text && (
++        <Pressable
++          accessibilityRole="button"
++          onPress={onPress}
++          className="min-h-11 min-w-0 flex-1 justify-center active:opacity-60"
++        >
++          <AppText numberOfLines={1} className="text-xs text-foreground-muted">
++            {text}
++          </AppText>
++        </Pressable>
++      )}
++      {onRead && (
++        <Pressable
++          accessibilityRole="button"
++          accessibilityLabel={gt`Mark read · ${{ title }}`}
++          onPress={onRead}
++          className="ml-auto size-11 shrink-0 items-center justify-center rounded-xl active:bg-row-hover"
++        >
++          <SymbolView name="checkmark" size={17} tintColorClassName="accent-icon-muted" />
++        </Pressable>
++      )}
++    </View>
++  );
++}
+--- a/apps/mobile/src/features/files/ThreadFilesRouteScreen.tsx
++++ b/apps/mobile/src/features/files/ThreadFilesRouteScreen.tsx
+@@ -1,6 +1,7 @@
+ import { formatFilePathForClipboard } from "@t3tools/client-runtime/media-actions";
+ import { resolvePathLinkTarget } from "@t3tools/shared/fileLinks";
+ import { resolveFilesystemReadAccess } from "@t3tools/client-runtime/state/filesystem";
++import { useSendProgress } from "../../ProgressPanel";
+ import { environmentSession } from "../../state/session";
+ import {
+   StackActions,
+@@ -669,6 +670,7 @@
+   const targetLine = normalizeRouteLine(firstRouteParam(params.line));
+   const { cwd, environmentId, projectName, relativePath, selectedThread, threadId } =
+     useThreadFilesWorkspace(props.route.params);
++  const send = useSendProgress(environmentId && threadId ? { environmentId, threadId } : null);
+   const messages = useMessages();
+   const fileAccessSession = useEnvironmentQuery(
+     environmentId !== null ? environmentSession.sessionStateAtom(environmentId) : null,
+@@ -962,6 +964,8 @@
+             onPress: () => setTextSelectionPath(selectingText ? null : relativePath),
+           } as const)
+         : null,
++      send ? ({ id: "send-file", title: "Send file to desktop", icon: "square.and.arrow.up", inline: false,
++        onPress: () => void send({ _tag: "location", location: { path: relativePath, ...(targetLine ? { line: targetLine } : {}) } }) } as const) : null,
+       ...(mediaSource
+         ? mediaActions.actions
+             .filter(({ id }) => id !== "open-file")
+--- a/apps/mobile/src/features/home/HomeScreen.tsx
++++ b/apps/mobile/src/features/home/HomeScreen.tsx
+@@ -26,6 +26,7 @@
+   useRef,
+   useState,
+   type ComponentProps,
++  type ReactNode,
+ } from "react";
+ import {
+   Platform,
+@@ -51,6 +52,8 @@
+ import { FloatingActionButton } from "../../components/ui/FloatingActionButton";
+ import type { WorkspaceEnvironment, WorkspaceState } from "../../state/workspaceModel";
+ import type { SavedRemoteConnection } from "../../lib/connection";
++import { rememberCompletionOpen } from "../../lib/completionRead";
++import { CatchUp, useCatchUp } from "../../ProgressPanel";
+ import { scopedProjectKey, scopedThreadKey } from "../../lib/scopedEntities";
+ import { NativePrimaryColumnContext } from "../../native/v5-workspace-context";
+ import { nativeHeaderScrollEdgeEffects } from "../../native/scrollEdgeEffects";
+@@ -456,7 +459,11 @@
+   });
+   // Called as `props.onSelectThread(...)`, the compiler would cache this handler on the whole
+   // props object, which is new on every render of Home's parent.
+-  const { onSelectThread } = props;
++  const { onSelectThread: navigateToThread } = props;
++  const onSelectThread = (thread: EnvironmentThreadShell) => {
++    rememberCompletionOpen(thread);
++    navigateToThread(thread);
++  };
+   // A row listed for a message match opens the thread at that message, by
+   // tap or by shortcut.
+   const selectThread = (thread: EnvironmentThreadShell) => {
+@@ -469,13 +476,47 @@
+     }
+     onSelectThread(thread);
+   };
+-  useThreadJumpShortcuts(threadListV2Items, selectThread, props.onSelectPendingTask);
++  // Only the leading pinned and active rows are eligible. Native shelves follow their headers.
++  const eligibleRows = new Map<string, Extract<ThreadListV2ListItem, { type: "v2-thread" }>>();
++  if (!hasSearchQuery) {
++    for (const item of threadListV2Items) {
++      if (item.type === "v2-pending") continue;
++      if (item.type !== "v2-thread") break;
++      const { thread } = item.item;
++      eligibleRows.set(scopedThreadKey(thread.environmentId, thread.id), item);
++    }
++  }
++  const inbox = useCatchUp(Array.from(eligibleRows.values(), (row) => row.item.thread));
++  const listedItems =
++    inbox.rows.length === 0
++      ? threadListV2Items
++      : threadListV2Items.filter(
++          (row) =>
++            row.type !== "v2-thread" ||
++            !inbox.keys.has(scopedThreadKey(row.item.thread.environmentId, row.item.thread.id)),
++        );
++  const shortcutItems =
++    inbox.rows.length === 0
++      ? listedItems
++      : [
++          ...inbox.rows.map((thread) =>
++            eligibleRows.get(scopedThreadKey(thread.environmentId, thread.id))!,
++          ),
++          ...listedItems,
++        ];
++  useThreadJumpShortcuts(shortcutItems, selectThread, props.onSelectPendingTask);
+   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads the list's visible range after commit to enable swipe gestures on those rows
+   useEffect(() => {
+-    if (swipeEnabled) activateVisibleRows(threadListV2Items);
+-  }, [activateVisibleRows, swipeEnabled, threadListV2Items]);
++    if (swipeEnabled) activateVisibleRows(listedItems);
++  }, [activateVisibleRows, swipeEnabled, listedItems]);
+ 
+-  const renderV2Item = ({ item }: { readonly item: ThreadListV2ListItem }) => {
++  const renderV2Item = ({
++    item,
++    catchUp,
++  }: {
++    readonly item: ThreadListV2ListItem;
++    readonly catchUp?: { readonly preview: ReactNode };
++  }) => {
+     if (item.type === "v2-pending") {
+       const pendingScopeKey = scopedProjectKey(
+         item.pendingTask.environmentId,
+@@ -565,7 +606,8 @@
+         }
+         snoozeWakeLabelText={item.snoozeWakeLabelText}
+         timeLabel={item.timeLabel}
+-        showTrailingDivider={item.showTrailingDivider}
++        catchUpPreview={catchUp?.preview}
++        showTrailingDivider={!catchUp && item.showTrailingDivider}
+         project={projectByKey.get(scopedProjectKey(thread.environmentId, thread.projectId)) ?? null}
+         providerInstance={resolveProviderInstance(thread)}
+         providers={providersByEnvironmentId.get(thread.environmentId)}
+@@ -620,7 +662,7 @@
+         onSwipeableClose={handleSwipeableClose}
+         onSwipeableWillOpen={handleSwipeableWillOpen}
+         simultaneousSwipeGesture={homeScrollGesture}
+-        activationKey={item.key}
++        {...(catchUp ? {} : { activationKey: item.key })}
+       />
+     );
+   };
+@@ -647,7 +689,7 @@
+     props.pendingTasks.length > 0 ||
+     threadListV2Layout.settledCount > 0;
+   // A hidden list gets no layout, so it never reports its rows as laid out.
+-  const hasRowsToLayOut = props.visible && hasAnyThreads && threadListV2Items.length > 0;
++  const hasRowsToLayOut = props.visible && hasAnyThreads && listedItems.length > 0;
+   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- holds the native launch splash, which is outside React, until the rows are gone or this list unmounts; a layout effect runs before the splash hides in this commit
+   useLayoutEffect(() => {
+     return hasRowsToLayOut ? holdLaunchSplashForHomeRows() : undefined;
+@@ -712,6 +754,14 @@
+   const v2ListHeader = (
+     <>
+       {listHeader}
++      <CatchUp
++        inbox={inbox}
++        open={onSelectThread}
++        renderRow={(thread, preview) => {
++          const item = eligibleRows.get(scopedThreadKey(thread.environmentId, thread.id))!;
++          return <View key={item.key}>{renderV2Item({ item, catchUp: { preview } })}</View>;
++        }}
++      />
+       {Platform.OS === "ios" && workspace ? (
+         <ThreadListFilters
+           gutter={sidebarSurface ? 8 : 0}
+@@ -799,13 +849,13 @@
+                 ref={listRef}
+                 onLoad={() => {
+                   settleLaunchSplashHomeRows();
+-                  activateVisibleRows(threadListV2Items);
++                  activateVisibleRows(listedItems);
+                 }}
+                 onTouchStart={(event) => trackListTouches(event, true)}
+                 onTouchEnd={(event) => trackListTouches(event, false)}
+                 onTouchCancel={(event) => trackListTouches(event, false)}
+                 renderScrollComponent={Platform.OS === "ios" ? renderHomeScrollView : undefined}
+-                data={threadListV2Items}
++                data={listedItems}
+                 renderItem={renderV2Item}
+                 keyExtractor={v2KeyExtractor}
+                 getItemType={(item) => item.type}
+@@ -830,7 +880,7 @@
+                     />
+                   ) : null
+                 }
+-                ListEmptyComponent={v2ListEmpty}
++                ListEmptyComponent={inbox.rows.length ? null : v2ListEmpty}
+                 style={{ flex: 1 }}
+                 automaticallyAdjustsScrollIndicatorInsets={Platform.OS === "ios"}
+                 contentInsetAdjustmentBehavior="never"
+--- a/apps/mobile/src/features/review/ReviewSheet.tsx
++++ b/apps/mobile/src/features/review/ReviewSheet.tsx
+@@ -9,7 +9,8 @@
+ import type { ReviewSectionItem } from "./reviewModel";
+ import { useReviewHeaderPresentation } from "./useReviewHeaderPresentation";
+ import { T, useGT, Var, plural, part as gtPart } from "gt-react-native";
+-import { type Ref, type ReactElement, useImperativeHandle, useRef, useState } from "react";
++import { type Ref, type ReactElement, useImperativeHandle, useRef, useState, useEffect, useEffectEvent } from "react";
++import { useSendProgress } from "../../ProgressPanel";
+ import { Pressable, ScrollView, type NativeSyntheticEvent, StyleSheet, View } from "react-native";
+ import { RefreshControl } from "../../components/ui/RefreshControl";
+ import { useSafeAreaInsets } from "react-native-safe-area-context";
+@@ -63,6 +64,7 @@
+ 
+ function ReviewHeader(
+   props: Parameters<typeof useReviewHeaderPresentation>[0] & {
++    readonly sendDiff: (() => void) | null;
+     readonly sectionMenu: ReturnType<typeof buildReviewSectionMenu>;
+     readonly showSectionToolbar: boolean;
+     readonly showChangedFilesToggle: boolean;
+@@ -128,6 +130,7 @@
+                         gt({ context: "diff section: working tree" })`Uncommitted`,
+                       ),
+                       sectionAction(props.sectionMenu.latestTurn, gt`Latest turn`),
++                      ...(props.sendDiff ? [{ id: "send-diff", title: "Send diff to desktop", onPress: props.sendDiff }] : []),
+                     ],
+                   },
+                   {
+@@ -403,6 +406,8 @@
+ type ReviewSheetProps = StaticScreenProps<{
+   readonly environmentId: EnvironmentId;
+   readonly threadId: ThreadId;
++  readonly turn?: number;
++  readonly path?: string;
+ }>;
+ 
+ export function ReviewSheet(props: ReviewSheetProps) {
+@@ -414,7 +419,9 @@
+   const selectDetail = useSelectWorkspaceDetail();
+   const insets = useSafeAreaInsets();
+   const { themeAppearance: selectedTheme } = useAppearancePreferences();
+-  const { environmentId, threadId } = props.route.params;
++  const { environmentId, threadId, turn, path } = props.route.params;
++  const send = useSendProgress({ environmentId, threadId });
++  const visibleDiffFile = useRef<string | null>(null);
+   const environment = useEnvironmentPresentation(environmentId);
+   const retryEnvironment = useRetryEnvironment();
+   const isEnvironmentReady = environment.presentation?.connection.phase === "connected";
+@@ -429,6 +436,7 @@
+     reviewSections,
+     selectedSection,
+     refreshSelectedSection,
++    selectedCheckpoint,
+     selectSection,
+     isSelectedSectionPending,
+   } = useReviewSections({
+@@ -557,6 +565,7 @@
+     );
+   };
+   const handleSelectFile = async (fileId: string | null) => {
++    visibleDiffFile.current = fileId;
+     loadVisibleFile(fileId, true);
+     commentSelection.clearSelection();
+     if (fileId !== null && collapsedFileIds.includes(fileId)) {
+@@ -576,9 +585,23 @@
+   const handleVisibleFileChange = (
+     event: NativeSyntheticEvent<{ readonly fileId?: string | null }>,
+   ) => {
++    visibleDiffFile.current = event.nativeEvent.fileId ?? null;
+     loadVisibleFile(event.nativeEvent.fileId ?? null);
+     reviewFileNavigatorRef.current?.setVisibleFile(event.nativeEvent.fileId ?? null);
+   };
++  const targetSection = turn ? "turn:" + turn : null;
++  const available = reviewSections.some(section => section.id === targetSection);
++  const targetFile = selectedSection?.id === targetSection ? reviewFiles.find(file => file.path === path)?.id : undefined;
++  const selectIncoming = useEffectEvent((id: string) => selectSection(id));
++  const showIncoming = useEffectEvent((file: string) => void handleSelectFile(file));
++  useEffect(() => {
++    if (targetSection && available) selectIncoming(targetSection);
++  }, [targetSection, available]);
++  useEffect(() => {
++    if (!targetFile) return;
++    const frame = requestAnimationFrame(() => showIncoming(targetFile));
++    return () => cancelAnimationFrame(frame);
++  }, [targetFile, targetSection]);
+   const renderInspector = () => (
+     <ReviewFileNavigator
+       ref={reviewFileNavigatorRef}
+@@ -730,6 +753,10 @@
+         subtitle={headerSubtitle}
+         androidSubtitle={androidHeaderSubtitle}
+         selectedThreadCwd={selectedThreadCwd}
++        sendDiff={send && selectedCheckpoint && reviewFiles.length ? () => {
++          const file = reviewFiles.find(item => item.id === visibleDiffFile.current) ?? reviewFiles[0]!;
++          void send({ _tag: "location", location: { path: file.path, runId: selectedCheckpoint.runId, turn: selectedCheckpoint.checkpointTurnCount } });
++        } : null}
+         sectionMenu={sectionMenu}
+         selectedSection={selectedSection}
+         showSectionToolbar={showSectionToolbar}
+--- a/apps/mobile/src/features/review/useReviewSections.ts
++++ b/apps/mobile/src/features/review/useReviewSections.ts
+@@ -218,6 +218,7 @@
+     reviewSections,
+     selectedSection,
+     refreshSelectedSection,
++    selectedCheckpoint: selectedSection ? checkpointBySectionId.get(selectedSection.id) : undefined,
+     selectSection,
+   };
+ }
+--- a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
++++ b/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
+@@ -6,6 +6,11 @@
+ import { AppText } from "../../components/ui/AppText";
+ import { ScrollView } from "react-native";
+ import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
++import { ProgressPanel, DraftSyncProvider } from "../../ProgressPanel";
++import { uuidv4 } from "../../lib/uuid";
++import { threadOutboxManager } from "../../state/thread-outbox";
++import { readingPosition } from "@t3tools/client-runtime/progress";
++import { ProgressClockProvider } from "../../ProgressClock";
+ import { useOpenThreadInspector } from "./thread-inspector-navigation";
+ import { useSidebarWorkspaceTabs } from "../layout/workspace/useSystemWorkspaceTabBar";
+ import { useWorkspaceTabs } from "../layout/workspace/WorkspaceTabsContext";
+@@ -93,7 +98,7 @@
+ } from "@t3tools/client-runtime/state/thread-execution";
+ import { formatModelSlugName, resolveSelectableModel } from "@t3tools/shared/model";
+ import { AuthOrchestrationOperateScope, isProviderNativeSubagentThread } from "@t3tools/contracts";
+-import type { QueuedRunEdit } from "../../state/queued-run-edit";
++import { getQueuedRunEdit, type QueuedRunEdit } from "../../state/queued-run-edit";
+ import type { FollowUpBehavior } from "../../lib/followUpBehavior";
+ import type { ActiveTurnComposerAction } from "@t3tools/client-runtime/state/composer-dispatch";
+ import * as Haptics from "expo-haptics";
+@@ -148,6 +153,10 @@
+ import type { StatusTone } from "../../components/StatusPill";
+ import {
+   captureComposerDraftInsertion,
++  composerDraftsAtom,
++  composerDraftsLoadedAtom,
++  composerContextImportsAtom,
++  saveSharedDraft,
+   getComposerDraftSnapshot,
+   setFreshSessionPending,
+   insertComposerDraftText,
+@@ -292,6 +301,7 @@
+   readonly activePendingUserInputAnswers: Record<string, string | ReadonlyArray<string>> | null;
+   readonly respondingUserInputId: RuntimeRequestId | null;
+   readonly connectionStateLabel: EnvironmentConnectionPhase;
++  readonly detailLive?: boolean;
+   readonly historyControls?: ThreadFeedHistoryControls;
+   readonly activeThreadBusy: boolean;
+   readonly canStopThread: boolean;
+@@ -357,10 +367,11 @@
+ 
+ // A child, so focus and app state changes do not re-render the thread body.
+ // The native stack keeps covered screens mounted, so gate on focus too.
+-function ThreadViewEffects(props: { readonly threadRef: ScopedThreadRef | null }) {
++function ThreadViewEffects(props: { readonly threadRef: ScopedThreadRef | null; readonly detailLive: boolean }) {
+   const screenIsFocused = useIsFocused();
+   const appIsActive = useAppActive();
+   const threadRef = screenIsFocused && appIsActive ? props.threadRef : null;
++  useAtomMount(threadVisitTracker(props.detailLive ? threadRef : null));
+   const config = useEnvironmentServerConfig(threadRef?.environmentId ?? null);
+   const theme = useHtmlRenderTheme();
+   useAtomMount(threadStreamHaptics(threadRef));
+@@ -467,6 +478,9 @@
+   const navigation = useNavigation();
+   const openLinkedThread = useOpenLinkedThread();
+   const openInspector = useOpenThreadInspector();
++  const progressProjection = useAtomValue(environmentThreadDetails.quietThreadAtom({
++    environmentId: props.environmentId, threadId: props.selectedThread.id,
++  }))?.projection ?? null;
+   const { session: voiceInputSession } = useGlobalVoiceInput();
+   const reportedModelSelection = useThreadReportedModelSelection(props.selectedThreadDetailRef);
+   const devicePreviewCount = useThreadDevicePreviewCount(
+@@ -546,6 +560,7 @@
+     environmentId: props.environmentId,
+     threadId: props.selectedThread.id,
+   });
++  const draftsLoaded = useAtomValue(composerDraftsLoadedAtom);
+   const composerError = useAtomValue(threadComposerErrorsAtom)[selectedThreadKey]?.message ?? null;
+   const preferences = useAtomValue(mobilePreferencesAtom);
+   const toolCallVisibility = AsyncResult.isSuccess(preferences)
+@@ -592,6 +607,10 @@
+   const composerBottomInset = useComposerBottomInset();
+   const composerKeyboardOffset = composerBottomInset;
+   const contentPresentationKind = props.contentPresentation.kind;
++  const detailLive =
++    props.detailLive === true &&
++    props.connectionStateLabel === "connected" &&
++    contentPresentationKind === "ready";
+   const interruptThreadTurn = useAtomCommand(threadEnvironment.interruptTurn, {
+     reportFailure: false,
+   });
+@@ -1295,14 +1314,7 @@
+     }
+   };
+   const showContent = props.showContent ?? true;
+-  // Showing the thread counts as viewing it, before its live shell arrives too.
+-  useAtomMount(
+-    threadVisitTracker(
+-      showContent && !props.draftMode
+-        ? { environmentId: props.environmentId, threadId: props.selectedThread.id }
+-        : null,
+-    ),
+-  );
++
+   const layoutVariant = props.layoutVariant ?? "compact";
+   const isSplitLayout = layoutVariant !== "compact";
+   const contentMaxWidth =
+@@ -1560,7 +1572,10 @@
+ 
+   return (
+     <View className="flex-1" onLayout={handleScreenLayout}>
+-      <ThreadViewEffects threadRef={props.selectedThreadDetailRef} />
++      <ThreadViewEffects
++        threadRef={showContent && !props.draftMode ? props.selectedThreadDetailRef : null}
++        detailLive={detailLive}
++      />
+       {!usesNativeWorkspaceColumns ? <NativeLayoutObserver onChange={setScreenMetrics} /> : null}
+       {props.draftMode ? (
+         props.draftMode.content(
+@@ -1597,23 +1612,62 @@
+           >
+             <WorkspaceMutationIdProvider threadRef={props.selectedThreadDetailRef}>
+               <ColumnWidth width={columnWidth}>
++                <ProgressClockProvider environmentId={props.environmentId} runId={props.activityRun?.runId ?? null} projection={progressProjection} since={props.activeWorkStartedAt}>
++                <DraftSyncProvider
++                  thread={showContent && !props.draftMode ? props.selectedThread : null}
++                  connected={detailLive}
++                  blocked={!draftsLoaded || !canCiteAssistantText || props.composerDraftKey !== selectedThreadKey ||
++                    !!props.queuedRunEdit || !!props.activePendingUserInput || !!props.activePendingApproval}
++                  source={{
++                    newId: uuidv4,
++                    read: () => {
++                      if (!appAtomRegistry.get(threadOutboxManager.loadedAtom) || getQueuedRunEdit(selectedThreadKey) || appAtomRegistry.get(composerContextImportsAtom)[selectedThreadKey] ||
++                        appAtomRegistry.get(threadOutboxManager.queuedMessagesByThreadKeyAtom)[selectedThreadKey]?.some((item) => item.syncStamp)) return null;
++                      const draft = getComposerDraftSnapshot(selectedThreadKey);
++                      if (draft.context || draft.attachments.length) return null;
++                      return { text: draft.text, stamp: draft.syncStamp };
++                    },
++                    save: (stamp, text) => saveSharedDraft(selectedThreadKey, stamp, text),
++                    subscribe: (change) => {
++                      const subscriptions = [
++                        appAtomRegistry.subscribe(threadOutboxManager.loadedAtom, change),
++                        appAtomRegistry.subscribe(composerDraftsAtom, change),
++                        appAtomRegistry.subscribe(composerContextImportsAtom, change),
++                        appAtomRegistry.subscribe(threadOutboxManager.queuedMessagesByThreadKeyAtom, change),
++                      ];
++                      return () => {
++                        for (const stop of subscriptions) stop();
++                      };
++                    },
++                  }}
++                >
+                 <ThreadFeed
+                   toolCallVisibility={toolCallVisibility}
+                   environmentId={props.environmentId}
+                   threadId={props.selectedThread.id}
+                   detailRef={props.selectedThreadDetailRef}
++                  detailLive={detailLive}
+                   workspaceRoot={props.threadCwd}
+                   feed={props.selectedThreadFeed}
+                   pendingHandoff={props.pendingHandoff}
+                   statusLines={statusLines}
+-                  footer={
+-                    props.missingWorkspace ? (
++                  footer={<>
++                    {progressProjection && !props.draftMode && showContent && <ProgressPanel
++                      key={selectedThreadKey} thread={props.selectedThread} projection={progressProjection} history={props.historyControls}
++                      connected={detailLive}
++                      position={() => readingPosition(listRef.current?.getState())}
++                      getDraft={() => !canCiteAssistantText || props.queuedRunEdit || props.activePendingUserInput || props.activePendingApproval || !props.composerDraftKey ? null : getComposerDraftSnapshot(props.composerDraftKey).text}
++                      setDraft={props.onChangeDraftMessage}
++                      openFile={loc => navigation.navigate("ThreadFile", { environmentId: props.environmentId, threadId: props.selectedThread.id, path: loc.path.split("/"), ...(loc.line ? { line: String(loc.line) } : {}) })}
++                      openDiff={(_runId, turn, path) => navigation.navigate("ThreadReview", { environmentId: props.environmentId, threadId: props.selectedThread.id, turn, ...(path ? { path } : {}) })}
++                    />}
++                    {props.missingWorkspace ? (
+                       <MissingWorkspaceCard
+                         thread={props.selectedThread}
+                         workspace={props.missingWorkspace}
+                       />
+-                    ) : null
+-                  }
++                    ) : null}
++                  </>}
+                   worktreeSetup={props.worktreeSetup}
+                   preparingWorktree={
+                     props.creationState?.kind === "preparing" &&
+@@ -1660,6 +1714,8 @@
+                   onCiteAssistantText={canCiteAssistantText ? handleCiteAssistantText : undefined}
+                   onUseArtifactTemplate={handleUseArtifactTemplate}
+                 />
++                </DraftSyncProvider>
++                </ProgressClockProvider>
+               </ColumnWidth>
+             </WorkspaceMutationIdProvider>
+           </RenderErrorBoundary>
+--- a/apps/mobile/src/features/threads/ThreadFeed.tsx
++++ b/apps/mobile/src/features/threads/ThreadFeed.tsx
+@@ -303,6 +303,10 @@
+ import { htmlRenderFrameHeight } from "@t3tools/shared/htmlRender";
+ import { htmlRenderRowHeight, ThreadHtmlRender } from "./HtmlRenderWebView";
+ import { ThreadMcpApp } from "./McpAppWebView";
++import { useSendProgress } from "../../ProgressPanel";
++import { useAppActive } from "../../lib/appState";
++import { takeVisibleCompletion } from "../../lib/completionRead";
++import type { ThreadFeedMessage } from "../../lib/threadActivity";
+ import { assetEnvironment, useAssetUrl, useRefreshAssetUrl } from "../../state/assets";
+ import { useAtomQueryRunner } from "../../state/use-atom-query-runner";
+ import { readEnvironmentScope, usePreparedConnection } from "../../state/session";
+@@ -418,6 +422,7 @@
+   readonly threadId: ThreadId;
+   /** Null while the thread's creation is queued: reading detail then caches a not-found as deleted. */
+   readonly detailRef: ScopedThreadRef | null;
++  readonly detailLive?: boolean;
+   readonly threadTitle: string;
+   readonly workspaceRoot?: string | null;
+   readonly feed: ReadonlyArray<ThreadFeedEntry>;
+@@ -1298,6 +1303,34 @@
+   );
+ }
+
++function VisibleCompletion(props: {
++  readonly thread: ScopedThreadRef;
++  readonly run: ThreadFeedLatestRun;
++  readonly message: ThreadFeedMessage;
++}) {
++  const visible = useContext(ThreadMediaVisibleContext);
++  const active = useAppActive();
++  const visit = useAtomCommand(threadEnvironment.visit, { reportFailure: false });
++  const acknowledge = useEffectEvent(() => {
++    const result = takeVisibleCompletion(props.thread, props.run, props.message);
++    if (result) void visit(result);
++  });
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- cancel transient visibility during transitions and scrolls
++  useEffect(() => {
++    if (!visible || !active) return;
++    const timer = setTimeout(() => acknowledge(), 300);
++    return () => clearTimeout(timer);
++  }, [
++    active,
++    visible,
++    props.thread.environmentId,
++    props.thread.threadId,
++    props.run.runId,
++    props.message.id,
++  ]);
++  return null;
++}
++
+ function ThreadMediaVisibility(props: {
+   readonly rowId: string;
+   readonly setRetainedRowId: Dispatch<SetStateAction<string | null>>;
+@@ -1432,16 +1465,19 @@
+     selectors: ReturnType<typeof collectMobileAssistantTextSelectors>;
+   } | null>(null);
+   if (quoteSelection !== null && quoteSelection.markdown !== liveMarkdown) setQuoteSelection(null);
++  const send = useSendProgress(props.citationSource ? { environmentId: props.environmentId, threadId: props.citationSource.threadId } : null);
+   const quoteChoices = quoteSelection?.selectors ?? [];
+   const cite = ({ selector }: (typeof quoteChoices)[number]) => {
+     if (!props.citationSource || !props.onCiteAssistantText) return;
+     setQuoteSelection(null);
+-    props.onCiteAssistantText({
+-      version: 1,
+-      environmentId: props.environmentId,
+-      ...props.citationSource,
+-      ...selector,
+-    });
++    const citation: AssistantCitation = { version: 1, environmentId: props.environmentId, ...props.citationSource, ...selector };
++    const citeHere = () => props.onCiteAssistantText?.(citation);
++    if (!send) return citeHere();
++    Dialog.alert("Use selected answer", undefined, [
++      { text: "Cite here", onPress: citeHere },
++      { text: "Send to desktop", onPress: () => void send({ _tag: "quote", text: citation.text }) },
++      { text: "Cancel", style: "cancel" },
++    ]);
+   };
+   const models = useModelMentions(props.environmentId, props.markdown);
+   const threadIcons = useThreadChipIcons(props.environmentId, liveMarkdown);
+@@ -4605,6 +4641,20 @@
+         workspaceRoot={props.workspaceRoot}
+       >
+         <ThreadMediaVisibility rowId={info.item.id} setRetainedRowId={setRetainedMediaRowId}>
++          {focused &&
++            props.detailLive &&
++            props.detailRef &&
++            props.latestRun?.status === "completed" &&
++            info.item.type === "message" &&
++            info.item.message.runId === props.latestRun.runId &&
++            terminalAssistantMessageIds.has(info.item.message.id) &&
++            !info.item.message.streaming && (
++              <VisibleCompletion
++                thread={props.detailRef}
++                run={props.latestRun}
++                message={info.item.message}
++              />
++            )}
+           {gapControls(info.item.id)}
+           {info.item.type === "message" &&
+           info.item.message.projectedItem?.item.type === "user_message" &&
+--- a/apps/mobile/src/features/threads/thread-work-log.tsx
++++ b/apps/mobile/src/features/threads/thread-work-log.tsx
+@@ -1,6 +1,7 @@
+-import { activityDuration, activityStartedAt } from "@t3tools/client-runtime/work-log/turn-activity";
++import { activityDuration, activityStartedAt, formatActivityDuration } from "@t3tools/client-runtime/work-log/turn-activity";
++import { useContext } from "react";
++import { ProgressClock } from "../../ProgressClock";
+ import { toServerClock } from "@t3tools/client-runtime/clock";
+-import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
+ import { useVisibleSecondClock } from "./use-visible-second-clock";
+ import { useUniwindTheme } from "../../lib/useUniwindTheme";
+ import { ProviderIcon } from "../../components/ProviderIcon";
+@@ -1798,13 +1799,11 @@
+ }
+ 
+ function ActivityTimer({ environmentId, startedAt }: { environmentId: EnvironmentId; startedAt: string }) {
+-  const gt = useGT();
+-  const messages = useMessages();
+   const now = toServerClock(environmentId, useVisibleSecondClock(true));
+   const elapsed = Math.max(0, now - Date.parse(startedAt));
+   return (
+-    <Text className="pr-1 font-t3-medium text-2xs tabular-nums text-primary-text">
+-      {elapsed >= 1000 ? formatDuration(elapsed, messages) : gt`${{ seconds: 0 }}s`}
++    <Text className="pr-1 text-2xs tabular-nums text-foreground-muted">
++      {formatActivityDuration(elapsed)}
+     </Text>
+   );
+ }
+@@ -1819,6 +1818,7 @@
+   readonly providerStartingDriver?: string | undefined;
+ }) {
+   const gt = useGT();
++  const clock = useContext(ProgressClock);
+   const label = props.providerStartingLabel ?? props.label ?? gt`Working…`;
+   const driver = props.providerStartingDriver;
+   return (
+@@ -1842,6 +1842,11 @@
+         label={label}
+         showIcon
+       />
++      {clock && !props.providerStartingLabel && !props.label ? (
++        <View className="pr-[17px]">
++          <ActivityTimer {...clock} />
++        </View>
++      ) : null}
+     </View>
+   );
+ }
+--- a/apps/mobile/src/features/threads/thread-list-v2-items.tsx
++++ b/apps/mobile/src/features/threads/thread-list-v2-items.tsx
+@@ -357,7 +357,7 @@
+   },
+ ];
+ 
+-function ThreadListV2Section(props: {
++export function ThreadListV2Section(props: {
+   readonly label: string;
+   readonly pane?: "screen" | "sidebar";
+   readonly tone?: "default" | "snoozed";
+@@ -903,6 +903,7 @@
+   readonly environmentLabel: string | null;
+   readonly environmentMachine?: EnvironmentMachineKind;
+   readonly rowLayout: SidebarRowLayout;
++  readonly catchUpPreview?: ReactNode;
+   readonly pane?: "screen" | "sidebar";
+   readonly showTrailingDivider?: boolean;
+   readonly selected?: boolean;
+@@ -1813,8 +1814,29 @@
+       </RowPressable>
+     );
+ 
++  // Keep preview controls outside the accessible row and its long-press menu.
++  const preview = props.catchUpPreview ? (
++    <View
++      pointerEvents="box-none"
++      className={cn(
++        THREAD_LIST_V2_ROW_CONTENT_CLASS_NAME,
++        // Share the row's bottom padding, even while the preview resolves to null.
++        "-mt-2.5 min-h-2.5 py-0",
++        sidebarPane && "px-3",
++      )}
++      style={{ marginLeft: threadRowTitleLayout(rowLayout, rowItemContent).titleTextInset }}
++    >
++      {props.catchUpPreview}
++    </View>
++  ) : null;
++
+   if (!canSwipe)
+-    return <View style={rowAppearance.swipeContainerStyle}>{rowContent(() => {})}</View>;
++    return (
++      <View style={rowAppearance.swipeContainerStyle}>
++        {rowContent(() => {})}
++        {preview}
++      </View>
++    );
+ 
+   return (
+     <View collapsable={false}>
+@@ -1841,18 +1863,21 @@
+         threadTitle={thread.title}
+       >
+         {(close) => (
+-          <Menu
+-            accessibilityLabel={rowAccessibilityLabel}
+-            actions={
+-              triageOnly
+-                ? menuActions.filter((action) => TRIAGE_MENU_ACTION_IDS.has(action.id ?? ""))
+-                : menuActions
+-            }
+-            onPressAction={handleMenuAction}
+-            shouldOpenOnLongPress
+-          >
+-            {rowContent(close)}
+-          </Menu>
++          <>
++            <Menu
++              accessibilityLabel={rowAccessibilityLabel}
++              actions={
++                triageOnly
++                  ? menuActions.filter((action) => TRIAGE_MENU_ACTION_IDS.has(action.id ?? ""))
++                  : menuActions
++              }
++              onPressAction={handleMenuAction}
++              shouldOpenOnLongPress
++            >
++              {rowContent(close)}
++            </Menu>
++            {preview}
++          </>
+         )}
+       </ThreadSwipeable>
+     </View>
+@@ -2115,6 +2140,23 @@
+   token.id === "projectName" ||
+   ((token.id === "branch" || token.id === "environment") && token.form !== "compact");
+ 
++function threadRowTitleLayout(layout: SidebarRowLayout, content: ThreadRowItemContent) {
++  const titleLine =
++    (["top", "middle", "bottom"] as const).find((line) =>
++      layout[line].some((token) => token.id === "title"),
++    ) ?? "top";
++  // Lines under the title start where the title text does.
++  const titleTextInset = layout[titleLine]
++    .slice(
++      0,
++      layout[titleLine].findIndex((token) => token.id === "title"),
++    )
++    .some((token) => token.id === "projectIcon" && content.project)
++    ? content.metrics.projectIconSize + 8
++    : 0;
++  return { titleLine, titleTextInset };
++}
++
+ /** The lines of a thread card, laid out as `layout` says. */
+ export function ThreadRowLines(props: {
+   readonly content: ThreadRowItemContent;
+@@ -2137,10 +2179,7 @@
+     nodes.set(token, node);
+     return node;
+   };
+-  const titleLine =
+-    (["top", "middle", "bottom"] as const).find((line) =>
+-      layout[line].some((token) => token.id === "title"),
+-    ) ?? "top";
++  const { titleLine, titleTextInset } = threadRowTitleLayout(layout, content);
+   // A failed run's error takes the line under the title, as it always has, even when that line
+   // would fold. It replaces the line's text items and keeps its badges.
+   const errorLine = props.error ? (titleLine === "bottom" ? "middle" : "bottom") : null;
+@@ -2163,15 +2202,6 @@
+     layout[line].some((token) => token.id === "time"),
+   );
+   const trailing = slotTime ? itemNode(slotTime) : timeShown ? null : status;
+-  // Lines under the title start where the title text does.
+-  const titleTextInset = layout[titleLine]
+-    .slice(
+-      0,
+-      layout[titleLine].findIndex((token) => token.id === "title"),
+-    )
+-    .some((token) => token.id === "projectIcon" && content.project)
+-    ? metrics.projectIconSize + 8
+-    : 0;
+   const renderItems = (tokens: ReadonlyArray<SidebarRowToken>) =>
+     tokens.map((token) => {
+       const node = itemNode(token);
+--- a/apps/mobile/src/features/files/ThreadFilesRouteScreen.test.tsx
++++ b/apps/mobile/src/features/files/ThreadFilesRouteScreen.test.tsx
+@@ -8,6 +8,7 @@
+   stub: () => null,
+ }));
+ 
++vi.mock("../../ProgressPanel", () => ({ useSendProgress: () => null }));
+ vi.mock("react-native", () => ({
+   Platform: { OS: "ios" },
+   View: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+--- a/apps/mobile/src/lib/filePreview.test.ts
++++ b/apps/mobile/src/lib/filePreview.test.ts
+@@ -65,6 +65,7 @@
+   navigate: vi.fn(),
+   query: vi.fn(),
+ }));
++vi.mock("../ProgressPanel", () => ({ useSendProgress: () => null }));
+ vi.mock("expo-audio", () => ({
+   AudioModule: { setAudioSessionOwner: audio.setSessionOwner },
+   useAudioPlayer: () => audio.player,
+--- a/apps/mobile/src/features/threads/ThreadMarkdownImage.test.tsx
++++ b/apps/mobile/src/features/threads/ThreadMarkdownImage.test.tsx
+@@ -21,7 +21,7 @@
+     <div data-style={JSON.stringify(style)}>{children}</div>
+   );
+   return {
+-    Platform: { OS: "ios" },
++    Platform: { OS: process.env.T3_MOBILE_TEST_PLATFORM === "android" ? "android" : "ios" },
+     Pressable: (props: HandlerProps & { children?: ReactNode; style?: unknown }) => {
+       harness.pressable = props;
+       return <View style={props.style}>{props.children}</View>;
+@@ -68,6 +68,7 @@
+       })[0],
+   };
+ });
++vi.mock("expo", () => ({ requireOptionalNativeModule: () => null }));
+ vi.mock("expo-image", () => ({
+   Image: (props: {
+     onError: () => void;
+@@ -395,7 +396,23 @@
+   </MarkdownImageAvailableWidthContext>
+ );
+ 
+-it("does not open the preview when a touch on the inline image pinches or pans it", async () => {
++const android = process.env.T3_MOBILE_TEST_PLATFORM === "android";
++
++it.runIf(android)("opens the image preview directly on Android without iOS gestures", async () => {
++  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
++  const root = createRoot(document.createElement("div"));
++  const open = vi.fn();
++  try {
++    await act(async () => root.render(markdownImage("hero", open)));
++    expect(harness.gestures.pinch).toBeUndefined();
++    await act(async () => harness.pressable.onPress?.({ nativeEvent: { identifier: 1 } }));
++    expect(open).toHaveBeenCalledOnce();
++  } finally {
++    await act(async () => root.unmount());
++  }
++});
++
++it.skipIf(android)("does not open the preview when a touch on the inline image pinches or pans it", async () => {
+   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+   const root = createRoot(document.createElement("div"));
+   const onPressPreview = vi.fn();
+@@ -432,7 +449,7 @@
+   }
+ });
+ 
+-it("zooms the inline image around the pinch and keeps it until the source or frame changes", async () => {
++it.skipIf(android)("zooms the inline image around the pinch and keeps it until the source or frame changes", async () => {
+   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+   const root = createRoot(document.createElement("div"));
+   const touchPan = () => {
+--- a/apps/mobile/src/features/keyboard/CommandPalette.tsx
++++ b/apps/mobile/src/features/keyboard/CommandPalette.tsx
+@@ -59,6 +59,7 @@
+ import { useCanMoveThreadWorkspace } from "../threads/useThreadWorkspace";
+ import { threadCanStartHandoff } from "@t3tools/client-runtime/state/peerLinks";
+ import { threadRuntimeCanArchive } from "@t3tools/client-runtime/state/models";
++import { rememberCompletionOpen } from "../../lib/completionRead";
+ import { threadEnvironment } from "../../state/threads";
+ import { useAtomCommand } from "../../state/use-atom-command";
+ import { serverEnvironment } from "../../state/server";
+@@ -590,7 +591,7 @@
+   }, [activeThread, items, messageMatchKeys, now, query]);
+   const runResult = (item: CommandPaletteResult) => {
+     const thread =
+-      item.kind === "thread" && query.trim() && !query.startsWith(">")
++      item.kind === "thread" && !item.secondary
+         ? threads.find(
+             (candidate) => scopedThreadKey(candidate.environmentId, candidate.id) === item.key,
+           )
+@@ -600,8 +601,10 @@
+     if (messageId) requestThreadMessageJump(item.key, messageId);
+     // A pick sends its open with the query, always, so the server records it;
+     // the thread screen then skips its own open. The open thread is no pick.
+-    if (thread && !item.secondary) claimThreadOpen(thread.environmentId, thread.id, Date.now());
+-    if (thread && thread.lastVisitedAt !== undefined && !item.secondary) {
++    if (thread) rememberCompletionOpen(thread);
++    const picked = query.trim() && !query.startsWith(">");
++    if (thread && picked) claimThreadOpen(thread.environmentId, thread.id, Date.now());
++    if (thread && picked && thread.lastVisitedAt !== undefined) {
+       void visitThread({
+         environmentId: thread.environmentId,
+         input: {
+--- a/apps/mobile/src/features/threads/ThreadSideChatsRow.tsx
++++ b/apps/mobile/src/features/threads/ThreadSideChatsRow.tsx
+@@ -6,6 +6,7 @@
+ import { SymbolView } from "../../components/ui/AppSymbol";
+ import { Menu } from "../../components/ui/Menu";
+ import { cn } from "../../lib/cn";
++import { rememberCompletionOpen } from "../../lib/completionRead";
+ import { useSideChats } from "../../state/entities";
+ import { useThreadListActions } from "../home/useThreadListActions";
+ import { useOpenLinkedThread } from "./useOpenLinkedThread";
+@@ -47,6 +48,15 @@
+                 : sideChat.hasPendingUserInput || sideChat.pendingSubagentRequest
+                   ? "input"
+                   : null;
++            const status = sideChat.latestRun?.status;
++            const result =
++              needs === null && sideChat.latestRun?.completedAt
++                ? status === "completed"
++                  ? gt`Done`
++                  : status === "failed"
++                    ? gt`Failed`
++                    : null
++                : null;
+             return (
+               <Menu
+                 key={sideChat.id}
+@@ -68,7 +78,9 @@
+                   accessibilityRole="button"
+                   accessibilityLabel={
+                     needs === null
+-                      ? gt`Open side chat ${{ title: sideChat.title }}`
++                      ? result
++                        ? gt`Open side chat ${{ title: sideChat.title }}, ${{ result }}`
++                        : gt`Open side chat ${{ title: sideChat.title }}`
+                       : needs === "approval"
+                         ? gt`Open side chat ${{ title: sideChat.title }}, needs approval`
+                         : gt`Open side chat ${{ title: sideChat.title }}, needs input`
+@@ -78,9 +90,11 @@
+                   onAccessibilityAction={(event) => {
+                     if (event.nativeEvent.actionName === "delete") confirmDeleteThread(sideChat);
+                   }}
+-                  onPress={() =>
+-                    openLinkedThread({ environmentId: props.environmentId, threadId: sideChat.id })
+-                  }
++                  onPress={() => {
++                    const target = { environmentId: props.environmentId, threadId: sideChat.id };
++                    rememberCompletionOpen(sideChat);
++                    openLinkedThread(target);
++                  }}
+                 >
+                   {needs === null ? null : (
+                     <View
+@@ -95,6 +109,17 @@
+                   <Text className="shrink text-xs text-foreground" numberOfLines={1}>
+                     {sideChat.title}
+                   </Text>
++                  {result ? (
++                    <Text
++                      className={
++                        status === "failed"
++                          ? "text-xs text-danger-foreground"
++                          : "text-xs text-adaptive-emerald-700-300"
++                      }
++                    >
++                      {result}
++                    </Text>
++                  ) : null}
+                 </Pressable>
+               </Menu>
+             );
+--- a/apps/mobile/modules/t3-agent-notifications/android/src/main/java/expo/modules/t3agentnotifications/AgentActivityPresentation.kt
++++ b/apps/mobile/modules/t3-agent-notifications/android/src/main/java/expo/modules/t3agentnotifications/AgentActivityPresentation.kt
+@@ -95,6 +95,7 @@
+   private val attentionCount = data["activity_attention_count"]?.toIntOrNull()?.coerceAtLeast(0)
+     ?: rows.count { ActivityPhase.forStatus(it.status)?.needsUser == true }
+   private val failedCount = rows.count { it.status == ActivityPhase.FAILED.status }
++  private val doneCount = rows.count { it.status == ActivityPhase.COMPLETED.status }
+   val threadCount =
+     activeCount + rows.count { ActivityPhase.forStatus(it.status)?.finished == true }
+   private val singleProject = rows.map { it.project }.distinct().size == 1
+@@ -109,6 +110,7 @@
+     attentionCount == 1 -> "1 needs you"
+     attentionCount > 1 -> "$attentionCount need you"
+     activeCount > 0 && failedCount > 0 -> "$failedCount failed"
++    activeCount > 0 && doneCount > 0 -> "$activeCount working · $doneCount done"
+     activeCount > 0 -> "$activeCount working"
+     failedCount > 0 -> "Finished, $failedCount failed"
+     else -> "All finished"
+--- a/apps/mobile/modules/t3-agent-notifications/android/src/main/java/expo/modules/t3agentnotifications/AgentNotifications.kt
++++ b/apps/mobile/modules/t3-agent-notifications/android/src/main/java/expo/modules/t3agentnotifications/AgentNotifications.kt
+@@ -120,6 +120,29 @@
+   }
+
+   @Synchronized
++  fun workingVersion(context: Context, deviceId: String, userId: String): String? {
++    val prefs = context.getSharedPreferences(STORE, Context.MODE_PRIVATE)
++    if (!prefs.getBoolean("enabled", false) || !prefs.getBoolean("ongoing", false) ||
++      !prefs.getBoolean("lastActive", false) || prefs.getBoolean("dismissed", false) ||
++      prefs.getString("deviceId", null) != deviceId || prefs.getString("userId", null) != userId
++    ) return null
++    return prefs.getLong("lastUpdate", 0).toString()
++  }
++
++  @Synchronized
++  fun reconcileWorking(
++    context: Context, deviceId: String, userId: String, version: String, data: Map<String, String>
++  ) {
++    // The account, dismissal or a newer FCM delivery can change during the read.
++    if (workingVersion(context, deviceId, userId) != version) return
++    if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return
++    if (data.isNotEmpty() && data["activity_expires_at"]?.toLongOrNull() == null) return
++    val prefs = context.getSharedPreferences(STORE, Context.MODE_PRIVATE)
++    // A snapshot has no FCM send time. Never advance the push watermark with the phone clock.
++    updateActivity(context, prefs, data, version.toLong(), false)
++  }
++
++  @Synchronized
+   fun receive(context: Context, data: Map<String, String>) {
+     val prefs = context.getSharedPreferences(STORE, Context.MODE_PRIVATE)
+     val updatedAt = data["updated_at"]?.toLongOrNull() ?: return
+@@ -133,7 +156,12 @@
+     if (registered && fresh && NotificationManagerCompat.from(context).areNotificationsEnabled()) {
+       channels(context)
+       val scheme = prefs.getString("scheme", "t3code") ?: "t3code"
+-      val alerted = showAlert(context, prefs, scheme, data)
++      // Alert posting and activity updates use independent notification channels.
++      val alerted = try {
++        showAlert(context, prefs, scheme, data)
++      } catch (_: RuntimeException) {
++        false
++      }
+       updateActivity(context, prefs, data, updatedAt, alerted)
+     }
+   }
+--- a/apps/mobile/modules/t3-agent-notifications/android/src/main/java/expo/modules/t3agentnotifications/T3AgentNotificationsModule.kt
++++ b/apps/mobile/modules/t3-agent-notifications/android/src/main/java/expo/modules/t3agentnotifications/T3AgentNotificationsModule.kt
+@@ -19,6 +19,17 @@
+       ->
+       appContext.reactContext?.let {
+         AgentNotifications.configure(it, deviceId, userId, scheme, ongoingEnabled)
++      }
++    }
++
++    Function("workingVersion") { deviceId: String, userId: String ->
++      appContext.reactContext?.let { AgentNotifications.workingVersion(it, deviceId, userId) }
++    }
++
++    Function("reconcileWorking") {
++        deviceId: String, userId: String, version: String, data: Map<String, String> ->
++      appContext.reactContext?.let {
++        AgentNotifications.reconcileWorking(it, deviceId, userId, version, data)
+       }
+     }
+
+--- a/apps/mobile/modules/t3-agent-notifications/android/src/test/java/expo/modules/t3agentnotifications/AgentNotificationsTest.kt
++++ b/apps/mobile/modules/t3-agent-notifications/android/src/test/java/expo/modules/t3agentnotifications/AgentNotificationsTest.kt
+@@ -471,7 +471,7 @@
+     AgentNotifications.receive(context, data)
+     val card = manager.activeNotifications.single().notification
+     assertEquals("2 live", card.extras.getString(NotificationCompat.EXTRA_SHORT_CRITICAL_TEXT))
+-    assertEquals("2 working", card.extras.getCharSequence(Notification.EXTRA_TITLE).toString())
++    assertEquals("2 working · 1 done", card.extras.getCharSequence(Notification.EXTRA_TITLE).toString())
+     assertEquals("Project · 2 active", card.extras.getString(Notification.EXTRA_SUB_TEXT))
+     assertEquals(
+       "Working Build feature\nDone Write tests",
+@@ -758,6 +758,46 @@
+   )
+
+   @Test
++  fun missedCompletionRepairsTheCardWithoutRingingOrOverwritingANewerPush() {
++    val now = System.currentTimeMillis()
++    val running = (update("start", true) - "alert_id") + ("updated_at" to now.toString())
++    val done = finished("completion", now + 900000) - "alert_id"
++    AgentNotifications.receive(context, running)
++    val version = AgentNotifications.workingVersion(context, "device", "user")!!
++    assertEquals(null, AgentNotifications.workingVersion(context, "device", "other"))
++    AgentNotifications.receive(context, running + ("updated_at" to (now + 100).toString()))
++    AgentNotifications.reconcileWorking(context, "device", "user", version, done)
++    val newer = AgentNotifications.workingVersion(context, "device", "user")!!
++    assertEquals((now + 100).toString(), newer)
++    val mixed = running + mapOf(
++      "activity_line_0" to "Working\tParent\tProject",
++      "activity_line_1" to "Done\tSide chat\tProject",
++      "activity_expires_at" to (now + 7200000).toString(),
++    )
++    AgentNotifications.reconcileWorking(context, "device", "user", newer, mixed)
++    val summary = manager.activeNotifications.single().notification
++    assertEquals("1 working · 1 done", summary.extras.getCharSequence(Notification.EXTRA_TITLE).toString())
++    AgentNotifications.reconcileWorking(context, "device", "user", newer, done)
++    assertEquals(null, AgentNotifications.workingVersion(context, "device", "user"))
++    val card = manager.activeNotifications.single()
++    assertEquals("t3-agent-activity", card.tag)
++    assertTrue(card.notification.extras.getCharSequence(Notification.EXTRA_TEXT).toString().contains("Done"))
++  }
++
++  @Test
++  fun emptySnapshotClearsOnlyTheCurrentWorkingCard() {
++    AgentNotifications.receive(context, update("start", true) - "alert_id")
++    val version = AgentNotifications.workingVersion(context, "device", "user")!!
++    AgentNotifications.reconcileWorking(context, "device", "other", version, emptyMap())
++    assertEquals(1, manager.activeNotifications.size)
++    AgentNotifications.reconcileWorking(context, "device", "user", version, emptyMap())
++    assertTrue(manager.activeNotifications.isEmpty())
++    AgentNotifications.receive(context, update("next", true) - "alert_id")
++    AgentNotifications.dismiss(context)
++    assertEquals(null, AgentNotifications.workingVersion(context, "device", "user"))
++  }
++
++  @Test
+   fun backgroundCompletionAlertsAndClearsOngoingActivity() {
+     lifecycle.currentState = Lifecycle.State.RESUMED
+     AgentNotifications.receive(context, update("running", true))
+--- a/apps/mobile/src/features/agent-awareness/androidNotifications.ts
++++ b/apps/mobile/src/features/agent-awareness/androidNotifications.ts
+@@ -5,6 +5,13 @@
+ interface AndroidAgentNotifications {
+   configure(deviceId: string, userId: string, scheme: string, ongoingEnabled: boolean): void;
+   clear(): void;
++  workingVersion?(deviceId: string, userId: string): string | null;
++  reconcileWorking?(
++    deviceId: string,
++    userId: string,
++    version: string,
++    data: Record<string, string>,
++  ): void;
+   setThreadOnScreen?(path: string | null): void;
+   openLiveUpdateSettings?(): boolean;
+   showShowcaseActivity?(scheme: string, data: Record<string, string>): void;
+@@ -38,6 +45,19 @@
+   return true;
+ }
+
++export function androidWorkingVersion(deviceId: string, userId: string) {
++  return native?.workingVersion?.(deviceId, userId) ?? null;
++}
++
++export function reconcileAndroidWorking(
++  deviceId: string,
++  userId: string,
++  version: string,
++  data: Record<string, string>,
++) {
++  native?.reconcileWorking?.(deviceId, userId, version, data);
++}
++
+ export function clearAndroidAgentNotifications(): void {
+   native?.clear?.();
+ }
+--- a/apps/mobile/src/features/agent-awareness/remoteRegistration.test.ts
++++ b/apps/mobile/src/features/agent-awareness/remoteRegistration.test.ts
+@@ -52,11 +52,17 @@
+ } from "./remoteRegistration";
+ import * as Notifications from "expo-notifications";
+ import { Platform } from "react-native";
+-import { configureAndroidAgentNotifications } from "./androidNotifications";
++import {
++  androidWorkingVersion,
++  reconcileAndroidWorking,
++  configureAndroidAgentNotifications,
++} from "./androidNotifications";
+ import { firebaseFailure, notificationDiagnostics } from "./notificationDiagnostics";
+
+ vi.mock("./androidNotifications", () => ({
+   supportsAndroidAgentNotifications: vi.fn(() => true),
++  androidWorkingVersion: vi.fn(() => null),
++  reconcileAndroidWorking: vi.fn(),
+   configureAndroidAgentNotifications: vi.fn(),
+   clearAndroidAgentNotifications: vi.fn(),
+ }));
+@@ -794,7 +800,7 @@
+     },
+   );
+
+-  const stubAndroidDeviceRelay = () => {
++  const stubAndroidDeviceRelay = (snapshot?: () => Response) => {
+     vi.spyOn(Platform, "OS", "get").mockReturnValue("android");
+     vi.spyOn(Platform, "Version", "get").mockReturnValue(36);
+     const registrations: Array<{
+@@ -814,11 +820,101 @@
+       if (request.url.endsWith("/v1/mobile/devices")) {
+         registrations.push(await request.json());
+       }
++      if (snapshot && request.url.endsWith("/v1/mobile/agent-activity")) return snapshot();
+       return Response.json({ ok: true });
+     });
+     Constants.expoConfig!.extra = { relay: { url: "https://relay.example.test" } };
+     return registrations;
+   };
++
++  it.effect("repairs a missed Android finish on foreground even during replay cooldown", () => {
++    const updatedAt = new Date().toISOString();
++    const row = {
++      environmentId: "env",
++      threadId: "thread",
++      projectTitle: "Project",
++      threadTitle: "Test",
++      modelTitle: "Model",
++      phase: "completed",
++      status: "Done",
++      updatedAt,
++      deepLink: "/threads/env/thread",
++    };
++    const snapshot = vi.fn(() =>
++      Response.json({
++        aggregate: {
++          title: "T3 Code",
++          subtitle: "Done",
++          activeCount: 0,
++          activities: [row],
++          updatedAt,
++        },
++      }),
++    );
++    vi.mocked(reconcileAndroidWorking).mockClear();
++    stubAndroidDeviceRelay(snapshot);
++    vi.mocked(loadPreferences).mockResolvedValue({ liveActivitiesEnabled: true });
++    vi.mocked(Notifications.getDevicePushTokenAsync).mockResolvedValue({
++      type: "android",
++      data: "fcm-token",
++    });
++    setAgentAwarenessRelayTokenProvider(() => Promise.resolve("clerk-token-user-a"), "user-a");
++    return Effect.gen(function* () {
++      yield* runBackgroundOperations();
++      expect(snapshot).not.toHaveBeenCalled();
++      vi.mocked(androidWorkingVersion).mockReturnValueOnce("123");
++      appStateMock.listeners[0]!("active");
++      yield* runBackgroundOperations();
++      expect(reconcileAndroidWorking).toHaveBeenCalledWith("device-1", "user-a", "123", {
++        active: "false",
++        activity_active_count: "0",
++        activity_phase: "completed",
++        activity_path: row.deepLink,
++        activity_line_0: "Done\tTest\tProject",
++        activity_expires_at: String(Date.parse(updatedAt) + 900000),
++      });
++      const foreground = Effect.gen(function* () {
++        vi.mocked(androidWorkingVersion).mockReturnValueOnce("456");
++        appStateMock.listeners[0]!("active");
++        yield* runBackgroundOperations();
++      });
++      const running = {
++        ...row,
++        threadId: "parent",
++        phase: "running",
++        status: "Working",
++        threadTitle: "Parent",
++        deepLink: "/threads/env/parent",
++      };
++      const active = { title: "T3", subtitle: "Working", activeCount: 1, updatedAt };
++      snapshot.mockImplementationOnce(() =>
++        Response.json({ aggregate: { ...active, activities: [running] } }),
++      );
++      yield* foreground;
++      snapshot.mockImplementationOnce(() => Response.json({ invalid: true }));
++      yield* foreground;
++      expect(reconcileAndroidWorking).toHaveBeenCalledTimes(1);
++      snapshot.mockImplementationOnce(() =>
++        Response.json({ aggregate: { ...active, activities: [running, row] } }),
++      );
++      yield* foreground;
++      expect(reconcileAndroidWorking).toHaveBeenLastCalledWith("device-1", "user-a", "456", {
++        active: "true",
++        activity_active_count: "1",
++        activity_phase: "running",
++        activity_path: running.deepLink,
++        activity_line_0: "Working\tParent\tProject",
++        activity_line_1: "Done\tTest\tProject",
++        activity_expires_at: String(Date.parse(updatedAt) + 7200000),
++      });
++      snapshot.mockImplementationOnce(() => Response.json({ aggregate: null }));
++      yield* foreground;
++      expect(reconcileAndroidWorking).toHaveBeenLastCalledWith("device-1", "user-a", "456", {});
++    }).pipe(
++      Effect.provideService(FetchHttpClient.Fetch, globalThis.fetch),
++      Effect.provide(layerRelayTest),
++    );
++  });
+
+   it.effect("does not report notifications ready when its push token lookup fails", () => {
+     const registrations = stubAndroidDeviceRelay();
+@@ -943,7 +1039,10 @@
+         yield* runBackgroundOperations();
+         expect(registrations.at(-1)).toMatchObject({
+           pushToken: "fcm-token",
+-          preferences: { notificationsEnabled: false, liveActivitiesEnabled: true },
++          preferences: {
++            notificationsEnabled: channelState === "unavailable",
++            liveActivitiesEnabled: true,
++          },
+         });
+         expect(getAgentAwarenessRegistrationStatus()).toBe("registered");
+
+@@ -952,7 +1051,10 @@
+         yield* runBackgroundOperations();
+         expect(registrations.at(-1)).toMatchObject({
+           pushToken: "rotated-fcm-token",
+-          preferences: { notificationsEnabled: false, liveActivitiesEnabled: true },
++          preferences: {
++            notificationsEnabled: channelState === "unavailable",
++            liveActivitiesEnabled: true,
++          },
+         });
+
+         vi.mocked(Notifications.getNotificationChannelAsync).mockResolvedValue(null);
+--- a/apps/mobile/src/features/agent-awareness/remoteRegistration.ts
++++ b/apps/mobile/src/features/agent-awareness/remoteRegistration.ts
+@@ -1,5 +1,7 @@
+ import { type LiveActivity } from "expo-widgets";
+ import {
++  androidWorkingVersion,
++  reconcileAndroidWorking,
+   configureAndroidAgentNotifications,
+   clearAndroidAgentNotifications,
+ } from "./androidNotifications";
+@@ -373,7 +375,8 @@
+               }),
+           }).pipe(
+             Effect.map((channel) => channel?.importance !== Notifications.AndroidImportance.NONE),
+-            Effect.orElseSucceed(() => false),
++            // A failed lookup is not an opt-out. Android still enforces a blocked channel locally.
++            Effect.orElseSucceed(() => true),
+           )
+         : true);
+     if (generation !== deviceRegistrationGeneration) return null;
+@@ -657,6 +660,61 @@
+     }),
+   ),
+ );
++
++// Read directly on foreground when the phone still shows work. A device
++// registration may be cached and its silent replay also travels over FCM.
++const repairAndroidWorking = Effect.fn("remoteRegistration.repairAndroidWorking")(function* (
++  deviceId: string,
++  userId: string,
++  generation: number,
++  version: string,
++) {
++  const snapshot = yield* readAgentActivitySnapshot();
++  if (
++    !snapshot ||
++    generation !== deviceRegistrationGeneration ||
++    userId !== relayTokenProviderIdentity
++  )
++    return;
++  const aggregate = snapshot.aggregate;
++  if (!aggregate) {
++    reconcileAndroidWorking(deviceId, userId, version, {});
++    return;
++  }
++  const rows = aggregate.activities;
++  const hero = rows[0];
++  const terminal = rows.filter((row) => row.phase === "completed" || row.phase === "failed");
++  if (!hero || !terminal.length || (aggregate.activeCount === 0 && terminal.length !== rows.length))
++    return;
++  // Match the relay's absolute card expiry, including when a side chat finishes
++  // before its parent. A foreground read must never extend a task's lifetime.
++  const expires = Math.max(
++    ...rows.map((row) => {
++      const minutes =
++        row.phase === "completed" || row.phase === "failed"
++          ? 15
++          : row.phase === "starting" || row.phase === "running"
++            ? 120
++            : 1440;
++      return Date.parse(row.updatedAt) + minutes * 60_000;
++    }),
++  );
++  if (!Number.isFinite(expires)) return;
++  const clean = (text: string) => text.replace(/\s+/g, " ").trim();
++  reconcileAndroidWorking(deviceId, userId, version, {
++    active: String(aggregate.activeCount > 0),
++    activity_active_count: String(aggregate.activeCount),
++    activity_phase: hero.phase,
++    activity_path: hero.deepLink,
++    activity_expires_at: String(expires),
++    ...Object.fromEntries(
++      rows.map((row, index) => [
++        `activity_line_${index}`,
++        [row.status, clean(row.threadTitle), clean(row.projectTitle)].join("\t"),
++      ]),
++    ),
++  });
++});
+
+ const registerLiveActivityWithRelay = Effect.fn("remoteRegistration.registerLiveActivityWithRelay")(
+   function* (
+@@ -817,6 +875,14 @@
+       relayTokenProviderIdentity,
+       preferences.liveActivitiesEnabled !== false,
+     );
++    if (Platform.OS === "android" && preferences.liveActivitiesEnabled !== false) {
++      const version = androidWorkingVersion(deviceId, relayTokenProviderIdentity);
++      if (version)
++        runRegistrationInBackground(
++          repairAndroidWorking(deviceId, relayTokenProviderIdentity, expectedGeneration, version),
++          "Android activity reconciliation failed",
++        );
++    }
+   }
+   const androidPush = Platform.OS === "android" && supportsAgentAwarenessPush();
+   const pushTokenRegistration = yield* nativePushTokenRegistration(
+--- a/apps/mobile/src/features/threads/ThreadRouteScreen.tsx
++++ b/apps/mobile/src/features/threads/ThreadRouteScreen.tsx
+@@ -1394,6 +1394,9 @@
+         activePendingUserInputAnswers={requests.activePendingUserInputAnswers}
+         respondingUserInputId={requests.respondingUserInputId}
+         connectionStateLabel={routeConnectionState}
++        detailLive={
++          selectedThreadDetailState.status === "live" && !composer.selectedThreadDetailBehindShell
++        }
+         historyControls={historyControls}
+         activeThreadBusy={composer.activeThreadBusy}
+         canStopThread={stopTarget !== null}
+--- a/apps/mobile/src/lib/threadActivity.test.ts
++++ b/apps/mobile/src/lib/threadActivity.test.ts
+@@ -1,4 +1,5 @@
+ import {
++  EnvironmentId,
+   MessageId,
+   RuntimeRequestId,
+   NodeId,
+@@ -23,6 +24,8 @@
+ import { summarizeToolGroup } from "@t3tools/client-runtime/work-log/presentation";
+ import * as DateTime from "effect/DateTime";
+ import { describe, expect, it } from "vite-plus/test";
++import { rememberCompletionOpen, takeVisibleCompletion } from "./completionRead";
++import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+
+ import {
+   buildThreadFeed,
+@@ -547,6 +550,69 @@
+   const read = (id: string, path = id + ".png"): OrchestrationV2TurnItem => ({
+     ...base(id, start, 1), type: "dynamic_tool", toolName: "read", input: { path }, viewedImagePath: path,
+   });
++  it("only consumes an explicit open for the matching final reply, once", () => {
++    const environmentId = EnvironmentId.make("env");
++    const ref = { environmentId, threadId };
++    const thread = {
++      environmentId,
++      id: threadId,
++      latestRun: ended,
++      connectionPhase: "connected",
++      lastVisitedAt: null,
++    } as EnvironmentThreadShell;
++    const entry = buildThreadFeed([projected({ ...assistantMessage(), text: "OK" }, 0)])[0];
++    if (entry?.type !== "message") throw new Error("Missing assistant reply");
++    const reply = entry.message;
++    expect(takeVisibleCompletion(ref, ended, reply)).toBeNull();
++    rememberCompletionOpen(thread, 0);
++    expect(takeVisibleCompletion(ref, ended, reply, 31_000)).toBeNull();
++    rememberCompletionOpen(thread);
++    expect(takeVisibleCompletion(ref, running, reply)).toBeNull();
++    expect(takeVisibleCompletion(ref, ended, { ...reply, streaming: true })).toBeNull();
++    expect(
++      takeVisibleCompletion(ref, ended, {
++        ...reply,
++        projectedItem: projected(
++          {
++            ...assistantMessage(),
++            phase: "commentary",
++          },
++          0,
++        ),
++      }),
++    ).toBeNull();
++    expect(takeVisibleCompletion(ref, { ...ended, runId: RunId.make("next") }, reply)).toBeNull();
++    expect(
++      takeVisibleCompletion({ ...ref, threadId: ThreadId.make("other") }, ended, reply),
++    ).toBeNull();
++    expect(takeVisibleCompletion(ref, ended, reply)?.input.acknowledgedRunId).toBe(runId);
++    expect(takeVisibleCompletion(ref, ended, reply)).toBeNull();
++  });
++
++  it("retains the unphased OK reply when reopening a side chat after completion", () => {
++    const cache = createThreadFeedCache();
++    const user = projected({ ...userMessage(), ordinal: 1000001 }, 0);
++    const answer = projected({ ...assistantMessage(), text: "OK", ordinal: 1000002 }, 1);
++    const first = buildThreadFeed([user], { cache });
++    deriveThreadFeedPresentation(first, running, new Set(), new Set(), start, false, cache);
++    const replayed = buildThreadFeed([user, answer], { cache });
++    for (const toolCallVisibility of ["showAll", "zen", "hideSuccessful", "hideAll"] as const) {
++      const rows = deriveThreadFeedPresentation(
++        replayed,
++        ended,
++        new Set(),
++        new Set(),
++        null,
++        false,
++        cache,
++        { toolCallVisibility, revealedMessageId: null },
++      );
++      expect(
++        rows.filter((entry) => entry.type === "message").map((row) => row.message.text),
++      ).toEqual(["Run checks", "OK"]);
++    }
++  });
++
+   const galleries = (rows: ThreadFeedEntry[]) => rows.filter((row) => row.type === "viewed-images");
+   const images = (rows: ThreadFeedEntry[]) => galleries(rows).flatMap((row) => row.images.map((image) => image.path));
+
+--- /dev/null
++++ b/apps/mobile/src/lib/completionRead.ts
+@@ -0,0 +1,43 @@
++import { completionVisit } from "@t3tools/client-runtime/progress";
++import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
++import type { ScopedThreadRef } from "@t3tools/contracts";
++import type { ThreadFeedLatestRun, ThreadFeedMessage } from "./threadActivity";
++
++// A tap authorizes only this result. Restoring a route or finishing while a
++// previous visit is open must not acknowledge a different turn.
++let pending: { visit: NonNullable<ReturnType<typeof completionVisit>>; expires: number } | null =
++  null;
++
++export function rememberCompletionOpen(thread: EnvironmentThreadShell, now = Date.now()) {
++  const visit = completionVisit(thread);
++  pending = visit ? { visit, expires: now + 30_000 } : null;
++}
++
++export function takeVisibleCompletion(
++  ref: ScopedThreadRef,
++  run: ThreadFeedLatestRun,
++  message: ThreadFeedMessage,
++  now = Date.now(),
++) {
++  const item = message.projectedItem?.item;
++  if (
++    !pending ||
++    now >= pending.expires ||
++    pending.visit.environmentId !== ref.environmentId ||
++    pending.visit.input.threadId !== ref.threadId ||
++    pending.visit.input.acknowledgedRunId !== run.runId ||
++    run.status !== "completed" ||
++    !run.completedAt ||
++    message.runId !== run.runId ||
++    message.sourceThreadId !== ref.threadId ||
++    message.role !== "assistant" ||
++    message.streaming ||
++    !message.text.trim() ||
++    (item?.type === "assistant_message" &&
++      (item.status !== "completed" || (item.phase && item.phase !== "final_answer")))
++  )
++    return null;
++  const { visit } = pending;
++  pending = null;
++  return visit;
++}
+--- a/apps/mobile/src/state/use-composer-drafts.ts
++++ b/apps/mobile/src/state/use-composer-drafts.ts
+@@ -24,6 +24,7 @@
+   type ThreadId,
+ } from "@t3tools/contracts";
+ import * as Schema from "effect/Schema";
++import { DraftStamp } from "@t3tools/client-runtime/progress";
+ import * as Equal from "effect/Equal";
+ import { useEffect, useState } from "react";
+ import { AsyncResult, Atom, type AtomRegistry } from "effect/reactivity";
+@@ -449,6 +450,7 @@
+ const isComposerDraftPersistenceError = Schema.is(ComposerDraftPersistenceError);
+ 
+ export interface ComposerDraft {
++  readonly syncStamp?: DraftStamp | undefined;
+   readonly text: string;
+   readonly context?: OrchestrationMessageContext;
+   readonly attachments: ReadonlyArray<DraftComposerAttachment>;
+@@ -527,6 +529,7 @@
+ });
+ 
+ const ComposerDraftSchema = Schema.Struct({
++  syncStamp: Schema.optional(DraftStamp),
+   text: Schema.String,
+   context: Schema.optional(PersistedComposerContextSchema),
+   attachments: Schema.Array(DraftComposerAttachmentSchema),
+@@ -767,7 +770,7 @@
+   draftKey: string,
+   draft: ComposerDraft,
+ ): Record<string, ComposerDraft> {
+-  if (isEmptyDraft(draft) && draft.project === undefined) {
++  if (!draft.syncStamp && isEmptyDraft(draft) && draft.project === undefined) {
+     const next = { ...current };
+     delete next[draftKey];
+     return next;
+@@ -831,7 +834,7 @@
+           ),
+         )
+         // Retain contentless drafts with import receipts to prevent re-importing native shares after restart.
+-        .filter(([, draft]) => !isEmptyDraft(draft) || (draft.importedShareIds?.length ?? 0) > 0)
++        .filter(([, draft]) => draft.syncStamp || !isEmptyDraft(draft) || (draft.importedShareIds?.length ?? 0) > 0)
+         // Queued-edit sessions are memory-only; persisted drafts would outlive their run association and become unreachable.
+         .filter(([key]) => !isQueuedEditDraftKey(key)),
+     ),
+@@ -906,7 +909,7 @@
+     const file = await getComposerDraftsFile();
+     operation = "encode";
+     const nonEmptyDrafts = Object.fromEntries(
+-      Object.entries(drafts).filter(([, draft]) => !isEmptyDraft(draft)),
++      Object.entries(drafts).filter(([, draft]) => draft.syncStamp || !isEmptyDraft(draft)),
+     );
+     const document = {
+       schemaVersion: COMPOSER_DRAFTS_SCHEMA_VERSION,
+@@ -1457,6 +1460,14 @@
+   schedulePersistComposerState();
+ }
+ 
++export function saveSharedDraft(draftKey: string, syncStamp: DraftStamp, text?: string): void {
++  const existing = getComposerDraftSnapshot(draftKey);
++  if (text !== undefined && text !== existing.text) markComposerDraftReset(draftKey);
++  updateComposerDrafts((current) => withComposerDraft(current, draftKey, {
++    ...existing, syncStamp, text: text ?? existing.text,
++  }));
++}
++
+ export function setComposerDraftText(draftKey: string, value: string): void {
+   let removed: ReadonlyArray<DraftComposerAttachment> = [];
+   updateComposerDrafts((current) => {
+@@ -1831,7 +1842,7 @@
+     text: "",
+     attachments: [],
+   };
+-  if (isEmptyDraft(draft)) {
++  if (!draft.syncStamp && isEmptyDraft(draft)) {
+     const next = { ...current };
+     delete next[draftKey];
+     return next;
+--- a/apps/mobile/src/state/use-thread-composer-state.ts
++++ b/apps/mobile/src/state/use-thread-composer-state.ts
+@@ -895,6 +895,8 @@
+     onWillEnqueue?.();
+     clearThreadComposerError(threadKey);
+     const enqueuePromise = enqueueThreadOutboxMessage({
++      ...(draft.syncStamp && serverConfig?.settings.autoSyncDraft && beforeDispatch === undefined
++        ? { syncStamp: draft.syncStamp } : {}),
+       environmentId: selectedThreadShell.environmentId,
+       threadId: selectedThreadShell.id,
+       messageId,
+--- a/apps/mobile/src/state/threadOutboxDelivery.ts
++++ b/apps/mobile/src/state/threadOutboxDelivery.ts
+@@ -10,6 +10,7 @@
+   type AtomCommand,
+   type AtomCommandResult,
+   reportAtomCommandResult,
++  runAtomCommand,
+ } from "@t3tools/client-runtime/state/runtime";
+ import { threadFamilyRead, type ThreadFamilyRead } from "@t3tools/client-runtime/state/threads";
+ import { deriveThreadTitleSeed } from "@t3tools/client-runtime/operations";
+@@ -32,6 +33,7 @@
+ import * as Latch from "effect/Latch";
+ import * as Schema from "effect/Schema";
+ import { AsyncResult, Atom } from "effect/reactivity";
++import { deliveredDraft } from "@t3tools/client-runtime/progress";
+ import { msg, select } from "gt-react-native";
+ import { m } from "../i18n/messages";
+ 
+@@ -89,6 +91,7 @@
+   flushComposerDrafts,
+   type ComposerDraft,
+   getComposerDraftSnapshot,
++  saveSharedDraft,
+   mergeComposerDraftContent,
+   replaceComposerDraftAttachments,
+   removeDeliveredCloudQueuedMessage,
+@@ -341,6 +344,19 @@
+     scopedThreadKey(queuedMessage.environmentId, queuedMessage.threadId),
+     queuedMessage.messageId,
+   );
++  if (queuedMessage.syncStamp) {
++    const { environmentId, threadId, messageId, syncStamp } = queuedMessage;
++    const key = scopedThreadKey(environmentId, threadId);
++    // Outbox persistence alone is not delivery. A draft retry never retries the turn.
++    yield* Effect.promise(() => deliveredDraft(threadId, messageId, syncStamp,
++      () => getComposerDraftSnapshot(key).syncStamp,
++      (stamp) => saveSharedDraft(key, stamp),
++      async (input) => {
++        const result = await runAtomCommand(appAtomRegistry, serverEnvironment.writeDraft, { environmentId, input }, { reportFailure: false });
++        return AsyncResult.isSuccess(result) ? result.value : null;
++      },
++    ));
++  }
+   yield* forgetCloudQueuedMessage(queuedMessage);
+   // Editors can acquire entries during startTurn without bumping revisions; CAS alone would lose unsaved edits.
+   if (isEditingQueuedMessage(queuedMessage.messageId)) return "edited" as const;
+--- a/apps/mobile/src/state/thread-outbox-model.ts
++++ b/apps/mobile/src/state/thread-outbox-model.ts
+@@ -1,3 +1,4 @@
++import { DraftStamp } from "@t3tools/client-runtime/progress";
+ import { isTransportConnectionErrorMessage } from "@t3tools/client-runtime/errors";
+ import { msg } from "gt-react-native";
+ import { m } from "../i18n/messages";
+@@ -59,6 +60,7 @@
+   commandId: CommandId,
+   text: Schema.String,
+   restoreToDraft: Schema.optional(Schema.Boolean),
++  syncStamp: Schema.optional(DraftStamp),
+   context: Schema.optional(OrchestrationMessageContext),
+   attachments: Schema.Array(DraftComposerAttachmentSchema),
+   modelSelection: Schema.optional(ModelSelection),
+@@ -96,6 +98,7 @@
+   readonly commandId: CommandId;
+   readonly text: string;
+   readonly restoreToDraft?: boolean;
++  readonly syncStamp?: DraftStamp | undefined;
+   readonly context?: OrchestrationMessageContext;
+   readonly attachments: ReadonlyArray<DraftComposerAttachment>;
+   readonly modelSelection?: ModelSelectionType;
+--- a/apps/mobile/src/state/use-composer-drafts.test.ts
++++ b/apps/mobile/src/state/use-composer-drafts.test.ts
+@@ -226,6 +226,7 @@
+   restoreCloudComposerDrafts,
+   retargetNewTaskDraft,
+   retargetSavedNewTaskDraft,
++  saveSharedDraft,
+   setComposerDraftText,
+   insertComposerDraftContext,
+   insertComposerDraftText,
+@@ -332,6 +333,19 @@
+   incomingShareStorageMocks.load.mockResolvedValue([]);
+ });
+ 
++it("persists the shared version across offline clearing and a cold load", async () => {
++  const key = "environment:thread";
++  const stamp = { version: 5, digest: "previous" };
++  await waitForComposerDraftsLoaded();
++  saveSharedDraft(key, stamp, "draft");
++  setComposerDraftText(key, "");
++  await flushComposerDrafts();
++  resetComposerDraftsLoadState();
++  appAtomRegistry.set(composerDraftsAtom, {});
++  await waitForComposerDraftsLoaded();
++  expect(getComposerDraftSnapshot(key)).toMatchObject({ text: "", syncStamp: stamp });
++});
++
+ function contextDraft(start: number, count: number): ComposerDraft {
+   const records = Array.from({ length: count }, (_, index) => ({
+     version: 1 as const,
+--- a/apps/mobile/src/state/threadOutboxDelivery.test.ts
++++ b/apps/mobile/src/state/threadOutboxDelivery.test.ts
+@@ -20,6 +20,7 @@
+ 
+ const harness = vi.hoisted(() => ({
+   canOperate: true,
++  clearShared: vi.fn(),
+   threadState: null as unknown as import("effect/reactivity").Atom.Writable<{
+     readonly data: import("effect/Option").Option<{
+       readonly messages: ReadonlyArray<{ readonly id: string }>;
+@@ -96,7 +97,7 @@
+ 
+ vi.mock("./server", async () => {
+   const { Atom } = await import("effect/reactivity");
+-  return { serverEnvironment: { configValueAtom: Atom.family(() => Atom.make(null)) } };
++  return { serverEnvironment: { configValueAtom: Atom.family(() => Atom.make(null)), writeDraft: { label: "draft", run: harness.clearShared } } };
+ });
+ 
+ vi.mock("./git", () => ({ gitEnvironment: {} }));
+@@ -368,6 +369,24 @@
+ });
+ 
+ describe("thread outbox drain delivery cleanup", () => {
++  it.effect("clears the sent version only on delivery and preserves the next draft", () =>
++    Effect.gen(function* () {
++      const key = "environment-1:thread-1";
++      const syncStamp = { version: 8, digest: "sent" };
++      const message = { ...queuedMessage({ messageId: "sent", text: "message" }), syncStamp };
++      harness.clearShared.mockReturnValueOnce(Effect.succeed({ text: "", version: 9, editId: "sent" }));
++      composerDrafts.saveSharedDraft(key, syncStamp, "message");
++      yield* Effect.promise(() => harness.manager.enqueue(message));
++      composerDrafts.clearComposerDraftContent(key);
++      composerDrafts.setComposerDraftText(key, "next");
++      expect(harness.clearShared).not.toHaveBeenCalled();
++      yield* completeQueuedMessageDelivery(message, harness.manager.revisionOf(message.messageId), 1);
++      expect(harness.clearShared).toHaveBeenCalledWith(appAtomRegistry, {
++        environmentId: message.environmentId, input: { threadId: message.threadId, version: 8, text: "", editId: "sent" },
++      });
++      expect(composerDrafts.getComposerDraftSnapshot(key)).toMatchObject({ text: "next", syncStamp: { version: 9 } });
++    }),
++  );
+   it.effect(
+     "drops caught-up acknowledged rows at the next delivery without subscribing to the thread",
+     () =>
+--- a/apps/mobile/src/state/thread-outbox-manager.ts
++++ b/apps/mobile/src/state/thread-outbox-manager.ts
+@@ -38,6 +38,7 @@
+ }
+ 
+ export function createThreadOutboxManager(options: ThreadOutboxManagerOptions) {
++  const loadedAtom = Atom.make(false).pipe(Atom.keepAlive, Atom.withLabel("mobile:thread-outbox:loaded"));
+   const queuedMessagesByThreadKeyAtom = Atom.make<
+     Record<string, ReadonlyArray<QueuedThreadMessage>>
+   >({}).pipe(Atom.keepAlive, Atom.withLabel("mobile:thread-outbox:queued-messages"));
+@@ -85,6 +86,7 @@
+       if (result.errors.length > 0) {
+         throw new AggregateError(result.errors, "Some queued messages could not be read.");
+       }
++      options.registry.set(loadedAtom, true);
+       return true;
+     }).catch((cause) => {
+       loadPromise = null;
+@@ -381,6 +383,7 @@
+ 
+   return {
+     queuedMessagesByThreadKeyAtom,
++    loadedAtom,
+     serialize,
+     load,
+     enqueue,

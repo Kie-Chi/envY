@@ -9,6 +9,7 @@
     ./rime.nix
     ./font.nix
     ./sunshine.nix
+    ./ddns-go.nix
     ./gnome.nix
     ./terminal.nix
     ./niri.nix

@@ -37,25 +37,21 @@ let
       fi
     done
   '';
+  buildTests = lib.sources.sourceFilesBySuffices ./tests [ ".py" ];
   unwrapped = package.unwrapped.overrideAttrs (old: {
     nativeBuildInputs = (old.nativeBuildInputs or [])
       ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.patchelf ];
-    patches = (old.patches or []) ++ [
-      ../../../../files/agents/patches/t3code-pi-goal-tasks.patch
-      ../../../../files/agents/patches/t3code-pi-queue-messages.patch
-      ../../../../files/agents/patches/t3code-pi-context.patch
-      ../../../../files/agents/patches/t3code-desktop-name.patch
-      ../../../../files/agents/patches/t3code-nix-service.patch
-    ];
+    patches = (old.patches or []) ++ (import ./patches.nix).desktop;
     patchFlags = [ "-p1" "--fuzz=0" ];
     preBuild = (old.preBuild or "") + ''
+      cp ${../../../../files/agents/t3code}/Progress*.ts{,x} apps/web/src/
       # npm ships tsrs with an FHS loader path; make it runnable in the Nix sandbox.
       ${linuxTsgoPatch}
       # ChatView relies on compiler memoization for its render-time state guards.
       (
         cd apps/web
         pnpm exec vp test run src/reactCompilerCoverage.test.ts --project unit --reporter=dot \
-          -t "ChatView|QueueMessageList|QueueMessageControl|ThreadActivityBanners|GoalTaskList"
+          -t "ProgressPanel|ProgressClock|ProgressUI|AssistantSelectionToolbar|MessagesTimeline|TimelineWorkGroupRows|ChatView|ChatComposer|QueueMessageList|QueueMessageControl|ThreadActivityBanners|GoalTaskList|piQueueCommands|useComposerSend|useComposerMenuItems|ComposerBannerStack|ComposerCommandMenu"
       )
       # Queue controls cross the wire and must typecheck on both sides.
       for project in packages/contracts packages/provider-core packages/provider-pi packages/client-runtime apps/server apps/web; do
@@ -69,7 +65,7 @@ let
     checkPhase = ''
       runHook preCheck
       export PYTHONDONTWRITEBYTECODE=1
-      T3CODE_VERIFY_BUILD=${./verify_build.py} ${pkgs.python3.interpreter} -m unittest discover -s ${./tests} -p 'test_*.py'
+      T3CODE_VERIFY_BUILD=${./verify_build.py} ${pkgs.python3.interpreter} -m unittest discover -s ${buildTests} -p 'test_*.py'
       (
         cd apps/server
         # Demonstrate the regression against upstream in this isolated build tree.
@@ -86,6 +82,14 @@ let
           exit 1
         fi
         echo "Unpatched Nix service regression failed as expected."
+        pnpm exec vp test run --config ../../vite.config.ts src/relay/AgentAwarenessRelay.test.ts src/progressExchange.test.ts \
+          src/orchestration-v2/WireProjection.test.ts
+        pnpm exec vp test run --config ../../vite.config.ts src/orchestration-v2/ProjectionStore.test.ts \
+          -t 'counts history inherited by fork shells|SQL shells read a subagent family'
+        pnpm exec vp test run --config ../../vite.config.ts src/serverSettings.test.ts \
+          -t 'persists and broadcasts progress preferences'
+        pnpm exec vp test run --config ../../vite.config.ts src/cli/pair.test.ts \
+          -t 'auth pairing create|auth scope options|scripted auth output'
         pnpm exec vp test run --config ../../vite.config.ts src/cloud/bootService.test.ts src/cli/service.test.ts src/cli/update.test.ts src/cloud/selfUpdate.test.ts src/auth/RpcAuthorization.test.ts src/observability/RpcInstrumentation.test.ts
       )
       (
@@ -94,16 +98,20 @@ let
       )
       (
         cd packages/client-runtime
-        pnpm exec vp test run --config ../../vite.config.ts src/state/commandPermissions.test.ts
+        pnpm exec vp test run --config ../../vite.config.ts src/state/commandPermissions.test.ts src/progress.test.ts src/state/threadShell.test.ts src/state/threadVisits.test.ts src/state/threadHistoryMerge.test.ts
       )
       (
         cd apps/web
-        pnpm exec vp test run src/components/chat/GoalTaskList.test.tsx src/components/chat/QueueMessageList.test.tsx src/components/chat/PiContextRow.test.tsx src/components/chat/threadDetailsItems.test.ts --project unit
+        pnpm exec vp test run src/components/chat/GoalTaskList.test.tsx src/components/chat/QueueMessageList.test.tsx src/components/chat/PiContextRow.test.tsx src/components/chat/threadDetailsItems.test.ts \
+          src/components/ThreadNotificationCoordinator.logic.test.ts src/components/chat/MessagesTimeline.logic.test.ts src/components/chat/MessagesTimeline.active-tools.test.ts \
+          src/components/chat/turnActivity.test.ts src/components/chat/piQueueCommands.test.ts \
+          src/components/chat/composerCommandKey.test.ts src/composer-logic.test.ts \
+          src/components/chat/UsageLimitRecoveryBanner.test.tsx --project unit
       )
       (
         cd apps/desktop
         # Resolve the Electron import through Nix; the tests supply the app API.
-        ELECTRON_OVERRIDE_DIST_PATH=${electron}/bin pnpm exec vp test run --config ../../vite.config.ts src/app/DesktopAppIdentity.test.ts src/app/DesktopEnvironment.test.ts
+        ELECTRON_OVERRIDE_DIST_PATH=${electron}/bin pnpm exec vp test run --config ../../vite.config.ts src/app/DesktopAppIdentity.test.ts src/app/DesktopEnvironment.test.ts src/settings/DesktopClientSettings.test.ts
       )
       runHook postCheck
     '';

@@ -1,0 +1,382 @@
+diff --git a/apps/server/src/orchestration-v2/ProjectionStore.test.ts b/apps/server/src/orchestration-v2/ProjectionStore.test.ts
+index 50dc48a..d8bdf58 100644
+--- a/apps/server/src/orchestration-v2/ProjectionStore.test.ts
++++ b/apps/server/src/orchestration-v2/ProjectionStore.test.ts
+@@ -31,7 +31,6 @@ import {
+   TurnItemId,
+   type ThreadPullRequestLink,
+   isLiveSubagentShell,
+-  isListedThreadLineage,
+ } from "@t3tools/contracts";
+ import * as DateTime from "effect/DateTime";
+ import * as Effect from "effect/Effect";
+@@ -44,7 +43,7 @@ import * as Schema from "effect/Schema";
+ import * as Tracer from "effect/Tracer";
+ import * as SqlClient from "effect/sql/SqlClient";
+ import * as Statement from "effect/sql/Statement";
+-import { projectThreadAwarenessV2 } from "@t3tools/shared/agentAwareness";
++import { isAgentAwarenessLineage, projectThreadAwarenessV2 } from "@t3tools/shared/agentAwareness";
+ import { MCP_APP_OUTPUT_KEY } from "@t3tools/shared/mcpApp";
+ 
+ import * as SqlitePersistence from "../persistence/Sqlite.ts";
+@@ -128,15 +127,11 @@ const assertShellIndexCoversShells = Effect.fnUntraced(function* () {
+       project: { title: "Test" },
+       thread,
+     });
+-  assert.deepEqual(
+-    activity.threads.map(awareness),
+-    shells.filter((thread) => isListedThreadLineage(thread.lineage)).map(awareness),
+-  );
++  const awarenessShells = shells.filter((thread) => isAgentAwarenessLineage(thread.lineage));
++  assert.deepEqual(activity.threads.map(awareness), awarenessShells.map(awareness));
+   assert.deepEqual(
+     activity.threads.map((thread) => [thread.id, thread.projectId, thread.latestRunCompletedAt]),
+-    shells
+-      .filter((thread) => isListedThreadLineage(thread.lineage))
+-      .map((thread) => [thread.id, thread.projectId, thread.latestRunCompletedAt]),
++    awarenessShells.map((thread) => [thread.id, thread.projectId, thread.latestRunCompletedAt]),
+   );
+   assert.isFalse(statements.some((statement) => /COUNT\(\*\)|GROUP BY/i.test(statement)));
+   assert.isTrue(queryTransactions.every((transaction) => transaction !== null));
+@@ -10753,6 +10748,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
+ 
+       const sideChatShell = shell.threads.find((thread) => thread.id === sideChatThreadId);
+       assert.equal(sideChatShell?.visibleItemCount, 0);
++      yield* assertShellIndexCoversShells();
+       const sideChatProjection = yield* projectionStore.getThreadProjection(sideChatThreadId);
+       assert.deepEqual(sideChatProjection.visibleTurnItems, []);
+       const sideChatTimeline = yield* projectionStore.getTimelinePage(sideChatThreadId, {
+diff --git a/apps/server/src/orchestration-v2/ProjectionStore.ts b/apps/server/src/orchestration-v2/ProjectionStore.ts
+index e899abf..87d3794 100644
+--- a/apps/server/src/orchestration-v2/ProjectionStore.ts
++++ b/apps/server/src/orchestration-v2/ProjectionStore.ts
+@@ -8959,10 +8959,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
+         familyOf,
+         worktreePath,
+         threadIds,
+-        listedOnly = false,
++        awarenessOnly = false,
+         includeDeleted = false,
+       }: ShellSnapshotOptions & {
+-        readonly listedOnly?: boolean;
++        readonly awarenessOnly?: boolean;
+         // A retained fork still shows the history of a deleted source run.
+         readonly includeDeleted?: boolean;
+       } = {},
+@@ -9158,9 +9158,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
+               LIMIT 1
+             ) AND blocked.status = 'failed'
+             WHERE ${includeDeleted ? sql`1 = 1` : sql`t.deleted_at IS NULL`}${
+-              listedOnly
++              awarenessOnly
+                 ? sql` AND json_extract(t.payload_json, '$.lineage.relationshipToParent') IS NOT 'subagent'
+-                    AND json_extract(t.payload_json, '$.lineage.sideChat') IS NOT 1`
++                    AND json_extract(t.payload_json, '$.lineage.workflowStep') IS NOT 1`
+                 : sql``
+             }${threadId === undefined ? sql`` : sql` AND t.thread_id = ${threadId}`}${
+               projectId === undefined ? sql`` : sql` AND t.project_id = ${projectId}`
+@@ -10106,7 +10106,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
+             Effect.gen(function* () {
+               const threadRows = yield* selectShellThreadRows(
+                 threadId,
+-                threadId === undefined ? { location: "active", listedOnly: true } : {},
++                threadId === undefined ? { location: "active", awarenessOnly: true } : {},
+               );
+               const ids = threadRows.map((row) => ThreadId.make(row.thread_id));
+               const providerThreadRows =
+diff --git a/apps/server/src/relay/AgentAwarenessRelay.test.ts b/apps/server/src/relay/AgentAwarenessRelay.test.ts
+index c95ac54..cdbbb8e 100644
+--- a/apps/server/src/relay/AgentAwarenessRelay.test.ts
++++ b/apps/server/src/relay/AgentAwarenessRelay.test.ts
+@@ -96,6 +96,20 @@ function shell(overrides: Partial<OrchestrationV2ThreadShell> = {}): Orchestrati
+ 
+ const CHILD_THREAD_ID = ThreadId.make("relay-child-thread");
+ 
++function sideChat(overrides: Partial<OrchestrationV2ThreadShell> = {}): OrchestrationV2ThreadShell {
++  return shell({
++    id: CHILD_THREAD_ID,
++    title: "Review",
++    lineage: {
++      rootThreadId: THREAD_ID,
++      parentThreadId: THREAD_ID,
++      relationshipToParent: "fork",
++      sideChat: true,
++    },
++    ...overrides,
++  });
++}
++
+ function waitingChild(
+   overrides: Partial<OrchestrationV2ThreadShell> = {},
+ ): OrchestrationV2ThreadShell {
+@@ -342,6 +356,115 @@ const makeTestRelay = Effect.fnUntraced(function* (
+ });
+ 
+ describe("AgentAwarenessRelay", () => {
++  it.effect.each(["completed", "failed"] as const)(
++    "publishes each %s side chat turn once with its own title and route",
++    (status) =>
++      Effect.gen(function* () {
++        const { relay, currentShell, publications } = yield* makeTestRelay();
++        const side = sideChat();
++        const publish = (changes: Partial<OrchestrationV2ThreadShell>) =>
++          Ref.set(currentShell, { ...side, ...changes }).pipe(
++            Effect.andThen(relay.publishThread(side.id)),
++          );
++        yield* publish({});
++        yield* publish({ pendingRuntimeRequest: waitingChild().pendingRuntimeRequest });
++        yield* publish({
++          status: "completed",
++          latestRunStopRequested: true,
++          latestRunCompletedAt: DateTime.makeUnsafe(NOW),
++        });
++        yield* TestClock.adjust("6 seconds");
++        yield* relay.drain;
++        assert.isEmpty(publications);
++
++        for (const turn of [1, 2]) {
++          const now = yield* DateTime.now;
++          const outcome = {
++            status,
++            latestRunId: RunId.make(`side-run-${turn}`),
++            latestRunCompletedAt: now,
++            updatedAt: now,
++          };
++          yield* publish(outcome);
++          yield* TestClock.adjust("5 seconds");
++          yield* relay.drain;
++          yield* publish({ ...outcome, title: "Renamed", updatedAt: yield* DateTime.now });
++          yield* TestClock.adjust("5 seconds");
++          yield* relay.drain;
++          assert.equal(publications.filter((entry) => entry.state !== null).length, turn);
++          assert.include(publications.at(-1)?.state, {
++            phase: status,
++            threadId: side.id,
++            threadTitle: "[Side chat] Review",
++            deepLink: `/threads/relay-environment/${side.id}`,
++          });
++        }
++        // The worker can coalesce a quick turn's start and end. Reset the previous
++        // phase so the relay sees a new transition even on consecutive completions.
++        assert.deepEqual(
++          publications.map(({ state }) => state?.phase ?? null),
++          [status, null, status],
++        );
++      }),
++  );
++
++  it.effect("catches up only new side chat results and drops a resumed completion", () =>
++    Effect.gen(function* () {
++      const side = sideChat({
++        status: "completed",
++        latestRunCompletedAt: DateTime.makeUnsafe(NOW),
++      });
++      const old = sideChat({
++        id: SECOND_THREAD_ID,
++        status: "completed",
++        latestRunCompletedAt: DateTime.makeUnsafe(0),
++      });
++      const { relay, currentShell, shellReads, publications } = yield* makeTestRelay({
++        catchUpThreads: [side, old],
++      });
++      yield* Ref.set(currentShell, side);
++      yield* relay.start();
++      yield* TestClock.adjust("1 second");
++      yield* relay.drain;
++      assert.deepEqual(shellReads, [side.id]);
++      yield* Ref.set(currentShell, sideChat());
++      yield* TestClock.adjust("5 seconds");
++      yield* relay.drain;
++      assert.isEmpty(publications);
++      yield* Ref.set(currentShell, side);
++      yield* relay.requestCatchUp();
++      yield* TestClock.adjust("1 second");
++      yield* relay.drain;
++      yield* TestClock.adjust("5 seconds");
++      yield* relay.drain;
++      assert.deepEqual(
++        publications.map(({ state }) => state?.phase),
++        ["completed"],
++      );
++    }),
++  );
++
++  it.effect("delivers a side chat completion settled during confirmation, then clears it", () =>
++    Effect.gen(function* () {
++      const { relay, currentShell, publications } = yield* makeTestRelay();
++      const side = sideChat({
++        status: "completed",
++        latestRunCompletedAt: DateTime.makeUnsafe(NOW),
++      });
++      yield* Ref.set(currentShell, side);
++      yield* relay.publishThread(side.id);
++      yield* Ref.set(currentShell, sideChat({ ...side, settledOverride: "settled" }));
++      yield* TestClock.adjust("5 seconds");
++      yield* relay.drain;
++      yield* TestClock.adjust("5 seconds");
++      yield* relay.drain;
++      assert.deepEqual(
++        publications.map(({ state }) => state?.phase ?? null),
++        ["completed", null],
++      );
++    }),
++  );
++
+   it.effect("publishes the parent as needing approval while its subagent waits", () =>
+     Effect.gen(function* () {
+       const shells = yield* Ref.make(
+diff --git a/apps/server/src/relay/AgentAwarenessRelay.ts b/apps/server/src/relay/AgentAwarenessRelay.ts
+index 95b68bf..490edbc 100644
+--- a/apps/server/src/relay/AgentAwarenessRelay.ts
++++ b/apps/server/src/relay/AgentAwarenessRelay.ts
+@@ -1,12 +1,11 @@
+ import type { AgentAwarenessThread } from "../orchestration-v2/ProjectionStore.ts";
+-import {
+-  isListedThreadLineage,
+-  type EnvironmentId,
+-  type OrchestrationV2DomainEvent,
+-  type OrchestrationV2TurnItem,
+-  type Project,
+-  type RuntimeRequestId,
+-  type ThreadId,
++import type {
++  EnvironmentId,
++  OrchestrationV2DomainEvent,
++  OrchestrationV2TurnItem,
++  Project,
++  RuntimeRequestId,
++  ThreadId,
+ } from "@t3tools/contracts";
+ import {
+   RelayApi,
+@@ -15,6 +14,7 @@ import {
+ } from "@t3tools/contracts/relay";
+ import {
+   type SubagentRequestAwareness,
++  isAgentAwarenessLineage,
+   projectThreadAwarenessV2,
+   subagentAwaitsUser,
+   turnItemCanChangeUserWait,
+@@ -585,10 +585,10 @@ export const make = Effect.gen(function* () {
+     yield* trackSubagentRequest(threadId, threadShell);
+     if (
+       threadShell !== null &&
+-      !isListedThreadLineage(threadShell.lineage) &&
++      !isAgentAwarenessLineage(threadShell.lineage) &&
+       !hasLivePublishedState(yield* Ref.get(publishedStateByThreadRef), threadId)
+     ) {
+-      // Subagents and side chats have no relay rows to clear; per-event tombstones would needlessly redeliver user aggregates.
++      // Unpublished children have no relay rows to clear.
+       return;
+     }
+     const thread =
+@@ -604,19 +604,34 @@ export const make = Effect.gen(function* () {
+       project,
+       pendingSubagentRequest: yield* currentSubagentRequestFor(threadId),
+     });
+-    const publishIdentity = agentAwarenessPublishIdentity(snapshot.state, snapshot.subagentWait);
+     const publishedStateByThread = yield* Ref.get(publishedStateByThreadRef);
++    const hasLiveState = hasLivePublishedState(publishedStateByThread, threadId);
++    const sideChat = threadShell?.lineage.sideChat === true;
++    // Titles change after a turn. Only a new turn or a changed outcome should alert again.
++    const identityFor = (
++      state: RelayAgentActivityState | null,
++      wait: SubagentRequestAwareness | null,
++    ) =>
++      sideChat && state !== null
++        ? JSON.stringify([state.phase, threadShell.latestRunId ?? threadShell.latestRunCompletedAt])
++        : agentAwarenessPublishIdentity(state, wait);
++    const publishIdentity = identityFor(snapshot.state, snapshot.subagentWait);
+     if (
+       (snapshot.state?.phase === "completed" || snapshot.state?.phase === "failed") &&
+-      !hasLivePublishedState(publishedStateByThread, threadId)
++      !hasLiveState
+     ) {
+       if (Option.isNone(thread) || !terminalWorkSinceStart(thread.value, startedAt)) return;
+     }
+-    if (
+-      publishedStateByThread.get(threadId) === publishIdentity &&
+-      // A held completion settled after an earlier clear still has to alert.
+-      !(snapshot.state === null && heldCompletions.has(threadId))
+-    ) {
++    // Intermediate side chat events have no row to clear until the first alert.
++    const unchanged =
++      publishedStateByThread.get(threadId) === publishIdentity ||
++      (sideChat && snapshot.state === null && !hasLiveState);
++    // Settlement can hide a held completion. A resumed side chat should cancel it.
++    const confirmHeld =
++      snapshot.state === null &&
++      heldCompletions.has(threadId) &&
++      (!sideChat || threadShell.settledOverride === "settled");
++    if (unchanged && !confirmHeld) {
+       // Clear moot deadlines so later transient nulls cannot skip their deferral window.
+       publishConfirmDeadlines.delete(threadId);
+       heldCompletions.delete(threadId);
+@@ -628,6 +643,18 @@ export const make = Effect.gen(function* () {
+       return;
+     }
+ 
++    // The relay alerts on phase transitions. A fast turn can finish before its start
++    // leaves the worker queue, so clear the previous result before sending another.
++    if (sideChat && hasLiveState && snapshot.state !== null) {
++      yield* publishState({ projectId: snapshot.projectId, state: null, reason: "snapshot" }).pipe(
++        withRelayClientTracing,
++      );
++      yield* Ref.update(publishedStateByThreadRef, (states) =>
++        new Map(states).set(threadId, CLEARED_PUBLISH_IDENTITY),
++      );
++      publishConfirmDeadlines.delete(threadId);
++    }
++
+     // Confirm tombstones over live state to avoid removing active cards.
+     // Confirm completion: a run can end moments before its continuation starts, and the relay
+     // alerts on every move into completed.
+@@ -682,7 +709,7 @@ export const make = Effect.gen(function* () {
+         heldCompletions.delete(threadId);
+         publishConfirmDeadlines.set(threadId, nowMs + 5_000);
+         yield* Ref.update(publishedStateByThreadRef, (publishedStates) =>
+-          new Map(publishedStates).set(threadId, agentAwarenessPublishIdentity(completion)),
++          new Map(publishedStates).set(threadId, identityFor(completion, null)),
+         );
+         yield* schedulePublishConfirm(threadId);
+         return;
+diff --git a/packages/shared/src/agentAwareness.ts b/packages/shared/src/agentAwareness.ts
+index 6ae21e5..a9e97a5 100644
+--- a/packages/shared/src/agentAwareness.ts
++++ b/packages/shared/src/agentAwareness.ts
+@@ -1,5 +1,4 @@
+ import {
+-  isListedThreadLineage,
+   type EnvironmentId,
+   isProviderNativeSubagentThread,
+   type OrchestrationV2ThreadShell,
+@@ -104,13 +103,19 @@ export interface ProjectThreadAwarenessV2Input {
+   readonly pendingSubagentRequest?: SubagentRequestAwareness | null;
+ }
+ 
++// Side chats have their own alerts even though they are absent from thread lists.
++export function isAgentAwarenessLineage(lineage: OrchestrationV2ThreadShell["lineage"]): boolean {
++  return lineage.relationshipToParent !== "subagent" && lineage.workflowStep !== true;
++}
++
+ export function projectThreadAwarenessV2(
+   input: ProjectThreadAwarenessV2Input,
+ ): AgentAwarenessState | null {
+   const { environmentId, project, thread } = input;
+-  if (!isListedThreadLineage(thread.lineage)) return null;
++  if (!isAgentAwarenessLineage(thread.lineage)) return null;
+   const subagentRequest = input.pendingSubagentRequest ?? null;
+   const phase = resolveThreadAwarenessPhaseV2(thread, subagentRequest);
++  if (thread.lineage.sideChat && phase !== "completed" && phase !== "failed") return null;
+   if (phase === null) {
+     return null;
+   }
+@@ -140,7 +145,7 @@ export function projectThreadAwarenessV2(
+     environmentId,
+     threadId: thread.id,
+     projectTitle: project.title,
+-    threadTitle: thread.title,
++    threadTitle: thread.lineage.sideChat ? `[Side chat] ${thread.title}` : thread.title,
+     phase,
+     headline: headlineForPhase(phase),
+     ...(detail === undefined ? {} : { detail }),

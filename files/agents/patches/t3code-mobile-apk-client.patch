@@ -1,0 +1,546 @@
+diff --git a/apps/mobile/src/App.tsx b/apps/mobile/src/App.tsx
+--- a/apps/mobile/src/App.tsx
++++ b/apps/mobile/src/App.tsx
+@@ -108,6 +108,7 @@
+ } from "./lib/rootNavigation";
+ import { pruneNewTaskFlowStates } from "./features/threads/new-task-flow-state";
+ import { pruneNewTaskBranchCheckouts } from "./features/threads/NewTaskDraftRouteScreen";
++import { ApkUpdateDialog } from "./features/updates/ApkUpdateDialog";
+ import { installAppUpdateChecks } from "./features/updates/app-updates";
+ import { perfProbe } from "./features/development/perf-probe-hooks";
+ 
+@@ -324,6 +325,7 @@
+                   onStateChange={handleNavigationStateChange}
+                 />
+                 <Dialog.Host />
++                <ApkUpdateDialog />
+                 <ThreadArrangementHost />
+                 <ProjectChipIconRasterizer />
+               </NativeLayoutMetricsProvider>
+diff --git a/apps/mobile/src/features/settings/SettingsAboutRouteScreen.tsx b/apps/mobile/src/features/settings/SettingsAboutRouteScreen.tsx
+--- a/apps/mobile/src/features/settings/SettingsAboutRouteScreen.tsx
++++ b/apps/mobile/src/features/settings/SettingsAboutRouteScreen.tsx
+@@ -130,6 +130,15 @@
+   return (
+     <SettingsSection title={gt({ context: "settings section about this mobile app" })`App`}>
+       <SettingsRow icon="internaldrive" label={gt`Client Storage`} target="SettingsClientStorage" />
++      {updateCheckAvailable ? (
++        <SettingsRow
++          icon="arrow.clockwise"
++          label={gt`Check for updates`}
++          disabled={busy}
++          onPress={() => void checkForUpdate()}
++          value={statusLabel ?? undefined}
++        />
++      ) : null}
+       <SettingsRow icon="stethoscope" label={gt`Diagnostics`} target="SettingsDiagnostics" />
+       <SettingsRow
+         icon="doc.on.doc"
+diff --git a/apps/mobile/src/features/updates/app-updates.ts b/apps/mobile/src/features/updates/app-updates.ts
+--- a/apps/mobile/src/features/updates/app-updates.ts
++++ b/apps/mobile/src/features/updates/app-updates.ts
+@@ -219,6 +219,23 @@
+   const environment = options.environment ?? defaultAppUpdateEnvironment;
+   const deferral = options.deferral ?? appUpdateDeferral;
+ 
++  if (client === Updates) {
++    setState("checking");
++    try {
++      const { checkApk } = await import("./apk-updates");
++      if (await checkApk(options.applyMode === "immediate")) {
++        setState("idle");
++        return;
++      }
++    } catch {
++      if (options.applyMode === "immediate") {
++        options.onFailure?.(m(msg("Could not check for updates.")));
++        setState("idle");
++        return;
++      }
++      // A missing or unreachable APK endpoint must not disable signed OTA recovery.
++    }
++  }
+   if (options.applyMode === "immediate" && deferral.pendingInstall) {
+     await installPendingAppUpdate(client, environment, deferral, options);
+     return;
+diff --git a/apps/mobile/src/features/updates/apk-manifest.ts b/apps/mobile/src/features/updates/apk-manifest.ts
+new file mode 100644
+--- /dev/null
++++ b/apps/mobile/src/features/updates/apk-manifest.ts
+@@ -0,0 +1,59 @@
++// The endpoint returns the same canonical ASCII JSON bytes that OpenSSL signed.
++export const apkOrigin = "https://nas.home.xikai.site:9443";
++export const packageName = "com.t3tools.t3code";
++export interface Release {
++  versionCode: number;
++  versionName: string;
++  notes: string;
++  size: number;
++  sha256: string;
++}
++
++export function verifyRelease(body: string, signature: string): Release {
++  if (
++    !body ||
++    body.length > 16384 ||
++    !/^[ -~]+$/.test(body) ||
++    !/^[A-Za-z0-9+/]{300,700}={0,2}$/.test(signature)
++  ) {
++    throw new Error("Invalid APK release format");
++  }
++  // Lazy load the browser build from Expo CLI only for signed NAS responses.
++  const forge = require("./generated/forge.js");
++  const key = forge.pki.publicKeyFromPem(require("./generated/public-key.json"));
++  const hash = forge.md.sha256.create().update(body).digest().getBytes();
++  if (!key.verify(hash, forge.util.decode64(signature)))
++    throw new Error("Invalid APK release signature");
++  const data = JSON.parse(body);
++  if (
++    data.kind !== "android-apk" ||
++    data.packageName !== packageName ||
++    !Number.isSafeInteger(data.versionCode) ||
++    data.versionCode < 5 ||
++    data.versionCode > 2100000000 ||
++    typeof data.versionName !== "string" ||
++    !data.versionName ||
++    data.versionName.length > 100 ||
++    typeof data.notes !== "string" ||
++    !data.notes.trim() ||
++    data.notes.length > 1000 ||
++    !Number.isSafeInteger(data.size) ||
++    data.size <= 0 ||
++    data.size > 1024 ** 3 ||
++    typeof data.sha256 !== "string" ||
++    !/^[a-f0-9]{64}$/.test(data.sha256)
++  ) {
++    throw new Error("Invalid APK release details");
++  }
++  return data;
++}
++
++export function shouldPrompt(
++  release: Release,
++  installed: number,
++  manual: boolean,
++  until: number,
++  now: number,
++) {
++  return release.versionCode > installed && (manual || !(now < until && until <= now + 86400000));
++}
+diff --git a/apps/mobile/src/features/updates/apk-updates.test.ts b/apps/mobile/src/features/updates/apk-updates.test.ts
+new file mode 100644
+--- /dev/null
++++ b/apps/mobile/src/features/updates/apk-updates.test.ts
+@@ -0,0 +1,111 @@
++import { afterEach, describe, expect, it, vi } from "vite-plus/test";
++import { shouldPrompt, type Release } from "./apk-manifest";
++
++const release: Release = {
++  versionCode: 6,
++  versionName: "2.4.1",
++  notes: "Upgrade",
++  sha256: "a".repeat(64),
++  size: 10,
++};
++const state = vi.hoisted(() => ({
++  install: vi.fn(),
++  copy: vi.fn(),
++  remove: vi.fn(),
++  digest: vi.fn(),
++  download: vi.fn(),
++  decide: vi.fn(),
++  available: false,
++}));
++vi.mock("expo-application", () => ({
++  applicationId: "com.t3tools.t3code",
++  nativeBuildVersion: "5",
++}));
++vi.mock("expo", () => ({
++  requireOptionalNativeModule: () => (state.available ? { installUpdate: state.install } : {}),
++}));
++vi.mock("expo-secure-store", () => ({
++  getItemAsync: async () => null,
++  setItemAsync: async () => undefined,
++}));
++vi.mock("react-native", () => ({ Platform: { OS: "android" } }));
++vi.mock("expo-file-system", () => ({
++  Paths: { cache: "cache" },
++  Directory: { pickDirectoryAsync: async () => "picked" },
++  File: class {
++    static downloadFileAsync = state.download;
++    size = 10;
++    exists = true;
++    copy = state.copy;
++    delete = state.remove;
++    digest = state.digest;
++  },
++}));
++vi.mock("./apk-manifest", async (importOriginal) => ({
++  ...(await importOriginal<typeof import("./apk-manifest")>()),
++  verifyRelease: state.decide,
++}));
++async function start(native: boolean) {
++  state.available = native;
++  state.decide.mockReturnValue(release);
++  state.digest.mockResolvedValue(release.sha256);
++  vi.stubGlobal("fetch", async () => ({
++    ok: true,
++    status: 200,
++    text: async () => "{}",
++    headers: { get: () => "sig" },
++  }));
++  const updates = await import("./apk-updates");
++  expect(await updates.checkApk(false)).toBe(true);
++  expect(updates.getPrompt()?.phase).toBe("offer");
++  return updates;
++}
++afterEach(() => {
++  vi.resetModules();
++  vi.resetAllMocks();
++  vi.unstubAllGlobals();
++});
++describe("APK updates", () => {
++  it("only allows a newer build and respects a one-day reminder unless manually checked", () => {
++    expect(shouldPrompt(release, 6, true, 0, 100)).toBe(false);
++    expect(shouldPrompt(release, 7, false, 0, 100)).toBe(false);
++    expect(shouldPrompt(release, 5, false, 200, 100)).toBe(false);
++    expect(shouldPrompt(release, 5, true, 200, 100)).toBe(true);
++    expect(shouldPrompt(release, 5, false, 200, 200)).toBe(true);
++  });
++  it("copies a verified legacy download only after the user chooses a folder", async () => {
++    const u = await start(false);
++    await u.updateApk();
++    expect(u.getPrompt()?.phase).toBe("save");
++    expect(state.copy).not.toHaveBeenCalled();
++    await u.updateApk();
++    expect(state.copy).toHaveBeenCalledWith("picked");
++    expect(u.getPrompt()?.phase).toBe("saved");
++    expect(state.install).not.toHaveBeenCalled();
++    expect(state.download).toHaveBeenCalledTimes(1);
++  });
++  it("removes corrupt downloads, retries, and rechecks the APK after granting permission", async () => {
++    const u = await start(true);
++    state.digest.mockResolvedValueOnce("bad");
++    await u.updateApk();
++    expect(u.getPrompt()?.phase).toBe("failed");
++    expect(state.install).not.toHaveBeenCalled();
++    expect(state.remove).toHaveBeenCalledOnce();
++    state.install.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
++    await u.updateApk();
++    expect(u.getPrompt()?.phase).toBe("permission");
++    await u.updateApk();
++    expect(state.digest).toHaveBeenCalledTimes(3);
++    expect(state.download).toHaveBeenCalledTimes(2);
++    expect(state.install).toHaveBeenCalledWith(6);
++    expect(u.getPrompt()).toBeNull();
++  });
++  it("cancels without opening the installer or leaving a partial APK", async () => {
++    const u = await start(true);
++    state.download.mockImplementationOnce(() => u.dismissApk());
++    await u.updateApk();
++    expect(state.remove).toHaveBeenCalledOnce();
++    expect(state.install).not.toHaveBeenCalled();
++    expect(u.getPrompt()).toBeNull();
++  });
++});
+diff --git a/apps/mobile/src/features/updates/apk-updates.ts b/apps/mobile/src/features/updates/apk-updates.ts
+new file mode 100644
+--- /dev/null
++++ b/apps/mobile/src/features/updates/apk-updates.ts
+@@ -0,0 +1,143 @@
++import * as Application from "expo-application";
++import { requireOptionalNativeModule } from "expo";
++import { Directory, File, Paths } from "expo-file-system";
++import * as SecureStore from "expo-secure-store";
++import { Platform } from "react-native";
++import { beginForegroundHandoff } from "../../lib/foreground-handoff";
++import { apkOrigin, packageName, type Release, shouldPrompt, verifyRelease } from "./apk-manifest";
++
++const installed = Number(Application.nativeBuildVersion);
++const native = requireOptionalNativeModule<{ installUpdate?: (code: number) => Promise<boolean> }>(
++  "T3NativeControls",
++);
++export const canInstall = typeof native?.installUpdate === "function";
++export type Phase =
++  | "offer"
++  | "download"
++  | "verify"
++  | "install"
++  | "permission"
++  | "save"
++  | "saved"
++  | "failed";
++type Prompt = { release: Release; phase: Phase; bytes: number };
++let prompt: Prompt | null = null;
++let transfer: AbortController | undefined;
++const listeners = new Set<() => void>();
++export const getPrompt = () => prompt;
++export function subscribePrompt(listener: () => void) {
++  listeners.add(listener);
++  return () => {
++    listeners.delete(listener);
++  };
++}
++function show(next: Prompt | null) {
++  prompt = next;
++  for (const listener of listeners) listener();
++}
++const reminder = (release: Release) => "t3-apk-later-" + release.versionCode;
++export const apkName = (release: Release) => "T3Code-v" + release.versionCode + ".apk";
++const cached = (release: Release) => new File(Paths.cache, apkName(release));
++
++export async function checkApk(manual: boolean): Promise<boolean> {
++  if (Platform.OS !== "android" || Application.applicationId !== packageName || !(installed > 0))
++    return false;
++  if (prompt) return true;
++  const controller = new AbortController();
++  const timeout = setTimeout(() => controller.abort(), 5000);
++  try {
++    const response = await fetch(apkOrigin + "/apk/latest.json", { signal: controller.signal });
++    if (response.status === 204) return false;
++    if (!response.ok) throw new Error("APK check failed");
++    const release = verifyRelease(
++      await response.text(),
++      response.headers.get("X-Apk-Signature") ?? "",
++    );
++    if (release.versionCode <= installed) return false;
++    const until = Number(await SecureStore.getItemAsync(reminder(release)).catch(() => null));
++    if (shouldPrompt(release, installed, manual, until, Date.now())) {
++      show({ release, phase: "offer", bytes: 0 });
++    }
++    return true;
++  } finally {
++    clearTimeout(timeout);
++  }
++}
++
++function later(release: Release) {
++  void SecureStore.setItemAsync(reminder(release), String(Date.now() + 86400000)).catch(() => {});
++  show(null);
++}
++export function dismissApk() {
++  if (transfer) {
++    transfer.abort();
++    return;
++  }
++  if (prompt) later(prompt.release);
++}
++
++export async function updateApk() {
++  if (!prompt || transfer) return;
++  const { release, phase } = prompt;
++  if (phase === "saved") {
++    later(release);
++    return;
++  }
++  const task = new AbortController();
++  transfer = task;
++  const progress = (phase: Phase, bytes = release.size) => show({ release, phase, bytes });
++  let verified = false;
++  let file: File | undefined;
++  try {
++    file = cached(release);
++    if (phase !== "permission" && phase !== "save") {
++      progress("download", 0);
++      await File.downloadFileAsync(apkOrigin + "/apk/" + release.sha256 + ".apk", file, {
++        idempotent: true,
++        signal: task.signal,
++        onProgress: ({ bytesWritten }) => {
++          if (!task.signal.aborted && transfer === task && prompt?.phase === "download") {
++            progress("download", Math.min(bytesWritten, release.size));
++          }
++        },
++      });
++    }
++    if (task.signal.aborted) return;
++    progress("verify");
++    if (file.size !== release.size || (await file.digest("SHA-256")) !== release.sha256) {
++      throw new Error("APK verification failed");
++    }
++    verified = true;
++    if (task.signal.aborted) return;
++    if (!canInstall && phase !== "save") {
++      progress("save");
++      return;
++    }
++    const finish = beginForegroundHandoff();
++    try {
++      progress("install");
++      if (native?.installUpdate) {
++        if (await native.installUpdate(release.versionCode)) later(release);
++        else progress("permission");
++      } else {
++        // Installed v3/v4 cannot launch a package installer. Export only to the chosen directory.
++        const destination = await Directory.pickDirectoryAsync().catch(() => null);
++        if (!destination) {
++          progress("save");
++          return;
++        }
++        await file.copy(destination);
++        file.delete();
++        progress("saved");
++      }
++    } finally {
++      finish();
++    }
++  } catch {
++    if (!task.signal.aborted) progress("failed");
++  } finally {
++    transfer = undefined;
++    if (task.signal.aborted) later(release);
++    if ((!verified || task.signal.aborted) && file?.exists) file.delete();
++  }
++}
+diff --git a/apps/mobile/src/features/updates/ApkUpdateDialog.tsx b/apps/mobile/src/features/updates/ApkUpdateDialog.tsx
+new file mode 100644
+--- /dev/null
++++ b/apps/mobile/src/features/updates/ApkUpdateDialog.tsx
+@@ -0,0 +1,148 @@
++import { useSyncExternalStore } from "react";
++import { Modal, Pressable, ScrollView, View } from "react-native";
++import { useLocale } from "gt-react-native";
++import * as Application from "expo-application";
++import { AppText as Text } from "../../components/ui/AppText";
++import {
++  apkName,
++  canInstall,
++  dismissApk,
++  getPrompt,
++  subscribePrompt,
++  updateApk,
++} from "./apk-updates";
++
++const size = (bytes: number) => (bytes / 1048576).toFixed(1) + " MiB";
++
++export function ApkUpdateDialog() {
++  const prompt = useSyncExternalStore(subscribePrompt, getPrompt);
++  const zh = useLocale().startsWith("zh");
++  if (!prompt) return null;
++  const { phase, release, bytes } = prompt;
++  const percent = Math.floor((100 * bytes) / release.size);
++  const downloading = phase === "download";
++  const busy = downloading || phase === "verify" || phase === "install";
++  const title = {
++    offer: zh ? "发现新版本" : "Update available",
++    download: zh ? "正在下载更新" : "Downloading update",
++    verify: zh ? "正在校验安装包" : "Verifying update",
++    install: canInstall
++      ? zh
++        ? "正在打开安装器"
++        : "Opening installer"
++      : zh
++        ? "正在保存"
++        : "Saving update",
++    permission: zh ? "允许安装更新" : "Allow installation",
++    save: zh ? "安装包已校验" : "Download verified",
++    saved: zh ? "安装包已保存" : "Update saved",
++    failed: zh ? "更新失败" : "Update failed",
++  }[phase];
++  const message = {
++    offer:
++      release.notes +
++      (canInstall
++        ? ""
++        : zh
++          ? "\n\n本次升级需要将安装包保存到手机，再从文件管理器打开。"
++          : "\n\nFor this upgrade, save the APK and open it in Files."),
++    permission: zh
++      ? "请在系统设置中允许 T3 Code 安装应用，返回后点「继续安装」。"
++      : "Allow T3 Code to install apps in Android settings. Then return here and tap Continue.",
++    save: zh
++      ? "请选择手机中的一个文件夹，例如在下载目录新建 T3Code 文件夹。"
++      : "Choose a folder on your phone, for example a new T3Code folder inside Downloads.",
++    saved: zh
++      ? "在文件管理器中打开刚才选择的文件夹，点击 " + apkName(release) + " 安装。"
++      : "Open the selected folder in Files and tap " + apkName(release) + " to install.",
++    failed: zh
++      ? "请检查家庭网络和可用空间，确认安装权限或选择空文件夹后重试。"
++      : "Check the home network, free space and install permission, or choose an empty folder and try again.",
++    download: "",
++    verify: "",
++    install: "",
++  }[phase];
++  const action =
++    phase === "failed"
++      ? zh
++        ? "重试"
++        : "Retry"
++      : phase === "permission"
++        ? zh
++          ? "继续安装"
++          : "Continue"
++        : phase === "save"
++          ? zh
++            ? "选择文件夹"
++            : "Choose folder"
++          : phase === "saved"
++            ? zh
++              ? "完成"
++              : "Done"
++            : zh
++              ? "立即更新"
++              : "Update now";
++  return (
++    <Modal
++      transparent
++      animationType="fade"
++      onRequestClose={phase === "install" ? () => {} : dismissApk}
++    >
++      <View className="flex-1 items-center justify-center bg-black/50 px-6 py-10">
++        <View className="max-h-full w-full max-w-md gap-4 rounded-3xl bg-sheet p-6">
++          <Text accessibilityRole="header" className="text-xl font-t3-bold text-foreground">
++            {title}
++          </Text>
++          <Text className="text-sm text-foreground-muted">
++            T3 Code {release.versionName} · Build {Application.nativeBuildVersion} →{" "}
++            {release.versionCode} · {size(release.size)}
++          </Text>
++          {message ? (
++            <ScrollView>
++              <Text className="text-base leading-6 text-foreground">{message}</Text>
++            </ScrollView>
++          ) : null}
++          {downloading ? (
++            <View
++              className="gap-2"
++              accessibilityRole="progressbar"
++              accessibilityValue={{ min: 0, max: 100, now: percent }}
++            >
++              <View className="h-2 overflow-hidden rounded-full bg-foreground/10">
++                <View
++                  className="h-full rounded-full bg-foreground"
++                  style={{ width: (percent + "%") as `${number}%` }}
++                />
++              </View>
++              <Text className="text-sm text-foreground-muted">
++                {size(bytes)} / {size(release.size)} · {percent}%
++              </Text>
++            </View>
++          ) : null}
++          <View className="flex-row flex-wrap justify-end gap-2">
++            {phase !== "saved" && phase !== "install" ? (
++              <Pressable
++                accessibilityRole="button"
++                className="rounded-full px-4 py-3 active:bg-foreground/10"
++                onPress={dismissApk}
++              >
++                <Text className="text-foreground">
++                  {busy ? (zh ? "取消" : "Cancel") : zh ? "稍后提醒" : "Later"}
++                </Text>
++              </Pressable>
++            ) : null}
++            {!busy ? (
++              <Pressable
++                accessibilityRole="button"
++                className="rounded-full bg-foreground px-5 py-3 active:opacity-70"
++                onPress={() => void updateApk()}
++              >
++                <Text className="font-t3-bold text-screen">{action}</Text>
++              </Pressable>
++            ) : null}
++          </View>
++        </View>
++      </View>
++    </Modal>
++  );
++}

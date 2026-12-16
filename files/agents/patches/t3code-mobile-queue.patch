@@ -1,0 +1,689 @@
+diff --git a/apps/mobile/src/features/threads/PiQueue.tsx b/apps/mobile/src/features/threads/PiQueue.tsx
+new file mode 100644
+--- /dev/null
++++ b/apps/mobile/src/features/threads/PiQueue.tsx
+@@ -0,0 +1,288 @@
++import type { OrchestrationV2QueueMessages, ProviderQueueControl } from "@t3tools/contracts";
++import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
++import {
++  isAtomCommandInterrupted,
++  squashAtomCommandFailure,
++} from "@t3tools/client-runtime/state/runtime";
++import { useEffect, useEffectEvent, useRef, useState } from "react";
++import { Keyboard, View } from "react-native";
++import { AppText as Text, AppTextInput } from "../../components/ui/AppText";
++import { Button } from "../../components/ui/Button";
++import * as Dialog from "../../components/ui/Dialog";
++import { uuidv4 } from "../../lib/uuid";
++import { threadEnvironment } from "../../state/threads";
++import { useAtomCommand } from "../../state/use-atom-command";
++import { parsePiQueueComposerCommand } from "./piQueueCommands";
++
++type Queue = OrchestrationV2QueueMessages;
++type Action = Omit<ProviderQueueControl, "revision">;
++
++export function usePiQueue(
++  thread: EnvironmentThreadShell,
++  queue: Queue | undefined,
++  enabled: boolean,
++) {
++  const [open, setOpen] = useState(false);
++  const [owner, setOwner] = useState<string | null>(null);
++  const [busy, setBusy] = useState(false);
++  const pending = useRef(false);
++  const command = useAtomCommand(threadEnvironment.controlProviderQueue, { reportFailure: false });
++  const providerThreadId = thread.activeProviderThreadId;
++  const plan = queue?.plan;
++  const editor = plan?.editor;
++  const mine = editor && editor.owner === owner ? editor : null;
++  const readOnly = !enabled || !providerThreadId || !plan;
++  const locked = readOnly || busy || !!editor;
++  function show() {
++    Keyboard.dismiss();
++    setOpen(true);
++  }
++  async function send(action: Action) {
++    if (
++      !enabled ||
++      !providerThreadId ||
++      (!plan && action.action !== "add" && action.action !== "steer")
++    ) {
++      throw new Error("Open a connected Pi session with queue controls enabled.");
++    }
++    const result = await command({
++      environmentId: thread.environmentId,
++      input: {
++        threadId: thread.id,
++        providerThreadId,
++        control: plan ? { ...action, revision: plan.revision } : action,
++      },
++    });
++    if (result._tag === "Failure") {
++      if (isAtomCommandInterrupted(result))
++        throw new Error("Operation interrupted. Check the queue before retrying.");
++      throw squashAtomCommandFailure(result);
++    }
++  }
++  async function perform(action: Action) {
++    if (pending.current) return false;
++    if (editor && action.action !== "save-edit" && action.action !== "cancel-edit") {
++      Dialog.alert("Pi queue", "Finish the active edit first.");
++      return false;
++    }
++    pending.current = true;
++    setBusy(true);
++    let success = false;
++    try {
++      await send(action);
++      success = true;
++    } catch (cause) {
++      Dialog.alert(
++        "Pi queue",
++        cause instanceof Error ? cause.message : "Check the queue before retrying.",
++      );
++    }
++    pending.current = false;
++    setBusy(false);
++    return success;
++  }
++  const renew = useEffectEvent(() => {
++    if (mine && enabled && !pending.current) {
++      void send({ action: "renew-edit", owner: mine.owner, id: mine.id }).catch(() => {
++        Dialog.alert("Pi queue", "The edit could not be renewed. Check the queue before saving.");
++      });
++    }
++  });
++  useEffect(() => {
++    if (!open || !mine) return;
++    const timer = setInterval(renew, 30000);
++    return () => clearInterval(timer);
++  }, [open, mine?.owner, mine?.id]);
++  async function edit(id: string) {
++    const next = uuidv4();
++    if (locked) return false;
++    setOwner(next);
++    show();
++    return perform({ action: "begin-edit", id, owner: next });
++  }
++  async function submit(text: string) {
++    const parsed = parsePiQueueComposerCommand(text);
++    if (!parsed) return false;
++    if (parsed.kind === "unsupported") {
++      Dialog.alert("Pi queue", parsed.message);
++      return false;
++    }
++    if (parsed.kind === "list") {
++      show();
++      return true;
++    }
++    if (parsed.kind === "edit") {
++      const latest = queue && queue.total === queue.items.length ? queue.items.at(-1) : undefined;
++      const id = parsed.id ?? latest?.id;
++      if (!id || locked) {
++        Dialog.alert("Pi queue", "Choose an available message from the queue.");
++        return false;
++      }
++      return edit(id);
++    }
++    const action = parsed.control;
++    if (action.action === "clear" || action.action === "remove") {
++      const accepted = await new Promise<boolean>((resolve) =>
++        Dialog.confirm({
++          title:
++            action.action === "clear"
++              ? "Clear all queued messages?"
++              : "Remove queued message " + action.id + "?",
++          confirmText: action.action === "clear" ? "Clear" : "Remove",
++          destructive: true,
++          onConfirm: () => resolve(true),
++          onCancel: () => resolve(false),
++        }),
++      );
++      if (!accepted) return false;
++    }
++    return perform(action);
++  }
++  return {
++    queue,
++    open,
++    show,
++    close: () => setOpen(false),
++    busy,
++    locked,
++    mine,
++    readOnly,
++    edit,
++    perform,
++    submit,
++  };
++}
++
++export function PiQueue({ model }: { model: ReturnType<typeof usePiQueue> }) {
++  const { queue, locked, mine, perform, readOnly, busy } = model;
++  const [expanded, setExpanded] = useState<string | null>(null);
++  if (!queue?.total) return null;
++  return (
++    <View className="gap-3">
++      <View className="flex-row items-center justify-between gap-2">
++        <Text className="flex-1 font-t3-bold text-foreground">
++          Pi queue · {queue.total}
++          {queue.plan?.errorHold ? " · Paused after failure" : ""}
++        </Text>
++        <Button
++          label={queue.paused ? "Resume" : "Pause"}
++          disabled={locked}
++          size="compact"
++          onPress={() => void perform({ action: "pause", paused: !queue.paused })}
++        />
++      </View>
++      {mine ? (
++        <Editor key={mine.owner} editor={mine} disabled={readOnly || busy} perform={perform} />
++      ) : queue.plan?.editor ? (
++        <Text className="text-foreground-muted">Editing in another view</Text>
++      ) : null}
++      {queue.items.map((item, index) => (
++        <View key={item.id} className="gap-1 border-t border-border pt-2">
++          <Text className="text-xs text-foreground-muted">
++            {item.id} ·{" "}
++            {item.paused || item.held
++              ? "Held"
++              : item.dispatchHead && !queue.paused
++                ? "Next"
++                : "Pending"}
++            {item.imageCount ? " · Images " + item.imageCount : ""}
++            {item.truncated ? " · Truncated preview" : ""}
++          </Text>
++          <Text
++            className="py-1 text-sm text-foreground"
++            numberOfLines={expanded === item.id ? 0 : 3}
++            onPress={() => setExpanded(expanded === item.id ? null : item.id)}
++          >
++            {item.text || (item.imageCount ? "Image only" : "No text")}
++          </Text>
++          {readOnly ? null : (
++            <View className="flex-row flex-wrap gap-1">
++              <Button
++                label="Edit"
++                size="compact"
++                disabled={locked}
++                onPress={() => void model.edit(item.id)}
++              />
++              <Button
++                label={item.paused ? "Resume" : "Hold"}
++                size="compact"
++                disabled={locked}
++                onPress={() =>
++                  void perform({ action: "row-pause", id: item.id, paused: !item.paused })
++                }
++              />
++              {([-1, 1] as const).map((direction) => (
++                <Button
++                  key={direction}
++                  label={direction < 0 ? "↑" : "↓"}
++                  accessibilityLabel={direction < 0 ? "Move up" : "Move down"}
++                  size="compact"
++                  disabled={locked || index + direction < 0 || index + direction >= queue.total}
++                  onPress={() => void perform({ action: "move", id: item.id, direction })}
++                />
++              ))}
++              <Button
++                label="Remove"
++                tone="text"
++                size="compact"
++                disabled={locked}
++                onPress={() =>
++                  Dialog.confirm({
++                    title: "Remove this message?",
++                    confirmText: "Remove",
++                    destructive: true,
++                    onConfirm: () => void perform({ action: "remove", id: item.id }),
++                  })
++                }
++              />
++            </View>
++          )}
++        </View>
++      ))}
++      {queue.total > queue.items.length ? (
++        <Text className="text-foreground-muted">
++          {queue.total - queue.items.length} more messages outside this preview
++        </Text>
++      ) : null}
++    </View>
++  );
++}
++
++function Editor({
++  editor,
++  disabled,
++  perform,
++}: {
++  editor: { id: string; owner: string; text: string };
++  disabled: boolean;
++  perform: (action: Action) => Promise<boolean>;
++}) {
++  const [text, setText] = useState(editor.text);
++  const { id, owner } = editor;
++  return (
++    <View className="gap-2">
++      <AppTextInput
++        multiline
++        accessibilityLabel="Queued message"
++        className="min-h-24 rounded-xl bg-subtle-strong p-3 text-foreground"
++        value={text}
++        onChangeText={setText}
++        editable={!disabled}
++        maxLength={65536}
++      />
++      <View className="flex-row gap-2">
++        <Button
++          label="Save"
++          tone="primary"
++          disabled={disabled}
++          onPress={() => void perform({ action: "save-edit", id, owner, text })}
++        />
++        <Button
++          label="Cancel"
++          disabled={disabled}
++          onPress={() => void perform({ action: "cancel-edit", id, owner })}
++        />
++      </View>
++    </View>
++  );
++}
+diff --git a/apps/mobile/src/features/threads/piMobile.test.ts b/apps/mobile/src/features/threads/piMobile.test.ts
+new file mode 100644
+--- /dev/null
++++ b/apps/mobile/src/features/threads/piMobile.test.ts
+@@ -0,0 +1,54 @@
++import { expect, it } from "vite-plus/test";
++import type { OrchestrationV2QueueMessages } from "@t3tools/contracts";
++import {
++  hasCompleteQueueId,
++  parsePiQueueComposerCommand,
++  piQueueCompletions,
++  piQueueTrigger,
++} from "./piQueueCommands";
++
++const queue: OrchestrationV2QueueMessages = {
++  version: 1,
++  total: 2,
++  paused: false,
++  activity: null,
++  items: ["f-1", "f-10"].map((id) => ({
++    id,
++    text: "",
++    imageCount: 1,
++    paused: false,
++    truncated: false,
++  })),
++};
++
++it("completes Pi commands only before a message body and at the cursor", () => {
++  const prefix = "/queue ed";
++  expect(piQueueTrigger(prefix, prefix.length)).toMatchObject({ rangeStart: 0, query: "queue ed" });
++  expect(piQueueTrigger(prefix, 2)).toBeNull();
++  for (const text of ["use /queue", "/queue add text", "/queue pause", "/queue steer /queue"]) {
++    expect(piQueueTrigger(text, text.length)).toBeNull();
++  }
++  expect(piQueueCompletions("ed", queue).map((item) => item.command)).toEqual(["queue edit"]);
++});
++it("uses exact message IDs and labels image-only entries", () => {
++  expect(hasCompleteQueueId("edit f-1", queue)).toBe(true);
++  expect(hasCompleteQueueId("edit f-", queue)).toBe(false);
++  expect(piQueueCompletions("remove f-1", queue)[0]).toMatchObject({
++    command: "queue remove f-1",
++    description: "Image only message",
++  });
++});
++it("retains multiline text and rejects incomplete controls without sending prompts", () => {
++  expect(parsePiQueueComposerCommand("/queue add first\nsecond ")).toEqual({
++    kind: "control",
++    control: { action: "add", text: "first\nsecond " },
++  });
++  expect(parsePiQueueComposerCommand("/queue remove")).toMatchObject({ kind: "unsupported" });
++  expect(parsePiQueueComposerCommand("/queue edit f-1")).toEqual({ kind: "edit", id: "f-1" });
++  expect(parsePiQueueComposerCommand("/queue resume")).toEqual({
++    kind: "control",
++    control: { action: "pause", paused: false },
++  });
++  expect(parsePiQueueComposerCommand("/queue")).toEqual({ kind: "list" });
++  expect(parsePiQueueComposerCommand("/other")).toBeNull();
++});
+diff --git a/apps/mobile/src/features/threads/piQueueCommands.ts b/apps/mobile/src/features/threads/piQueueCommands.ts
+new file mode 100644
+--- /dev/null
++++ b/apps/mobile/src/features/threads/piQueueCommands.ts
+@@ -0,0 +1,100 @@
++import type { OrchestrationV2QueueMessages, ProviderQueueControl } from "@t3tools/contracts";
++import type { ComposerTrigger } from "@t3tools/shared/composerTrigger";
++import type { ComposerCommandItem } from "./ComposerCommandPopover";
++
++const commands = [
++  ["add", "Queue a follow-up", " <text>"],
++  ["steer", "Guide the current run before follow-ups", " <text>"],
++  ["list", "Show queued follow-ups", ""],
++  ["edit", "Edit a message or the last follow-up", " [id]"],
++  ["remove", "Remove one follow-up", " <id>"],
++  ["pause", "Pause delivery", ""],
++  ["resume", "Resume delivery", ""],
++  ["clear", "Confirm clearing all pending messages", ""],
++] as const;
++
++// Only complete a command at the start of a prompt, never words in its message body.
++export function piQueueTrigger(text: string, cursor: number): ComposerTrigger | null {
++  if (cursor !== text.length || !text.startsWith("/queue")) return null;
++  const match = /^\/queue[ \t]+((?:edit|remove)[ \t]+\S*|[a-z]*)$/.exec(text);
++  if (!match) return null;
++  const query = match[1]!;
++  if (commands.some(([name, , argument]) => name === query && !argument)) return null;
++  return { kind: "slash-command", query: "queue " + query, rangeStart: 0, rangeEnd: cursor };
++}
++
++// An exact ID wins even when it is also a prefix of another ID (e.g. f-1 and f-10).
++export function hasCompleteQueueId(query: string, queue: OrchestrationV2QueueMessages | undefined) {
++  const id = /^(?:edit|remove)[ \t]+(\S+)$/.exec(query)?.[1];
++  return id !== undefined && queue?.items.some((item) => item.id === id) === true;
++}
++
++type QueueItem = OrchestrationV2QueueMessages["items"][number];
++export function queuePreview(item: QueueItem): string {
++  const text = item.text.trim().replace(/\s+/g, " ");
++  return text || (item.imageCount ? "Image only message" : "No text");
++}
++
++export function piQueueCompletions(
++  query: string,
++  queue: OrchestrationV2QueueMessages | undefined,
++): Extract<ComposerCommandItem, { type: "slash-command" }>[] {
++  const target = /^(edit|remove)[ \t]+(\S*)$/.exec(query);
++  if (target) {
++    const [, action, prefix = ""] = target;
++    return (queue?.items ?? [])
++      .filter((item) => item.id.startsWith(prefix))
++      .map((item) => ({
++        id: "pi-queue:" + action + ":" + item.id,
++        type: "slash-command",
++        label: item.id,
++        description: (item.paused ? "Held · " : "") + queuePreview(item).slice(0, 160),
++        command: "queue " + action + " " + item.id,
++      }));
++  }
++  return commands
++    .filter(([name]) => name.startsWith(query))
++    .map(([name, description, argument]) => ({
++      id: "pi-queue:" + name,
++      type: "slash-command",
++      label: name + argument,
++      description,
++      command: "queue " + name,
++    }));
++}
++
++type PiQueueComposerCommand =
++  | { readonly kind: "control"; readonly control: Omit<ProviderQueueControl, "revision"> }
++  | { readonly kind: "list" }
++  | { readonly kind: "edit"; readonly id?: string }
++  | { readonly kind: "unsupported"; readonly message: string };
++
++export function parsePiQueueComposerCommand(prompt: string): PiQueueComposerCommand | null {
++  if (prompt.trimEnd() === "/pause")
++    return { kind: "control", control: { action: "pause", paused: true } };
++  const match = /^\/queue(?:[ \t]+([\s\S]*))?$/.exec(prompt);
++  if (!match) return null;
++  const args = match[1] ?? "";
++  const action = args.trim();
++  if (!action || action === "list") return { kind: "list" };
++  const message = /^(add|steer)(?:[ \t]+([\s\S]*))?$/.exec(args);
++  if (message) {
++    const name = message[1] === "add" ? "add" : "steer";
++    if (!message[2]?.trim())
++      return { kind: "unsupported", message: "/queue " + name + " requires message text." };
++    return { kind: "control", control: { action: name, text: message[2] } };
++  }
++  if (action === "pause" || action === "resume")
++    return { kind: "control", control: { action: "pause", paused: action === "pause" } };
++  if (action === "clear") return { kind: "control", control: { action: "clear" } };
++  if (action === "edit") return { kind: "edit" };
++  const row = /^(edit|remove)[ \t]+(\S+)$/.exec(action);
++  if (row)
++    return row[1] === "edit"
++      ? { kind: "edit", id: row[2]! }
++      : { kind: "control", control: { action: "remove", id: row[2]! } };
++  return {
++    kind: "unsupported",
++    message: "Use /queue and the menu to choose an action or message ID.",
++  };
++}
+diff --git a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx b/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
+--- a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
++++ b/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
+@@ -1,5 +1,10 @@
+ import { ChildThreadApprovals } from "./ChildThreadApprovals";
+-import { GoalTasksSheet } from "./GoalTasksSheet";
++import { GoalTasks } from "./GoalTasksSheet";
++import { PiQueue, usePiQueue } from "./PiQueue";
++import { PiContext } from "./PiContext";
++import { Sheet } from "../../components/ui/Sheet";
++import { AppText } from "../../components/ui/AppText";
++import { ScrollView } from "react-native";
+ import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
+ import { useOpenThreadInspector } from "./thread-inspector-navigation";
+ import { useSidebarWorkspaceTabs } from "../layout/workspace/useSystemWorkspaceTabBar";
+@@ -779,20 +784,28 @@
+     props.selectedThread.pendingBackgroundTasks,
+     messages,
+   );
+-  const [openGoalKey, setOpenGoalKey] = useState<string | null>(null);
+-  const goalTasks = props.extensionStatuses?.find(
+-    (status) => status.goalTasks !== undefined,
+-  )?.goalTasks;
++  const goalTasks = props.extensionStatuses?.find((status) => status.goalTasks)?.goalTasks;
++  const queue = props.extensionStatuses?.find((status) => status.key === "queue")?.queueMessages;
++  const context = props.extensionStatuses?.find((status) => status.piContext)?.piContext;
++  const pi = usePiQueue(props.selectedThread, queue, props.canOperateThread);
++  const currentTask = goalTasks?.tasks.find((task) => task.id === goalTasks.currentTaskId);
++  const summary = [
++    queue?.total ? (queue.paused ? "Paused " : "Queue ") + queue.total : null,
++    context?.tokens != null && context.contextWindow
++      ? Math.round((100 * context.tokens) / context.contextWindow) + "%"
++      : null,
++    goalTasks
++      ? goalTasks.completed + "/" + goalTasks.total + " " + (currentTask?.title ?? goalTasks.title)
++      : null,
++  ]
++    .filter(Boolean)
++    .join(" · ");
+-  const extensionStatus = props.extensionStatuses?.length
++  const statuses = props.extensionStatuses?.filter((status) => status.queueMessages?.total !== 0);
++  const extensionStatus = statuses?.length
+     ? {
+-        label: `Pi · ${props.extensionStatuses.map((status) => status.text).join(" · ")}`,
+-        onPress: () =>
+-          goalTasks
+-            ? setOpenGoalKey(`${selectedThreadKey}:${goalTasks.goalId}`)
+-            : Dialog.alert(
+-                "Pi",
+-                props.extensionStatuses?.map((status) => status.text).join("\n\n"),
+-              ),
++        label:
++          "Pi · " + (summary || statuses.map((status) => status.text).join(" · ")),
++        onPress: pi.show,
+       }
+     : null;
+   const backgroundLine = ((): ThreadStatusLineModel | null => {
+@@ -2022,6 +2035,8 @@
+                         }
+                         serverConfig={props.serverConfig}
+                         queueCount={props.selectedThreadQueueCount}
++                        piQueue={queue}
++                        onPiCommand={pi.submit}
+                         activeThreadBusy={props.activeThreadBusy}
+                         redirectsApproval={
+                           props.activePendingApprovals.length > 0 &&
+@@ -2083,12 +2098,33 @@
+           </ComposerPopoverHost>
+         </KeyboardStickyView>
+       ) : null}
+-      {goalTasks && openGoalKey === `${selectedThreadKey}:${goalTasks.goalId}` ? (
+-        <GoalTasksSheet
+-          key={goalTasks.goalId}
+-          goal={goalTasks}
+-          onClose={() => setOpenGoalKey(null)}
+-        />
++      {pi.open ? (
++        <Sheet
++          title="Pi"
++          onClose={pi.close}
++          dismissDisabled={pi.busy || (!!pi.mine && !pi.readOnly)}
++        >
++          <ScrollView
++            contentInsetAdjustmentBehavior="automatic"
++            keyboardShouldPersistTaps="handled"
++            className="flex-1"
++          >
++            <View className="gap-6 px-5 py-4">
++              <PiQueue model={pi} />
++              {goalTasks ? <GoalTasks key={goalTasks.goalId} goal={goalTasks} /> : null}
++              {context ? <PiContext usage={context} /> : null}
++              {props.extensionStatuses
++                ?.filter(
++                  (status) => !status.piContext && !status.goalTasks && !status.queueMessages,
++                )
++                .map((status) => (
++                  <AppText key={status.key} className="text-sm text-foreground-muted">
++                    {status.text}
++                  </AppText>
++                ))}
++            </View>
++          </ScrollView>
++        </Sheet>
+       ) : null}
+     </View>
+   );
+diff --git a/apps/mobile/src/features/threads/ThreadComposer.tsx b/apps/mobile/src/features/threads/ThreadComposer.tsx
+--- a/apps/mobile/src/features/threads/ThreadComposer.tsx
++++ b/apps/mobile/src/features/threads/ThreadComposer.tsx
+@@ -1,3 +1,5 @@
++import type { OrchestrationV2QueueMessages } from "@t3tools/contracts";
++import { parsePiQueueComposerCommand } from "./piQueueCommands";
+ import { Button } from "../../components/ui/Button";
+ import * as Dialog from "../../components/ui/Dialog";
+ import type { ComposerTextPaste } from "../../native/T3ComposerEditor.types";
+@@ -179,6 +181,8 @@
+   readonly canSteerActiveTurn: boolean;
+   readonly hidden: boolean;
+   readonly editorRef?: RefObject<ComposerEditorHandle | null>;
++  readonly piQueue?: OrchestrationV2QueueMessages | undefined;
++  readonly onPiCommand?: (text: string) => Promise<boolean>;
+   readonly onChangeDraftMessage: (value: string) => void;
+   readonly onPickDraftMedia: () => Promise<void>;
+   readonly onPickDraftFiles: () => Promise<void>;
+@@ -451,6 +455,7 @@
+     pullRequestRepository: project?.repositoryIdentity?.displayName ?? null,
+     threadPullRequests: props.selectedThread.pullRequests,
+     selectedProviderStatus,
++    piQueue: props.piQueue,
+     hasThread: !props.isDraft,
+     hasCompactableConversation: props.hasCompactableConversation,
+     onChangeDraftMessage: props.onChangeDraftMessage,
+@@ -594,6 +599,33 @@
+         )
+       );
+     };
++    if (
++      queuedEdit === null &&
++      !props.redirectsApproval &&
++      selectedProviderStatus?.driver === "pi" &&
++      parsePiQueueComposerCommand(draftAtSend.text)
++    ) {
++      const submit = props.onPiCommand;
++      if (
++        !submit ||
++        props.isDraft ||
++        !props.canOperateThread ||
++        draftAtSend.attachments.length ||
++        draftAtSend.context?.records.length
++      ) {
++        Dialog.alert(
++          "Pi queue",
++          "Use a connected Pi thread without attachments or additional context.",
++        );
++      } else if (stillSendable()) {
++        const result = await settlePromise(() => submit(draftAtSend.text));
++        if (AsyncResult.isFailure(result))
++          Dialog.alert("Pi queue", "Check delivery before retrying.");
++        else if (result.value && stillSendable()) setComposerDraftText(composerDraftKey, "");
++      }
++      inFlightThreadIdsRef.current.delete(threadKey);
++      return;
++    }
+     const sent = await settlePromise(() => onSendMessage(followUp, stillSendable));
+     inFlightThreadIdsRef.current.delete(threadKey);
+     if (AsyncResult.isFailure(sent)) {
+diff --git a/apps/mobile/src/features/threads/use-composer-command-menu.ts b/apps/mobile/src/features/threads/use-composer-command-menu.ts
+--- a/apps/mobile/src/features/threads/use-composer-command-menu.ts
++++ b/apps/mobile/src/features/threads/use-composer-command-menu.ts
+@@ -1,3 +1,5 @@
++import { hasCompleteQueueId, piQueueCompletions, piQueueTrigger } from "./piQueueCommands";
++import type { OrchestrationV2QueueMessages } from "@t3tools/contracts";
+ import { threadPullRequestKeyOf } from "@t3tools/client-runtime/thread-pull-requests";
+ import * as Dialog from "../../components/ui/Dialog";
+ import type {
+@@ -168,7 +170,18 @@
+       description: resolve(msg("Start a fresh session")),
+     });
+   }
++  const pi = input.hasThread && input.selectedProviderStatus?.driver === "pi";
++  if (pi && "queue".includes(query)) {
++    items.push({
++      id: "cmd:queue",
++      type: "slash-command",
++      command: "queue",
++      label: "/queue",
++      description: "Manage Pi follow-ups",
++    });
++  }
+   for (const command of input.selectedProviderStatus?.slashCommands ?? []) {
++    if (pi && (command.name === "queue" || command.name === "queue-control")) continue;
+     if (!command.name.toLowerCase().includes(query)) continue;
+     if (command.name === "clear" && input.offersFreshSession) continue;
+     if (command.name === "compact" && !input.hasCompactableConversation) continue;
+@@ -271,6 +284,7 @@
+   pullRequestRepository = null,
+   threadPullRequests,
+   selectedProviderStatus,
++  piQueue,
+   hasThread,
+   hasCompactableConversation,
+   offersUsageLimits = false,
+@@ -297,6 +311,7 @@
+   readonly pullRequestRepository?: string | null;
+   readonly threadPullRequests?: ReadonlyArray<ThreadPullRequestLink>;
+   readonly selectedProviderStatus: ServerProvider | null;
++  readonly piQueue?: OrchestrationV2QueueMessages | undefined;
+   readonly hasThread: boolean;
+   readonly hasCompactableConversation: boolean;
+   readonly offersUsageLimits?: boolean;
+@@ -360,6 +375,10 @@
+     if (!enabled || selection.start !== selection.end) {
+       return null;
+     }
++    if (hasThread && selectedProviderStatus?.driver === "pi") {
++      const queueTrigger = piQueueTrigger(draftMessage, selection.end);
++      if (queueTrigger) return queueTrigger;
++    }
+     return detectComposerMenuTrigger(draftMessage, selection.end);
+   })();
+   const pathSearch = useComposerPathSearch({
+@@ -408,6 +427,10 @@
+     }
+ 
+     if (trigger.kind === "slash-command") {
++      if (trigger.query.startsWith("queue ")) {
++        const query = trigger.query.slice(6);
++        return hasCompleteQueueId(query, piQueue) ? [] : piQueueCompletions(query, piQueue);
++      }
+       const q = trigger.query.toLowerCase();
+       const visibleSkills = getProviderSkillsForSlashMenu(skills, true);
+       const commandItems = buildComposerSlashCommandItems(

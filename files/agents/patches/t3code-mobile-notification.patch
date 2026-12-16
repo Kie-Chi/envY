@@ -1,0 +1,774 @@
+diff --git a/apps/mobile/src/features/agent-awareness/notificationDiagnostics.ts b/apps/mobile/src/features/agent-awareness/notificationDiagnostics.ts
+new file mode 100644
+--- /dev/null
++++ b/apps/mobile/src/features/agent-awareness/notificationDiagnostics.ts
+@@ -0,0 +1,84 @@
++import { useSyncExternalStore } from "react";
++
++// Only literal codes may cross the boundary into the UI or clipboard.
++const firebaseCodes = [
++  "FIS_AUTH_ERROR",
++  "SERVICE_NOT_AVAILABLE",
++  "MISSING_INSTANCEID_SERVICE",
++  "AUTHENTICATION_FAILED",
++  "TOO_MANY_REGISTRATIONS",
++  "INTERNAL_SERVER_ERROR",
++  "INVALID_SENDER",
++  "INVALID_PARAMETERS",
++  "E_REGISTRATION_FAILED",
++] as const;
++
++export type NotificationFailure =
++  | (typeof firebaseCodes)[number]
++  | "NETWORK_ERROR"
++  | "FIREBASE_NOT_INITIALIZED"
++  | "TOKEN_UNAVAILABLE"
++  | "PERMISSION_ERROR"
++  | "SESSION_UNAVAILABLE"
++  | "RELAY_UNAVAILABLE"
++  | "RELAY_REJECTED";
++
++export function firebaseFailure(error: unknown): NotificationFailure {
++  const detail = typeof error === "object" && error !== null ? error : null;
++  const code = detail && "code" in detail && typeof detail.code === "string" ? detail.code : "";
++  const message = detail && "message" in detail ? detail.message : error;
++  const text = typeof message === "string" ? message : "";
++  if (
++    /UnknownHostException|SocketTimeoutException|network error|network request failed|timed? ?out/i.test(
++      text,
++    )
++  ) {
++    return "NETWORK_ERROR";
++  }
++  if (/FirebaseApp is not initialized|Unable to get Firebase Messaging instance/i.test(text)) {
++    return "FIREBASE_NOT_INITIALIZED";
++  }
++  // Expo wraps the more specific native error in E_REGISTRATION_FAILED.
++  return (
++    firebaseCodes.find((known) => text.includes(known) || code === known) ?? "TOKEN_UNAVAILABLE"
++  );
++}
++
++type NotificationEvent =
++  | "FCM ready"
++  | "FCM rotated"
++  | "FCM cached"
++  | "Relay ready"
++  | "Relay missing token"
++  | "Retry paused"
++  | "Retry stopped"
++  | `Retry in ${number}s`
++  | `Retry ${number}`
++  | `${"FCM" | "Relay" | "Permission"} ${NotificationFailure}`;
++
++// Session only. Never store messages, account data, request bodies or tokens.
++let entries: readonly string[] = [];
++const listeners = new Set<() => void>();
++
++export function recordNotificationEvent(event: NotificationEvent) {
++  entries = [...entries.slice(-31), `${new Date().toISOString()}  ${event}`];
++  for (const listener of listeners) listener();
++}
++
++export function clearNotificationDiagnostics() {
++  entries = [];
++  for (const listener of listeners) listener();
++}
++
++export const notificationDiagnostics = () => entries;
++
++function subscribe(listener: () => void) {
++  listeners.add(listener);
++  return () => {
++    listeners.delete(listener);
++  };
++}
++
++export function useNotificationDiagnostics() {
++  return useSyncExternalStore(subscribe, notificationDiagnostics, notificationDiagnostics);
++}
+diff --git a/apps/mobile/src/features/agent-awareness/remoteRegistration.ts b/apps/mobile/src/features/agent-awareness/remoteRegistration.ts
+--- a/apps/mobile/src/features/agent-awareness/remoteRegistration.ts
++++ b/apps/mobile/src/features/agent-awareness/remoteRegistration.ts
+@@ -48,6 +48,12 @@
+ } from "./agentLiveActivity";
+ import { resolveCloudPublicConfig } from "../cloud/publicConfig";
+ import { supportsAgentAwarenessPush } from "./capabilities";
++import {
++  clearNotificationDiagnostics,
++  firebaseFailure,
++  recordNotificationEvent,
++  type NotificationFailure,
++} from "./notificationDiagnostics";
+ import { makeRelayDeviceRegistrationRequest, resolveApsEnvironment } from "./registrationPayload";
+ 
+ const REMOTE_ACTIVITY_REGISTRATION_RETRY_MS = 15_000;
+@@ -155,6 +161,55 @@
+   readonly context: string;
+ } | null = null;
+ 
++const ANDROID_PUSH_RETRY_SECONDS = [5, 15, 30, 60];
++let pushRetry: ReturnType<typeof setTimeout> | null = null;
++let pushRetryAttempt = 0;
++let pushRetryPaused = false;
++let notificationFailure: NotificationFailure | null = null;
++
++export function notificationRegistrationIssue() {
++  return { code: notificationFailure, retrying: pushRetry !== null };
++}
++
++function cancelPushRetry() {
++  if (pushRetry !== null) clearTimeout(pushRetry);
++  pushRetry = null;
++}
++
++function resetPushRecovery() {
++  cancelPushRetry();
++  pushRetryAttempt = 0;
++  notificationFailure = null;
++}
++
++function schedulePushRetry(generation: number) {
++  if (!relayTokenProvider || pushRetryPaused || pushRetry !== null) return;
++  const seconds = ANDROID_PUSH_RETRY_SECONDS[pushRetryAttempt];
++  if (seconds === undefined) {
++    recordNotificationEvent("Retry stopped");
++    return;
++  }
++  recordNotificationEvent(`Retry in ${seconds}s`);
++  pushRetry = setTimeout(() => {
++    pushRetry = null;
++    if (generation !== deviceRegistrationGeneration || !relayTokenProvider || pushRetryPaused)
++      return;
++    recordNotificationEvent(`Retry ${++pushRetryAttempt}`);
++    enqueueDeviceRegistration({}, "Android push registration retry failed");
++  }, seconds * 1_000);
++}
++
++function relayFailure(error: AgentAwarenessRegistrationError): NotificationFailure {
++  if (error._tag === "AgentAwarenessOperationError") return "SESSION_UNAVAILABLE";
++  if (
++    error._tag === "ManagedRelayRequestTimeoutError" ||
++    (error._tag === "ManagedRelayRequestFailedError" && error.transportFailed)
++  ) {
++    return "NETWORK_ERROR";
++  }
++  return "RELAY_REJECTED";
++}
++
+ interface DeviceRegistrationInput {
+   readonly observedPushToken?: string;
+ }
+@@ -209,6 +264,12 @@
+     if (provider) {
+       publishWidget({ kind: "loading" });
+     }
++    if (Platform.OS === "android") {
++      resetPushRecovery();
++      clearNotificationDiagnostics();
++      pushRetryPaused = AppState.currentState === "background";
++      setRegistrationStatus("unknown", false);
++    }
+     androidDeviceReplayedAt = null;
+     deviceRegistrationGeneration++;
+     activeDeviceRegistration = null;
+@@ -243,7 +304,11 @@
+     "active live activity registration after cloud sign-in failed",
+   );
+   if (isExistingIdentity) {
+-    if (registrationStatus !== "registered") {
++    if (
++      pushRetry === null &&
++      (registrationStatus !== "registered" ||
++        (Platform.OS === "android" && !registeredWithPushToken && supportsAgentAwarenessPush()))
++    ) {
+       enqueueDeviceRegistration({}, "device registration retry after cloud session refresh failed");
+     }
+     return;
+@@ -253,6 +318,7 @@
+ 
+ // Provider remounts retain a valid relay registration; teardown must preserve it and lock-screen activities.
+ export function releaseAgentAwarenessRelayTokenProvider(): void {
++  resetPushRecovery();
+   relayTokenProvider = null;
+   relayTokenProviderIdentity = null;
+   deviceRegistrationGeneration++;
+@@ -279,7 +345,7 @@
+ }
+ 
+ const nativePushTokenRegistration = Effect.fn("remoteRegistration.nativePushTokenRegistration")(
+-  function* (observedPushToken?: string) {
++  function* (generation: number, observedPushToken?: string) {
+     if (!canRegisterPushNotifications() || !supportsAgentAwarenessPush()) {
+       return { notificationsEnabled: false, pushToken: null, notificationPermissionGranted: false };
+     }
+@@ -310,6 +376,7 @@
+             Effect.orElseSucceed(() => false),
+           )
+         : true);
++    if (generation !== deviceRegistrationGeneration) return null;
+     if (observedPushToken) {
+       lastNativePushToken = observedPushToken;
+       nativePushTokenRotations++;
+@@ -320,6 +387,7 @@
+       };
+     }
+     const rotationsBeforeLookup = nativePushTokenRotations;
++    let failure: NotificationFailure | null = null;
+     const token = yield* Effect.tryPromise({
+       try: () => Notifications.getDevicePushTokenAsync(),
+       catch: (cause) =>
+@@ -330,11 +398,13 @@
+     }).pipe(
+       Effect.tapError((error) =>
+         Effect.sync(() => {
+-          logRegistrationError("native push token lookup failed", error);
++          if (Platform.OS === "android") failure = firebaseFailure(error.cause);
++          else logRegistrationError("native push token lookup failed", error);
+         }),
+       ),
+       Effect.orElseSucceed(() => null),
+     );
++    if (generation !== deviceRegistrationGeneration) return null;
+     const lookedUpPushToken =
+       token?.type === Platform.OS && typeof token.data === "string" && token.data.trim().length > 0
+         ? token.data.trim()
+@@ -344,10 +414,16 @@
+       lastNativePushToken = lookedUpPushToken;
+     }
+     const pushToken = lastNativePushToken;
++    if (Platform.OS === "android" && !lookedUpPushToken) {
++      failure ??= "TOKEN_UNAVAILABLE";
++      recordNotificationEvent(`FCM ${failure}`);
++      if (pushToken) recordNotificationEvent("FCM cached");
++    }
+     // A missing token must not disable notifications the relay accepted.
+     return {
+       notificationsEnabled: alertsEnabled,
+       pushToken,
++      failure,
+       notificationPermissionGranted: permissions.granted,
+     };
+   },
+@@ -648,6 +724,9 @@
+ 
+   const next = pendingDeviceRegistration;
+   pendingDeviceRegistration = null;
++  // Expo emits onNewToken for every successful lookup. An echo queued before
++  // the promise settled must not bypass the relay retry timer.
++  if (Platform.OS === "android" && next.input.observedPushToken === lastNativePushToken) return;
+   const generation = deviceRegistrationGeneration;
+   if (registrationStatus !== "registered") {
+     setRegistrationStatus("pending");
+@@ -692,6 +771,10 @@
+     : { input, context };
+   startPendingDeviceRegistration();
+ }
++
++// Expo also emits a token event on a successful lookup. Serialize relay writes
++// (including manual refreshes) so both paths see the same persisted signature.
++const androidRelayLock = Semaphore.makeUnsafe(1);
+ 
+ const registerDevice = Effect.fn("remoteRegistration.registerDevice")(function* (
+   input: RegisterDeviceInput = {},
+@@ -735,12 +818,33 @@
+       preferences.liveActivitiesEnabled !== false,
+     );
+   }
+-  const pushTokenRegistration = yield* nativePushTokenRegistration(input?.observedPushToken);
++  const androidPush = Platform.OS === "android" && supportsAgentAwarenessPush();
++  const pushTokenRegistration = yield* nativePushTokenRegistration(
++    expectedGeneration,
++    input.observedPushToken,
++  ).pipe(
++    Effect.tapError(() =>
++      Effect.sync(() => {
++        if (!androidPush || expectedGeneration !== deviceRegistrationGeneration) return;
++        notificationFailure = "PERMISSION_ERROR";
++        recordNotificationEvent("Permission PERMISSION_ERROR");
++      }),
++    ),
++  );
++  if (!pushTokenRegistration || expectedGeneration !== deviceRegistrationGeneration) return;
++  const { notificationPermissionGranted, pushToken } = pushTokenRegistration;
++  if (androidPush) {
++    cancelPushRetry();
++    if (!notificationPermissionGranted) resetPushRecovery();
++    if (pushToken && !pushTokenRegistration.failure) {
++      recordNotificationEvent(input.observedPushToken ? "FCM rotated" : "FCM ready");
++    }
++  }
+   const bundleId =
+     Platform.OS === "android"
+       ? Constants.expoConfig?.android?.package?.trim()
+       : Constants.expoConfig?.ios?.bundleIdentifier?.trim();
+-  yield* registerDeviceWithRelay(
++  const register = registerDeviceWithRelay(
+     makeRelayDeviceRegistrationRequest({
+       deviceId,
+       label:
+@@ -765,6 +869,41 @@
+     }),
+     expectedGeneration,
+   );
++  if (!androidPush) return yield* register;
++  yield* androidRelayLock.withPermit(
++    Effect.gen(function* () {
++      // A newer rotation or a different account owns the next registration.
++      if (expectedGeneration !== deviceRegistrationGeneration || pushToken !== lastNativePushToken)
++        return;
++      const result = yield* Effect.result(register);
++      if (expectedGeneration !== deviceRegistrationGeneration) return;
++      if (result._tag === "Failure") {
++        notificationFailure = relayFailure(result.failure);
++        recordNotificationEvent(`Relay ${notificationFailure}`);
++        if (
++          notificationPermissionGranted &&
++          (!pushToken ||
++            notificationFailure === "NETWORK_ERROR" ||
++            notificationFailure === "SESSION_UNAVAILABLE")
++        )
++          schedulePushRetry(expectedGeneration);
++        return yield* result.failure;
++      }
++      if (registrationStatus !== "registered") {
++        notificationFailure = readRelayConfig() ? "SESSION_UNAVAILABLE" : "RELAY_UNAVAILABLE";
++        recordNotificationEvent(`Relay ${notificationFailure}`);
++        if (notificationPermissionGranted && readRelayConfig())
++          schedulePushRetry(expectedGeneration);
++      } else if (!pushToken) {
++        notificationFailure = pushTokenRegistration.failure ?? "TOKEN_UNAVAILABLE";
++        recordNotificationEvent("Relay missing token");
++        if (notificationPermissionGranted) schedulePushRetry(expectedGeneration);
++      } else {
++        resetPushRecovery();
++        recordNotificationEvent("Relay ready");
++      }
++    }),
++  );
+ });
+ 
+ function ensurePushTokenListener(): void {
+@@ -778,6 +917,10 @@
+       typeof token.data === "string" &&
+       token.data.trim().length > 0
+     ) {
++      if (Platform.OS === "android") {
++        if (token.data.trim() === lastNativePushToken) return;
++        cancelPushRetry();
++      }
+       enqueueDeviceRegistration(
+         { observedPushToken: token.data.trim() },
+         "native push token rotation registration failed",
+@@ -792,6 +935,12 @@
+   }
+ 
+   appStateSubscription = AppState.addEventListener("change", (state) => {
++    if (Platform.OS === "android") {
++      pushRetryPaused = state !== "active";
++      if (pushRetryPaused && pushRetry !== null) recordNotificationEvent("Retry paused");
++      cancelPushRetry();
++      if (!pushRetryPaused) pushRetryAttempt = 0;
++    }
+     if (state !== "active") {
+       return;
+     }
+@@ -844,6 +993,7 @@
+ > {
+   return Effect.suspend(() => {
+     const generation = deviceRegistrationGeneration;
++    resetPushRecovery();
+     return registerDevice(undefined, generation).pipe(
+       Effect.catch((error) =>
+         Effect.sync(() => {
+@@ -876,6 +1026,9 @@
+ }
+ 
+ export function __resetAgentAwarenessRemoteRegistrationForTest(): void {
++  resetPushRecovery();
++  clearNotificationDiagnostics();
++  pushRetryPaused = false;
+   pushTokenSubscription?.remove();
+   pushTokenSubscription = null;
+   appStateSubscription?.remove();
+diff --git a/apps/mobile/src/features/agent-awareness/remoteRegistration.test.ts b/apps/mobile/src/features/agent-awareness/remoteRegistration.test.ts
+--- a/apps/mobile/src/features/agent-awareness/remoteRegistration.test.ts
++++ b/apps/mobile/src/features/agent-awareness/remoteRegistration.test.ts
+@@ -39,6 +39,7 @@
+   __resetAgentAwarenessRemoteRegistrationForTest,
+   agentAwarenessNotificationsReady,
+   getAgentAwarenessRegistrationStatus,
++  notificationRegistrationIssue,
+   refreshActiveLiveActivityRemoteRegistration,
+   refreshAgentAwarenessRegistration,
+   registerLiveActivityPushToken,
+@@ -52,6 +53,7 @@
+ import * as Notifications from "expo-notifications";
+ import { Platform } from "react-native";
+ import { configureAndroidAgentNotifications } from "./androidNotifications";
++import { firebaseFailure, notificationDiagnostics } from "./notificationDiagnostics";
+ 
+ vi.mock("./androidNotifications", () => ({
+   supportsAndroidAgentNotifications: vi.fn(() => true),
+@@ -1028,6 +1030,236 @@
+     },
+   );
+ 
++  describe("Android notification recovery", () => {
++    const lookup = vi.mocked(Notifications.getDevicePushTokenAsync);
++    const signIn = (account = "user-a") =>
++      setAgentAwarenessRelayTokenProvider(() => Promise.resolve("private-session"), account);
++    const log = () => notificationDiagnostics().join("\n");
++    const drain = () =>
++      runBackgroundOperations().pipe(
++        Effect.provideService(FetchHttpClient.Fetch, globalThis.fetch),
++        Effect.provide(layerRelayTest),
++      );
++
++    beforeEach(() => {
++      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
++      lookup
++        .mockClear()
++        .mockRejectedValue(
++          Object.assign(
++            new Error(
++              "Fetching the token failed: java.io.IOException: SERVICE_NOT_AVAILABLE private-data",
++            ),
++            { code: "E_REGISTRATION_FAILED" },
++          ),
++        );
++      return () => {
++        __resetAgentAwarenessRemoteRegistrationForTest();
++        vi.useRealTimers();
++      };
++    });
++
++    it.effect("retries partial registrations and redacts native, device and session data", () =>
++      Effect.gen(function* () {
++        const registrations = stubAndroidDeviceRelay();
++        signIn();
++        yield* drain();
++        expect(getAgentAwarenessRegistrationStatus()).toBe("registered");
++        expect(notificationRegistrationIssue()).toEqual({
++          code: "SERVICE_NOT_AVAILABLE",
++          retrying: true,
++        });
++        signIn();
++        yield* drain();
++        vi.advanceTimersByTime(4_999);
++        yield* drain();
++        expect(lookup).toHaveBeenCalledTimes(1);
++        lookup.mockResolvedValue({ type: "android", data: "private-fcm" });
++        vi.advanceTimersByTime(1);
++        yield* drain();
++        expect(agentAwarenessNotificationsReady()).toBe(true);
++        expect(registrations).toHaveLength(2);
++        expect(registrations[1]).toMatchObject({ pushToken: "private-fcm" });
++        expect(notificationRegistrationIssue()).toEqual({ code: null, retrying: false });
++        expect(log()).toMatch(/FCM SERVICE_NOT_AVAILABLE[\s\S]*Retry 1[\s\S]*Relay ready/);
++        expect(log()).not.toMatch(/private|device-1|user-a|java.io/);
++        vi.advanceTimersByTime(120_000);
++        yield* drain();
++        expect(lookup).toHaveBeenCalledTimes(2);
++      }),
++    );
++
++    it.effect("bounds retries at 5, 15, 30 and 60 seconds and recovers on session refresh", () =>
++      Effect.gen(function* () {
++        stubAndroidDeviceRelay();
++        lookup.mockResolvedValue({ type: "android", data: " " });
++        signIn();
++        yield* drain();
++        for (const seconds of [5, 15, 30, 60]) {
++          const calls = lookup.mock.calls.length;
++          vi.advanceTimersByTime(seconds * 1000 - 1);
++          yield* drain();
++          expect(lookup).toHaveBeenCalledTimes(calls);
++          vi.advanceTimersByTime(1);
++          yield* drain();
++          expect(lookup).toHaveBeenCalledTimes(calls + 1);
++        }
++        expect(notificationRegistrationIssue()).toEqual({
++          code: "TOKEN_UNAVAILABLE",
++          retrying: false,
++        });
++        vi.advanceTimersByTime(300_000);
++        yield* drain();
++        expect(lookup).toHaveBeenCalledTimes(5);
++        expect(log()).toContain("Retry stopped");
++        lookup.mockResolvedValue({ type: "android", data: "recovered" });
++        signIn();
++        yield* drain();
++        expect(agentAwarenessNotificationsReady()).toBe(true);
++      }),
++    );
++
++    it.effect("pauses in the background, then reconciles foreground and rotation once", () =>
++      Effect.gen(function* () {
++        const registrations = stubAndroidDeviceRelay();
++        signIn();
++        yield* drain();
++        appStateMock.listeners[0]!("background");
++        vi.advanceTimersByTime(60_000);
++        yield* drain();
++        expect(lookup).toHaveBeenCalledTimes(1);
++        appStateMock.listeners[0]!("active");
++        yield* drain();
++        expect(lookup).toHaveBeenCalledTimes(2);
++        const listener = vi.mocked(Notifications.addPushTokenListener).mock.calls.at(-1)![0];
++        listener({ type: "android", data: "new-token" });
++        yield* drain();
++        listener({ type: "android", data: "new-token" });
++        vi.advanceTimersByTime(60_000);
++        yield* drain();
++        expect(registrations).toHaveLength(2);
++        expect(agentAwarenessNotificationsReady()).toBe(true);
++        expect(lookup).toHaveBeenCalledTimes(2);
++        expect(log()).not.toContain("Retry 1");
++      }),
++    );
++
++    it.effect.each(["sign-out", "detach", "switch"])("cancels old retries on %s", (operation) =>
++      Effect.gen(function* () {
++        stubAndroidDeviceRelay();
++        signIn();
++        yield* drain();
++        if (operation === "detach") releaseAgentAwarenessRelayTokenProvider();
++        if (operation === "sign-out") setAgentAwarenessRelayTokenProvider(null);
++        if (operation === "switch") {
++          lookup.mockResolvedValue({ type: "android", data: "other-token" });
++          signIn("user-b");
++        }
++        yield* drain();
++        vi.advanceTimersByTime(120_000);
++        yield* drain();
++        expect(lookup).toHaveBeenCalledTimes(operation === "switch" ? 2 : 1);
++        expect(notificationRegistrationIssue().retrying).toBe(false);
++        if (operation !== "detach") expect(log()).not.toContain("SERVICE_NOT_AVAILABLE");
++      }),
++    );
++
++    it.effect("does not let Expo token echoes bypass relay backoff", () =>
++      Effect.gen(function* () {
++        stubAndroidDeviceRelay();
++        const failed = vi.fn(() => Promise.reject(new TypeError("private-address")));
++        vi.stubGlobal("fetch", failed);
++        signIn();
++        const listener = vi.mocked(Notifications.addPushTokenListener).mock.calls.at(-1)![0];
++        const token = { type: "android" as const, data: "private-fcm" };
++        lookup.mockImplementationOnce(async () => {
++          listener(token);
++          return token;
++        });
++        yield* drain();
++        listener(token);
++        yield* drain();
++        expect(failed).toHaveBeenCalledTimes(1);
++        expect(notificationRegistrationIssue()).toEqual({ code: "NETWORK_ERROR", retrying: true });
++      }),
++    );
++
++    it.effect("classifies a relay transport failure and restores registration", () =>
++      Effect.gen(function* () {
++        stubAndroidDeviceRelay();
++        lookup.mockResolvedValue({ type: "android", data: "private-fcm" });
++        const fetchRelay = globalThis.fetch;
++        vi.stubGlobal("fetch", () => Promise.reject(new TypeError("private-address")));
++        signIn();
++        yield* drain();
++        expect(agentAwarenessNotificationsReady()).toBe(false);
++        expect(notificationRegistrationIssue()).toEqual({ code: "NETWORK_ERROR", retrying: true });
++        expect(log()).toContain("Relay NETWORK_ERROR");
++        expect(log()).not.toContain("private");
++        vi.stubGlobal("fetch", fetchRelay);
++        vi.advanceTimersByTime(5_000);
++        yield* drain();
++        expect(agentAwarenessNotificationsReady()).toBe(true);
++      }),
++    );
++
++    it.effect("does not retry a permanent relay rejection or copy the response body", () =>
++      Effect.gen(function* () {
++        stubAndroidDeviceRelay();
++        lookup.mockResolvedValue({ type: "android", data: "private-fcm" });
++        vi.stubGlobal("fetch", () =>
++          Promise.resolve(new Response("private-response", { status: 400 })),
++        );
++        signIn();
++        yield* drain();
++        expect(notificationRegistrationIssue()).toEqual({
++          code: "RELAY_REJECTED",
++          retrying: false,
++        });
++        expect(log()).not.toContain("private");
++      }),
++    );
++
++    it.effect("does not let a late token lookup schedule work after sign-out", () =>
++      Effect.gen(function* () {
++        stubAndroidDeviceRelay();
++        lookup.mockImplementationOnce(async () => {
++          setAgentAwarenessRelayTokenProvider(null);
++          throw new Error("SERVICE_NOT_AVAILABLE");
++        });
++        signIn();
++        yield* drain();
++        expect(getAgentAwarenessRegistrationStatus()).toBe("unknown");
++        expect(notificationRegistrationIssue()).toEqual({ code: null, retrying: false });
++        expect(log()).toBe("");
++      }),
++    );
++
++    it.effect("does not schedule token retries when permission is denied", () =>
++      Effect.gen(function* () {
++        stubAndroidDeviceRelay();
++        vi.mocked(Notifications.getPermissionsAsync).mockResolvedValue({
++          granted: false,
++        } as Awaited<ReturnType<typeof Notifications.getPermissionsAsync>>);
++        signIn();
++        yield* drain();
++        vi.advanceTimersByTime(120_000);
++        yield* drain();
++        expect(lookup).toHaveBeenCalledTimes(1);
++        expect(notificationRegistrationIssue().retrying).toBe(false);
++      }),
++    );
++
++    it.each([
++      ["java.io.IOException: FIS_AUTH_ERROR", "FIS_AUTH_ERROR"],
++      ["java.net.UnknownHostException: private", "NETWORK_ERROR"],
++      ["Default FirebaseApp is not initialized", "FIREBASE_NOT_INITIALIZED"],
++      ["private-error", "TOKEN_UNAVAILABLE"],
++    ])("allows only a known code from %s", (message, expected) => {
++      expect(firebaseFailure(new Error(message))).toBe(expected);
++    });
++  });
++
+   describe("home-screen widget", () => {
+     // These cover the widget path only, so keep the Live Activity from priming.
+     beforeEach(() => {
+diff --git a/apps/mobile/src/features/settings/SettingsNotificationsRouteScreen.tsx b/apps/mobile/src/features/settings/SettingsNotificationsRouteScreen.tsx
+--- a/apps/mobile/src/features/settings/SettingsNotificationsRouteScreen.tsx
++++ b/apps/mobile/src/features/settings/SettingsNotificationsRouteScreen.tsx
+@@ -47,6 +47,7 @@
+ import {
+   agentAwarenessNotificationsReady,
+   getAgentAwarenessRegistrationStatus,
++  notificationRegistrationIssue,
+   refreshAgentAwarenessRegistration,
+   subscribeAgentAwarenessRegistrationStatus,
+ } from "../agent-awareness/remoteRegistration";
+@@ -252,6 +253,27 @@
+   const connections = Object.values(savedConnectionsById);
+   const environmentCount = connections.length;
+ 
++  const registrationMessage = () => {
++    const { code, retrying } = notificationRegistrationIssue();
++    if (!code) {
++      return gt`Notification access was granted, but this device could not be registered with ${{ product: "T3 Connect" }}. Notifications will start once registration succeeds.`;
++    }
++    const reason =
++      code === "NETWORK_ERROR"
++        ? gt`Could not reach the notification service. Check your network connection.`
++        : code === "PERMISSION_ERROR"
++          ? gt`Could not read notification settings. Check the app permissions in Android Settings.`
++          : code === "SESSION_UNAVAILABLE"
++            ? gt`Could not verify your T3 Connect session. Check that you are signed in.`
++            : code === "RELAY_REJECTED" || code === "RELAY_UNAVAILABLE"
++              ? gt`T3 Connect could not register this device.`
++              : gt`Firebase could not provide a push token. Check Google Play services and your connection.`;
++    const next = retrying
++      ? gt`The app will retry automatically while open.`
++      : gt`See Diagnostics for the notification log.`;
++    return `${reason} (${code})\n\n${next}`;
++  };
++
+   const requestNotifications = async () => {
+     const result = await settleAsyncResult(() =>
+       runtime.runPromiseExit(
+@@ -277,10 +299,7 @@
+     if (result.value.type === "granted") {
+       setNotificationStatus("enabled");
+       if (!agentAwarenessNotificationsReady()) {
+-        Dialog.alert(
+-          gt`Couldn't finish enabling notifications`,
+-          gt`Notification access was granted, but this device could not be registered with ${{ product: "T3 Connect" }}. Notifications will start once registration succeeds.`,
+-        );
++        Dialog.alert(gt`Couldn't finish enabling notifications`, registrationMessage());
+       }
+       return;
+     }
+@@ -419,6 +438,8 @@
+         gt`Some environments need an update`,
+         gt`The device preference was saved. Update older environment servers to apply the setting there.`,
+       );
++    } else if (Platform.OS === "android" && !agentAwarenessNotificationsReady()) {
++      Dialog.alert(gt`Couldn't finish enabling activity updates`, registrationMessage());
+     } else if (getAgentAwarenessRegistrationStatus() === "registered") {
+       Dialog.alert(
+         Platform.OS === "android" ? gt`Ongoing activity enabled` : gt`Live Activities enabled`,
+@@ -582,7 +603,7 @@
+             value={
+               agentAwarenessPushAvailable &&
+               (liveActivityStatus === "enabled" || liveActivityStatus === "linking") &&
+-              deviceRegistered
++              (Platform.OS === "android" ? notificationsReady : deviceRegistered)
+             }
+             onValueChange={(enabled) => void handleLiveActivitiesChange(enabled)}
+           />
+diff --git a/apps/mobile/src/features/diagnostics/SettingsDiagnosticsRouteScreen.tsx b/apps/mobile/src/features/diagnostics/SettingsDiagnosticsRouteScreen.tsx
+--- a/apps/mobile/src/features/diagnostics/SettingsDiagnosticsRouteScreen.tsx
++++ b/apps/mobile/src/features/diagnostics/SettingsDiagnosticsRouteScreen.tsx
+@@ -21,6 +21,7 @@
+   ConnectionTracesSwitch,
+   connectionTracesAvailable,
+ } from "../observability/ConnectionTracesSwitch";
++import { useNotificationDiagnostics } from "../agent-awareness/notificationDiagnostics";
+ import { crashReportingAvailable, setCrashReportsEnabled } from "../observability/observe";
+ import { ListActionRow as SettingsActionRow } from "../../components/ui/ListActionRow";
+ import { SettingsScreen } from "../settings/components/SettingsScreen";
+@@ -82,6 +83,36 @@
+     // only the installed binary knows its own.
+     build: Application.nativeBuildVersion ?? "dev",
+   };
++}
++
++function NotificationDiagnostics() {
++  const gt = useGT();
++  const entries = useNotificationDiagnostics();
++  const [copied, setCopied] = useState<readonly string[] | null>(null);
++  if (!entries.length) return null;
++  const copy = async () => {
++    const { version, build } = appIdentity();
++    const report = [`T3 Code ${version} (${build}) · Push registration`, ...entries].join("\n");
++    if (await tryCopyTextWithHaptic(report, { target: "notification diagnostics" }))
++      setCopied(entries);
++  };
++  return (
++    <SettingsSection title={gt`Notification registration`}>
++      <View className="px-4 py-3">
++        <Text className="text-sm text-foreground-muted">
++          {entries
++            .slice(-5)
++            .map((entry) => entry.slice(11, 19) + " UTC " + entry.slice(26))
++            .join("\n")}
++        </Text>
++      </View>
++      <SettingsActionRow
++        icon={copied === entries ? "checkmark" : "doc.on.doc"}
++        label={copied === entries ? gt`Copied` : gt`Copy notification log`}
++        onPress={() => void copy()}
++      />
++    </SettingsSection>
++  );
+ }
+ 
+ export function SettingsDiagnosticsRouteScreen() {
+@@ -137,6 +168,7 @@
+           )}
+         </SettingsSection>
+ 
++        <NotificationDiagnostics />
+         <View className="gap-3">
+           <SettingsSection title={gt`Actions`}>
+             <SettingsActionRow

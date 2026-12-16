@@ -1,0 +1,88 @@
+diff --git a/apps/mobile/app.config.ts b/apps/mobile/app.config.ts
+--- a/apps/mobile/app.config.ts
++++ b/apps/mobile/app.config.ts
+@@ -260,7 +260,7 @@
+       codeSigningCertificate: "./ota-signing.pem",
+       codeSigningMetadata: { keyid: "main", alg: "rsa-v1_5-sha256" as const },
+     } : {}),
+-    checkAutomatically: "ON_LOAD",
++    checkAutomatically: "NEVER",
+     fallbackToCacheTimeout: 0,
+   },
+   ios: {
+@@ -312,7 +312,10 @@
+   android: {
+     icon: variant.assets.appIcon,
+     package: variant.androidPackage,
+-    ...(APP_VARIANT === "production" ? { versionCode: 4 } : {}),
++    ...(APP_VARIANT === "production" ? {
++      versionCode: Number(process.env.ENVY_ANDROID_BUILD ?? "5"),
++      permissions: ["android.permission.REQUEST_INSTALL_PACKAGES"],
++    } : {}),
+     ...(repoEnv.T3CODE_ANDROID_GOOGLE_SERVICES_FILE
+       ? { googleServicesFile: repoEnv.T3CODE_ANDROID_GOOGLE_SERVICES_FILE }
+       : {}),
+diff --git a/apps/mobile/modules/t3-native-controls/android/src/main/java/expo/modules/t3nativecontrols/T3NativeControlsModule.kt b/apps/mobile/modules/t3-native-controls/android/src/main/java/expo/modules/t3nativecontrols/T3NativeControlsModule.kt
+--- a/apps/mobile/modules/t3-native-controls/android/src/main/java/expo/modules/t3nativecontrols/T3NativeControlsModule.kt
++++ b/apps/mobile/modules/t3-native-controls/android/src/main/java/expo/modules/t3nativecontrols/T3NativeControlsModule.kt
+@@ -49,6 +49,30 @@
+     }
+ 
+     AsyncFunction("signDpop") { key: ByteArray, input: ByteArray -> T3DpopKeys.sign(key, input) }
++
++    AsyncFunction("installUpdate").Coroutine { version: Int ->
++      val context = appContext.reactContext ?: error("The app is not active.")
++      val apk = withContext(Dispatchers.IO) { verifiedUpdate(context, version) }
++      withContext(Dispatchers.Main) {
++        val activity = appContext.currentActivity ?: error("The app is not active.")
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
++          !activity.packageManager.canRequestPackageInstalls()
++        ) {
++          activity.startActivity(Intent(
++            android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
++            Uri.parse("package:" + activity.packageName)
++          ))
++          false
++        } else {
++          val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.FileSystemFileProvider", apk)
++          activity.startActivity(Intent(Intent.ACTION_VIEW).apply {
++            setDataAndType(uri, "application/vnd.android.package-archive")
++            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
++          })
++          true
++        }
++      }
++    }
+ 
+     AsyncFunction("openFile") { uri: String, mimeType: String, promise: Promise ->
+       check(filePreviewPromise == null) { "A document viewer is already open." }
+diff --git a/apps/mobile/modules/t3-native-controls/android/src/main/java/expo/modules/t3nativecontrols/T3Update.kt b/apps/mobile/modules/t3-native-controls/android/src/main/java/expo/modules/t3nativecontrols/T3Update.kt
+new file mode 100644
+--- /dev/null
++++ b/apps/mobile/modules/t3-native-controls/android/src/main/java/expo/modules/t3nativecontrols/T3Update.kt
+@@ -0,0 +1,25 @@
++package expo.modules.t3nativecontrols
++
++import android.content.Context
++import android.content.pm.PackageInfo
++import android.content.pm.PackageManager
++import android.os.Build
++import java.io.File
++
++// Only open the private, hash-checked download. Never accept a caller-supplied URI.
++@Suppress("DEPRECATION")
++internal fun verifiedUpdate(context: Context, version: Int): File {
++  val apk = File(context.cacheDir, "T3Code-v$version.apk")
++  val manager = context.packageManager
++  val modern = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
++  val flags = if (modern) PackageManager.GET_SIGNING_CERTIFICATES else PackageManager.GET_SIGNATURES
++  val installed = manager.getPackageInfo(context.packageName, flags)
++  val candidate = requireNotNull(manager.getPackageArchiveInfo(apk.path, flags))
++  fun PackageInfo.code() = if (modern) longVersionCode else versionCode.toLong()
++  fun PackageInfo.signer() = requireNotNull(
++    if (modern) signingInfo?.apkContentsSigners?.singleOrNull() else signatures?.singleOrNull()
++  )
++  require(candidate.packageName == installed.packageName && candidate.code() == version.toLong())
++  require(candidate.code() > installed.code() && candidate.signer() == installed.signer())
++  return apk
++}

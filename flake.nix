@@ -104,6 +104,14 @@
           package = inputs.nix-t3code.packages.${system}.t3code-nightly;
           electron = inputs.nix-t3code.inputs.nixpkgs.legacyPackages.${system}.electron_44;
         });
+      t3codeAndroid = system: ota: {
+        type = "app";
+        program = lib.getExe (import ./modules/agents/providers/t3code/android {
+          inherit ota;
+          pkgs = nixpkgs.legacyPackages.${system};
+          package = inputs.nix-t3code.packages.${system}.t3code-nightly;
+        });
+      };
       sharedSpecialArgs = machineId: platform: system: {
         inherit machineId;
         softwareSourcePackages = softwareSourcePackagesFor system;
@@ -939,6 +947,8 @@
       packages.aarch64-darwin.envy = mkEnvyRuntime "aarch64-darwin";
       packages.aarch64-darwin.setup = mkEnvySetupRuntime "aarch64-darwin";
       packages.aarch64-darwin.default = self.packages.aarch64-darwin.envy;
+      apps.aarch64-darwin.t3code-android = t3codeAndroid "aarch64-darwin" false;
+      apps.aarch64-darwin.t3code-ota = t3codeAndroid "aarch64-darwin" true;
       apps.aarch64-darwin.envy = {
         type = "app";
         program = lib.getExe self.packages.aarch64-darwin.envy;
@@ -952,6 +962,8 @@
       packages.x86_64-linux.envy = mkEnvyRuntime "x86_64-linux";
       packages.x86_64-linux.setup = mkEnvySetupRuntime "x86_64-linux";
       packages.x86_64-linux.default = self.packages.x86_64-linux.envy;
+      apps.x86_64-linux.t3code-android = t3codeAndroid "x86_64-linux" false;
+      apps.x86_64-linux.t3code-ota = t3codeAndroid "x86_64-linux" true;
       apps.x86_64-linux.envy = {
         type = "app";
         program = lib.getExe self.packages.x86_64-linux.envy;

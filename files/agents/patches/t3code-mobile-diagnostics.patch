@@ -1,0 +1,950 @@
+diff --git a/apps/mobile/app.config.ts b/apps/mobile/app.config.ts
+--- a/apps/mobile/app.config.ts
++++ b/apps/mobile/app.config.ts
+@@ -312,7 +312,7 @@
+   android: {
+     icon: variant.assets.appIcon,
+     package: variant.androidPackage,
+-    ...(APP_VARIANT === "production" ? { versionCode: 3 } : {}),
++    ...(APP_VARIANT === "production" ? { versionCode: 4 } : {}),
+     ...(repoEnv.T3CODE_ANDROID_GOOGLE_SERVICES_FILE
+       ? { googleServicesFile: repoEnv.T3CODE_ANDROID_GOOGLE_SERVICES_FILE }
+       : {}),
+diff --git a/apps/mobile/modules/t3-native-controls/expo-module.config.json b/apps/mobile/modules/t3-native-controls/expo-module.config.json
+--- a/apps/mobile/modules/t3-native-controls/expo-module.config.json
++++ b/apps/mobile/modules/t3-native-controls/expo-module.config.json
+@@ -14,6 +14,7 @@
+       "expo.modules.t3nativecontrols.T3WorkspaceNavigationModule",
+       "expo.modules.t3nativecontrols.T3KeyboardCommandsModule",
+       "expo.modules.t3nativecontrols.T3FoldPostureModule",
++      "expo.modules.t3nativecontrols.T3RuntimeDiagnosticsModule",
+       "expo.modules.t3nativecontrols.T3SecretInputModule"
+     ]
+   }
+diff --git a/apps/mobile/modules/t3-native-controls/android/src/main/java/expo/modules/t3nativecontrols/T3DiagnosticLog.kt b/apps/mobile/modules/t3-native-controls/android/src/main/java/expo/modules/t3nativecontrols/T3DiagnosticLog.kt
+new file mode 100644
+--- /dev/null
++++ b/apps/mobile/modules/t3-native-controls/android/src/main/java/expo/modules/t3nativecontrols/T3DiagnosticLog.kt
+@@ -0,0 +1,54 @@
++package expo.modules.t3nativecontrols
++
++import java.io.File
++
++/** Serialized by the diagnostics worker. Keep the session header across rotations. */
++internal class T3DiagnosticLog(directory: File, limit: Int = 1024 * 1024) {
++  private val header = File(directory, "session")
++  private val previous = File(directory, "previous")
++  private val current = File(directory, "current")
++  private val segmentBytes = (limit - 1024) / 2
++
++  fun begin(start: Long, pid: Int, identity: String) {
++    header.parentFile!!.mkdirs()
++    clear()
++    val text = "$start $pid\n$identity\n"
++    require(text.toByteArray().size <= 992)
++    header.writeText(text)
++  }
++
++  fun clear() {
++    for (file in listOf(previous, current, header)) check(!file.exists() || file.delete())
++  }
++
++  fun session(): Pair<Long, Int>? {
++    if (!header.exists()) return null
++    val fields = header.bufferedReader().use { it.readLine() }?.split(' ') ?: return null
++    val start = fields.firstOrNull()?.toLongOrNull() ?: return null
++    val pid = fields.getOrNull(1)?.toIntOrNull() ?: return null
++    return start to pid
++  }
++
++  fun finish(end: Long) {
++    header.appendText("end=$end\n")
++  }
++
++  fun endTime(): Long? = header.readLines().lastOrNull()?.removePrefix("end=")?.toLongOrNull()
++
++  fun append(now: Long, event: String) {
++    val line = "$now $event\n".toByteArray()
++    if (line.size > segmentBytes) return
++    if (current.length() + line.size > segmentBytes) {
++      check(!previous.exists() || previous.delete())
++      check(current.renameTo(previous))
++    }
++    current.appendBytes(line)
++  }
++
++  fun report(summary: Boolean): String {
++    if (session() == null) return ""
++    val body = listOf(previous, current).filter(File::exists).joinToString("") { it.readText() }
++    val lines = if (summary) body.trimEnd().lines().takeLast(24).joinToString("\n") else body
++    return header.readText().substringAfter('\n') + lines
++  }
++}
+diff --git a/apps/mobile/modules/t3-native-controls/android/src/main/java/expo/modules/t3nativecontrols/T3RuntimeDiagnosticsModule.kt b/apps/mobile/modules/t3-native-controls/android/src/main/java/expo/modules/t3nativecontrols/T3RuntimeDiagnosticsModule.kt
+new file mode 100644
+--- /dev/null
++++ b/apps/mobile/modules/t3-native-controls/android/src/main/java/expo/modules/t3nativecontrols/T3RuntimeDiagnosticsModule.kt
+@@ -0,0 +1,217 @@
++package expo.modules.t3nativecontrols
++
++import android.app.ActivityManager
++import android.content.Context
++import android.os.Build
++import android.os.Debug
++import android.os.Handler
++import android.os.Looper
++import android.os.Process
++import android.os.SystemClock
++import expo.modules.kotlin.Promise
++import expo.modules.kotlin.modules.Module
++import expo.modules.kotlin.modules.ModuleDefinition
++import java.io.File
++import java.util.concurrent.ScheduledThreadPoolExecutor
++import java.util.concurrent.TimeUnit
++import java.util.concurrent.atomic.AtomicBoolean
++import java.util.concurrent.atomic.AtomicInteger
++
++private const val MAX_MS = 600_000L
++private val allowedEvent = Regex(
++  "(?:feed|image_start|image_load|image_display|image_error)(?: -?[0-9]{1,9}){1,5}" +
++    "|(?:render|js|fatal|rejection) (?:Error|TypeError|RangeError|SyntaxError|ReferenceError|unknown)" +
++    "(?: (?:[0-9]{1,9}:[0-9]{1,9}|ThreadFeed|ThreadMarkdownImage|ThreadMarkdownImageRequest|ThreadMarkdownImageView|ThreadMediaVisibility|LegendList|View|Image)){0,8}",
++)
++
++/** Keep sampling off the JS and UI threads, even when either one stops responding. */
++class T3RuntimeDiagnosticsModule : Module() {
++  private val worker = ScheduledThreadPoolExecutor(1).apply {
++    removeOnCancelPolicy = true
++    setExecuteExistingDelayedTasksAfterShutdownPolicy(false)
++    setKeepAliveTime(10, TimeUnit.SECONDS)
++    allowCoreThreadTimeOut(true)
++  }
++  private val main = Handler(Looper.getMainLooper())
++  private val uiQueued = AtomicBoolean(false)
++  private val pending = AtomicInteger()
++  private val context get() = requireNotNull(appContext.reactContext).applicationContext
++  private val log by lazy { T3DiagnosticLog(File(context.noBackupFilesDir, "t3-diagnostics")) }
++  private val exportFile get() = File(context.cacheDir, "t3-runtime.txt")
++  private var timer: java.util.concurrent.ScheduledFuture<*>? = null
++  private var failure = false
++  private var foreground = true
++  @Volatile private var until = 0L
++  @Volatile private var lastUi = 0L
++  @Volatile private var lastJs = 0L
++  private val uiTick = Runnable {
++    lastUi = SystemClock.elapsedRealtime()
++    uiQueued.set(false)
++  }
++
++  override fun definition() = ModuleDefinition {
++    Name("T3RuntimeDiagnostics")
++    AsyncFunction("start") { version: String, update: String, promise: Promise ->
++      run(promise) {
++        stop()
++        clearExport()
++        val start = System.currentTimeMillis()
++        val model = Build.MODEL.take(64).replace(Regex("[^A-Za-z0-9 ._+-]"), "_")
++        require(version.matches(Regex("[A-Za-z0-9.()+ _-]{1,80}")))
++        require(update.matches(Regex("[a-fA-F0-9-]{36}|embedded|unknown")))
++        val identity = "T3 Code $version  update=$update  Android API ${Build.VERSION.SDK_INT}  model=$model\n" +
++          "start=$start (Unix ms)  memory=KiB  time=ms  heartbeat UI=1000 JS=500\n" +
++          "feed: first last count contentHeight scrollY\n" +
++          "image_start: id thumbnail(0/1)  image_load/display/error: id elapsed [width height]"
++        log.begin(start, Process.myPid(), identity)
++        failure = false
++        foreground = true
++        lastUi = SystemClock.elapsedRealtime()
++        lastJs = lastUi
++        until = lastUi + MAX_MS
++        timer = worker.scheduleWithFixedDelay(::sample, 0, 1000, TimeUnit.MILLISECONDS)
++        true
++      }
++    }
++    AsyncFunction("stop") { promise: Promise ->
++      run(promise) {
++        if (until > 0) {
++          append("stopped")
++          stop()
++          log.finish(System.currentTimeMillis())
++        }
++        true
++      }
++    }
++    AsyncFunction("clear") { promise: Promise ->
++      run(promise) {
++        stop()
++        log.clear()
++        clearExport()
++        failure = false
++        true
++      }
++    }
++    AsyncFunction("status") { promise: Promise ->
++      run(promise) {
++        mapOf("active" to (until > 0), "saved" to (log.session() != null), "failed" to failure)
++      }
++    }
++    AsyncFunction("report") { summary: Boolean, promise: Promise ->
++      run(promise) {
++        val session = requireNotNull(log.session())
++        val text = log.report(summary).trimEnd() + "\n" + exitInfo(session)
++        if (summary) text else {
++          exportFile.writeText(text)
++          android.net.Uri.fromFile(exportFile).toString()
++        }
++      }
++    }
++    Function("heartbeat") {
++      lastJs = SystemClock.elapsedRealtime()
++      until > lastJs
++    }
++    Function("record") { event: String ->
++      val deadline = until
++      val now = System.currentTimeMillis()
++      if (deadline > SystemClock.elapsedRealtime() && event.length <= 200 && allowedEvent.matches(event)) {
++        if (pending.incrementAndGet() > 128) pending.decrementAndGet()
++        else worker.execute {
++          pending.decrementAndGet()
++          if (deadline == until) append(event, now)
++        }
++      }
++    }
++    OnActivityEntersBackground { visibility(false) }
++    OnActivityEntersForeground { visibility(true) }
++    OnDestroy {
++      worker.execute { stop() }
++      worker.shutdown()
++    }
++  }
++
++  private fun run(promise: Promise, action: () -> Any) {
++    worker.execute {
++      try {
++        promise.resolve(action())
++      } catch (_: Exception) {
++        promise.reject("ERR_DIAGNOSTICS", "Could not access local diagnostics.", null)
++      }
++    }
++  }
++
++  private fun clearExport() {
++    val file = exportFile
++    check(!file.exists() || file.delete())
++  }
++
++  private fun stop() {
++    timer?.cancel(false)
++    timer = null
++    main.removeCallbacks(uiTick)
++    uiQueued.set(false)
++    until = 0
++  }
++
++  private fun append(event: String, time: Long = System.currentTimeMillis()) {
++    if (until == 0L) return
++    try {
++      log.append(time, event)
++    } catch (_: Exception) {
++      failure = true
++      stop()
++    }
++  }
++
++  private fun visibility(visible: Boolean) {
++    if (until == 0L) return
++    worker.execute {
++      foreground = visible
++      if (visible) {
++        lastJs = SystemClock.elapsedRealtime()
++        lastUi = lastJs
++      }
++      append(if (visible) "foreground" else "background")
++    }
++  }
++
++  private fun sample() {
++    val now = SystemClock.elapsedRealtime()
++    if (now >= until) {
++      append("timeout")
++      stop()
++      return
++    }
++    if (!foreground) return
++    val uiAge = (now - lastUi).coerceAtLeast(0)
++    if (uiQueued.compareAndSet(false, true)) main.post(uiTick)
++    val heap = Runtime.getRuntime()
++    val javaKb = (heap.totalMemory() - heap.freeMemory()) / 1024
++    val nativeKb = Debug.getNativeHeapAllocatedSize() / 1024
++    val jsAge = (now - lastJs).coerceAtLeast(0)
++    append("sample uiAge=$uiAge jsAge=$jsAge java=$javaKb javaMax=${heap.maxMemory() / 1024} native=$nativeKb")
++  }
++
++  private fun exitInfo(session: Pair<Long, Int>): String {
++    if (Build.VERSION.SDK_INT < 30) return "exit=unavailable\n"
++    val (start, pid) = session
++    return try {
++      val manager = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
++      val end = log.endTime() ?: (start + MAX_MS)
++      val info = manager.getHistoricalProcessExitReasons(context.packageName, pid, 8)
++        .lastOrNull { it.timestamp in start..end && it.processName == context.packageName }
++      if (info == null) return "exit=none-recorded\n"
++      val reason = when (info.reason) {
++        android.app.ApplicationExitInfo.REASON_LOW_MEMORY -> "low-memory"
++        android.app.ApplicationExitInfo.REASON_CRASH -> "crash"
++        android.app.ApplicationExitInfo.REASON_CRASH_NATIVE -> "native-crash"
++        android.app.ApplicationExitInfo.REASON_ANR -> "anr"
++        android.app.ApplicationExitInfo.REASON_USER_REQUESTED -> "user-requested"
++        else -> "other"
++      }
++      "${info.timestamp} exit=$reason reason=${info.reason} status=${info.status} pss=${info.pss} rss=${info.rss}\n"
++    } catch (_: Exception) {
++      "exit=unavailable\n"
++    }
++  }
++}
+diff --git a/apps/mobile/modules/t3-native-controls/android/src/test/java/expo/modules/t3nativecontrols/T3DiagnosticLogTest.kt b/apps/mobile/modules/t3-native-controls/android/src/test/java/expo/modules/t3nativecontrols/T3DiagnosticLogTest.kt
+new file mode 100644
+--- /dev/null
++++ b/apps/mobile/modules/t3-native-controls/android/src/test/java/expo/modules/t3nativecontrols/T3DiagnosticLogTest.kt
+@@ -0,0 +1,38 @@
++package expo.modules.t3nativecontrols
++
++import java.nio.file.Files
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class T3DiagnosticLogTest {
++  @Test fun rotationAndRestart() {
++    val directory = Files.createTempDirectory("runtime-log").toFile()
++    try {
++      val log = T3DiagnosticLog(directory, 2048)
++      assertNull(log.session())
++      log.begin(1, 42, "version")
++      repeat(1500) { log.append(it.toLong(), "image_load 1 230 400 400") }
++      assertTrue(directory.listFiles()!!.sumOf { it.length() } <= 2048)
++      val reopened = T3DiagnosticLog(directory, 2048)
++      assertEquals(1L to 42, reopened.session())
++      val text = reopened.report(false)
++      assertTrue(text.startsWith("version\n"))
++      assertFalse(text.contains("\n0 image_load"))
++      assertTrue(text.endsWith("1499 image_load 1 230 400 400\n"))
++      assertEquals(25, reopened.report(true).lines().size)
++      assertNull(reopened.endTime())
++      reopened.finish(1501)
++      assertEquals(1501L, reopened.endTime())
++      reopened.begin(10, 99, "new version")
++      assertEquals("new version\n", reopened.report(false))
++      reopened.clear()
++      assertNull(reopened.session())
++      assertTrue(directory.listFiles()!!.isEmpty())
++    } finally {
++      directory.deleteRecursively()
++    }
++  }
++}
+diff --git a/apps/mobile/src/components/RenderErrorBoundary.tsx b/apps/mobile/src/components/RenderErrorBoundary.tsx
+--- a/apps/mobile/src/components/RenderErrorBoundary.tsx
++++ b/apps/mobile/src/components/RenderErrorBoundary.tsx
+@@ -1,3 +1,4 @@
++import { recordException } from "../features/diagnostics/runtimeDiagnostics";
+ import { Observe } from "expo-observe";
+ import { T, useGT } from "gt-react-native";
+ import { Component, type ReactNode } from "react";
+@@ -69,6 +70,7 @@
+
+   override componentDidCatch(error: unknown, info: { componentStack?: string }) {
+     // A caught render error never reaches Observe's global handler.
++    recordException("render", error, info.componentStack);
+     Observe.reportError(error);
+     this.setState({ componentStack: info.componentStack });
+   }
+diff --git a/apps/mobile/src/features/diagnostics/SettingsDiagnosticsRouteScreen.tsx b/apps/mobile/src/features/diagnostics/SettingsDiagnosticsRouteScreen.tsx
+--- a/apps/mobile/src/features/diagnostics/SettingsDiagnosticsRouteScreen.tsx
++++ b/apps/mobile/src/features/diagnostics/SettingsDiagnosticsRouteScreen.tsx
+@@ -8,7 +8,14 @@
+ import * as Schema from "effect/Schema";
+ import { AsyncResult, Atom } from "effect/reactivity";
+ import { T, useGT } from "gt-react-native";
+-import { useState } from "react";
++import { useEffect, useState } from "react";
++import { beginForegroundHandoff } from "../../lib/foreground-handoff";
++import {
++  getRecorder,
++  startRecording,
++  stopRecording,
++  type RecordingStatus,
++} from "./runtimeDiagnostics";
+ import { View } from "react-native";
+ import { useSafeAreaInsets } from "react-native-safe-area-context";
+
+@@ -107,6 +114,7 @@
+         contentContainerClassName="gap-6 px-5 pt-4"
+         contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 18) + 18 }}
+       >
++        <RuntimeDiagnostics />
+         {crashReportingAvailable ? <CrashReportsSetting /> : null}
+         {connectionTracesAvailable ? <ConnectionTracesSetting /> : null}
+
+@@ -159,6 +167,128 @@
+   );
+ }
+
++async function shareLog(uri: string, dialogTitle: string) {
++  const sharing = await import("expo-sharing");
++  const endHandoff = beginForegroundHandoff();
++  try {
++    await sharing.shareAsync(uri, { mimeType: "text/plain", dialogTitle });
++  } finally {
++    endHandoff();
++  }
++}
++
++function RuntimeDiagnostics() {
++  const gt = useGT();
++  const [native] = useState(getRecorder);
++  const [status, setStatus] = useState<RecordingStatus | null>(null);
++  const [busy, setBusy] = useState(false);
++  const [failed, setFailed] = useState(false);
++  const [copied, setCopied] = useState(false);
++
++  useEffect(() => {
++    if (!native || busy) return;
++    let cancelled = false;
++    let timer: ReturnType<typeof setTimeout> | undefined;
++    const refresh = async () => {
++      try {
++        const result = await native.status();
++        if (cancelled) return;
++        setStatus(result);
++        if (result.active) timer = setTimeout(refresh, 2000);
++      } catch {
++        if (!cancelled) setFailed(true);
++      }
++    };
++    void refresh();
++    return () => {
++      cancelled = true;
++      clearTimeout(timer);
++    };
++  }, [busy, native, status?.active]);
++
++  if (!native) return null;
++  const run = async (action: "start" | "stop" | "copy" | "share" | "clear") => {
++    if (busy) return;
++    setBusy(true);
++    setFailed(false);
++    setCopied(false);
++    const update = Updates.isEmbeddedLaunch ? "embedded" : (Updates.updateId ?? "unknown");
++    try {
++      if (action === "start") {
++        const { version, build } = appIdentity();
++        await startRecording(native, version + " (" + build + ")", update);
++      } else if (action === "copy") {
++        const ok = await tryCopyTextWithHaptic(await native.report(true), {
++          target: "diagnostic summary",
++        });
++        setCopied(ok);
++        setFailed(!ok);
++      } else if (action === "share") {
++        await shareLog(await native.report(false), gt`Share diagnostic log`);
++      } else {
++        await stopRecording(native, action === "clear");
++      }
++      const next = await native.status();
++      setStatus(next);
++    } catch {
++      setFailed(true);
++    }
++    setBusy(false);
++  };
++  const unavailable = !status?.saved || busy;
++  return (
++    <View className="gap-3">
++      <SettingsSection title={gt`Runtime diagnostics`}>
++        <SettingsActionRow
++          icon="stethoscope"
++          disabled={busy || !status}
++          label={status?.active ? gt`Stop recording` : gt`Start recording`}
++          description={
++            status?.active
++              ? gt`Recording locally · stops after 10 minutes`
++              : status?.saved
++                ? gt`A saved log will be replaced`
++                : gt`Off · no saved log`
++          }
++          onPress={() => void run(status?.active ? "stop" : "start")}
++        />
++        <SettingsActionRow
++          icon="doc.on.doc"
++          disabled={unavailable}
++          label={copied ? gt`Copied` : gt`Copy summary`}
++          onPress={() => void run("copy")}
++        />
++        <SettingsActionRow
++          icon="square.and.arrow.up"
++          disabled={unavailable}
++          label={gt`Share diagnostic log`}
++          onPress={() => void run("share")}
++        />
++        <SettingsActionRow
++          icon="trash"
++          tone="danger"
++          disabled={unavailable || status.active}
++          label={gt`Clear diagnostic log`}
++          onPress={() => void run("clear")}
++        />
++      </SettingsSection>
++      {failed || status?.failed ? (
++        <Text className="px-2 text-sm text-danger-foreground">
++          <T>Could not complete this action. Check available storage and try again.</T>
++        </Text>
++      ) : null}
++      <Text className="px-2 text-sm leading-normal text-foreground-muted">
++        <T>
++          Start recording, reproduce the problem, then return here, even after a restart. The latest
++          log (up to 1 MiB) stays on this device until replaced or cleared. It includes device and
++          app versions, errors, image timing, scrolling, and memory use. Messages and images are
++          excluded. Share it manually.
++        </T>
++      </Text>
++    </View>
++  );
++}
++
+ function CrashReportsSetting() {
+   const preferences = useAtomValue(mobilePreferencesAtom);
+   const savePreferences = useAtomCommand(saveMobilePreferences, { reportFailure: false });
+diff --git a/apps/mobile/src/features/diagnostics/SettingsDiagnosticsRouteScreen.test.tsx b/apps/mobile/src/features/diagnostics/SettingsDiagnosticsRouteScreen.test.tsx
+new file mode 100644
+--- /dev/null
++++ b/apps/mobile/src/features/diagnostics/SettingsDiagnosticsRouteScreen.test.tsx
+@@ -0,0 +1,104 @@
++import { act, type ReactNode } from "react";
++import { createRoot } from "react-dom/client";
++import { expect, it, vi } from "vite-plus/test";
++
++interface Row {
++  label: string;
++  disabled?: boolean;
++  onPress: () => void;
++}
++const mocks = vi.hoisted(() => {
++  const state = { active: false, saved: false, failed: false };
++  return {
++    wrap: ({ children }: { children: ReactNode }) => children,
++    rows: new Map<string, Row>(),
++    copy: vi.fn(async () => true),
++    share: vi.fn(async () => {}),
++    native: {
++      start: vi.fn(async () => {
++        state.active = state.saved = true;
++      }),
++      stop: vi.fn(async () => {
++        state.active = false;
++      }),
++      clear: vi.fn(async () => {
++        state.active = state.saved = false;
++      }),
++      status: async () => ({ ...state }),
++      heartbeat: () => state.active,
++      report: async (summary: boolean) => (summary ? "summary" : "file:///cache/t3-runtime.txt"),
++    },
++  };
++});
++vi.mock("react-native", () => ({ View: mocks.wrap }));
++vi.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ bottom: 0 }) }));
++vi.mock("expo", () => ({ requireOptionalNativeModule: () => mocks.native }));
++vi.mock("expo-sharing", () => ({ shareAsync: mocks.share }));
++vi.mock("expo-application", () => ({ nativeBuildVersion: "4" }));
++vi.mock("expo-constants", () => ({ default: { expoConfig: { version: "2.4.1" } } }));
++vi.mock("expo-updates", () => ({ isEnabled: false, isEmbeddedLaunch: true }));
++vi.mock("@effect/atom-react", () => ({ useAtomValue: () => ({ _tag: "Initial" }) }));
++vi.mock("gt-react-native", () => ({ T: () => null, useGT: () => (s: string[]) => s[0] }));
++vi.mock("../../components/ui/AppActivityIndicator", () => ({ AppActivityIndicator: () => null }));
++vi.mock("../../components/ui/AppSymbol", () => ({ SymbolView: () => null }));
++vi.mock("../../components/ui/AppText", () => ({ AppText: () => null }));
++vi.mock("../../components/ui/ScreenScrollView", () => ({ ScreenScrollView: mocks.wrap }));
++vi.mock("../../components/ui/ListActionRow", () => ({
++  ListActionRow: (row: Row) => {
++    mocks.rows.set(row.label, row);
++    return null;
++  },
++}));
++vi.mock("../../lib/copyTextWithHaptic", () => ({ tryCopyTextWithHaptic: mocks.copy }));
++vi.mock("../../lib/foreground-handoff", () => ({ beginForegroundHandoff: () => () => {} }));
++vi.mock("../../state/preferences", () => ({}));
++vi.mock("../../state/use-atom-command", () => ({}));
++vi.mock("../observability/ConnectionTracesSwitch", () => ({ connectionTracesAvailable: false }));
++vi.mock("../observability/observe", () => ({ crashReportingAvailable: false }));
++vi.mock("../settings/components/SettingsScreen", () => ({ SettingsScreen: mocks.wrap }));
++vi.mock("../settings/components/SettingsSection", () => ({ SettingsSection: mocks.wrap }));
++vi.mock("../settings/components/SettingsSwitchRow", () => ({}));
++
++import { SettingsDiagnosticsRouteScreen } from "./SettingsDiagnosticsRouteScreen";
++
++it("records, stops, copies, shares and clears the saved session without sending on start", async () => {
++  const document = { nodeType: 9, addEventListener() {}, removeEventListener() {} };
++  const container = {
++    nodeType: 1,
++    tagName: "DIV",
++    namespaceURI: "http://www.w3.org/1999/xhtml",
++    ownerDocument: document,
++    addEventListener() {},
++    removeEventListener() {},
++  };
++  vi.stubGlobal("document", document);
++  vi.stubGlobal("window", { document, HTMLIFrameElement: EventTarget });
++  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
++  const root = createRoot(container as unknown as HTMLElement);
++  const press = async (label: string) => {
++    const row = mocks.rows.get(label);
++    expect(row?.disabled, label).toBe(false);
++    await act(async () => row?.onPress());
++  };
++  try {
++    await act(async () => root.render(<SettingsDiagnosticsRouteScreen />));
++    expect(mocks.rows.get("Copy summary")?.disabled).toBe(true);
++    await press("Start recording");
++    expect(mocks.native.start).toHaveBeenCalledWith("2.4.1 (4)", "embedded");
++    expect(mocks.share).not.toHaveBeenCalled();
++    expect(mocks.rows.get("Clear diagnostic log")?.disabled).toBe(true);
++    await press("Stop recording");
++    await press("Copy summary");
++    expect(mocks.copy).toHaveBeenCalledWith("summary", expect.anything());
++    await press("Share diagnostic log");
++    expect(mocks.share).toHaveBeenCalledWith(
++      "file:///cache/t3-runtime.txt",
++      expect.objectContaining({ mimeType: "text/plain" }),
++    );
++    await press("Clear diagnostic log");
++    expect(mocks.rows.get("Copy summary")?.disabled).toBe(true);
++  } finally {
++    await act(async () => root.unmount());
++    vi.unstubAllGlobals();
++  }
++});
+diff --git a/apps/mobile/src/features/diagnostics/runtimeDiagnostics.test.ts b/apps/mobile/src/features/diagnostics/runtimeDiagnostics.test.ts
+new file mode 100644
+--- /dev/null
++++ b/apps/mobile/src/features/diagnostics/runtimeDiagnostics.test.ts
+@@ -0,0 +1,95 @@
++import { afterEach, describe, expect, it, vi } from "vite-plus/test";
++import {
++  beginImage,
++  recordException,
++  recordFeed,
++  recordImage,
++  startRecording,
++  stopRecording,
++} from "./runtimeDiagnostics";
++
++vi.mock("expo", () => ({ requireOptionalNativeModule: () => null }));
++
++function recorder() {
++  return {
++    start: vi.fn(async () => true),
++    stop: vi.fn(async () => true),
++    clear: vi.fn(async () => true),
++    status: async () => ({ active: true, saved: true, failed: false }),
++    report: async () => "",
++    heartbeat: vi.fn(() => true),
++    record: vi.fn<(event: string) => void>(),
++  };
++}
++
++const state = { start: 8, end: 11, scroll: 100.2, contentLength: 2000.1 };
++
++describe("runtime diagnostics", () => {
++  afterEach(async () => {
++    await stopRecording(recorder(), false);
++    vi.unstubAllGlobals();
++    vi.useRealTimers();
++  });
++
++  it("starts disabled, samples scroll and correlates image events only while active", async () => {
++    vi.useFakeTimers();
++    const native = recorder();
++    expect(beginImage(true)).toBeNull();
++    await startRecording(native, "2.4.1 (4)", "embedded");
++    const image = beginImage(true);
++    recordFeed(state, 17);
++    recordFeed(state, 17);
++    vi.advanceTimersByTime(250);
++    recordImage(image, "image_load", { width: 320, height: 180 });
++    recordImage(image, "image_display");
++    recordFeed(state, 17);
++    await stopRecording(native, true);
++    recordFeed(state, 17);
++    recordImage(image, "image_error");
++    expect(native.clear).toHaveBeenCalledOnce();
++    expect(native.record.mock.calls.flat()).toEqual([
++      "image_start 1 1",
++      "feed 8 11 17 2000 100",
++      "image_load 1 250 320 180",
++      "image_display 1 250",
++      "feed 8 11 17 2000 100",
++    ]);
++    expect(vi.getTimerCount()).toBe(0);
++  });
++
++  it("forwards exceptions to the old handler, excluding messages, paths and arbitrary names", async () => {
++    vi.useFakeTimers();
++    const previous = vi.fn();
++    let handler: (error: unknown, fatal: boolean) => void = previous;
++    vi.stubGlobal("ErrorUtils", {
++      getGlobalHandler: () => handler,
++      setGlobalHandler: (next: typeof handler) => {
++        handler = next;
++      },
++    });
++    const native = recorder();
++    await startRecording(native, "2.4.1 (4)", "embedded");
++    const error = new Error("private text");
++    error.name = "private name";
++    error.stack = "Error: private text\n    at Secret (/home/private/file.js:50:23)";
++    handler(error, true);
++    recordException("render", error, " at ThreadFeed (private)\n at Secret\n at Image");
++    expect(previous).toHaveBeenCalledWith(error, true);
++    expect(native.record.mock.calls.flat()).toEqual([
++      "fatal unknown 50:23",
++      "render unknown ThreadFeed Image 50:23",
++    ]);
++    native.heartbeat.mockReturnValue(false);
++    vi.advanceTimersByTime(500);
++    expect(handler).toBe(previous);
++    expect(beginImage(true)).toBeNull();
++    expect(vi.getTimerCount()).toBe(0);
++  });
++
++  it("does not enable recording after a storage failure", async () => {
++    const native = recorder();
++    native.start.mockRejectedValueOnce(new Error("full"));
++    await expect(startRecording(native, "2.4.1 (4)", "embedded")).rejects.toThrow("full");
++    expect(beginImage(true)).toBeNull();
++  });
++});
+diff --git a/apps/mobile/src/features/diagnostics/runtimeDiagnostics.ts b/apps/mobile/src/features/diagnostics/runtimeDiagnostics.ts
+new file mode 100644
+--- /dev/null
++++ b/apps/mobile/src/features/diagnostics/runtimeDiagnostics.ts
+@@ -0,0 +1,134 @@
++import { requireOptionalNativeModule } from "expo";
++import type { ErrorUtils } from "react-native";
++
++export interface RecordingStatus {
++  readonly active: boolean;
++  readonly saved: boolean;
++  readonly failed: boolean;
++}
++
++interface Recorder {
++  start(version: string, update: string): Promise<boolean>;
++  stop(): Promise<boolean>;
++  clear(): Promise<boolean>;
++  status(): Promise<RecordingStatus>;
++  report(summary: boolean): Promise<string>;
++  heartbeat(): boolean;
++  record(event: string): void;
++}
++
++// Looking up the recorder only when Diagnostics opens keeps inactive feeds free of native calls.
++let recorder: Recorder | null = null;
++let heartbeat: ReturnType<typeof setInterval> | undefined;
++let restore: (() => void) | undefined;
++let lastFeed = -Infinity;
++let imageId = 0;
++let session = 0;
++
++export function getRecorder() {
++  return requireOptionalNativeModule<Recorder>("T3RuntimeDiagnostics");
++}
++
++function detach() {
++  recorder = null;
++  clearInterval(heartbeat);
++  heartbeat = undefined;
++  restore?.();
++  restore = undefined;
++}
++
++export async function startRecording(native: Recorder, version: string, update: string) {
++  await native.start(version, update);
++  detach();
++  recorder = native;
++  session++;
++  lastFeed = -Infinity;
++  heartbeat = setInterval(() => {
++    if (!native.heartbeat()) detach();
++  }, 500);
++  const utils = (globalThis as { ErrorUtils?: ErrorUtils }).ErrorUtils;
++  if (!utils) return;
++  const previous = utils.getGlobalHandler();
++  const handler: typeof previous = (error, fatal) => {
++    recordException(fatal ? "fatal" : "js", error);
++    previous(error, fatal);
++  };
++  utils.setGlobalHandler(handler);
++  restore = () => {
++    if (utils.getGlobalHandler() === handler) utils.setGlobalHandler(previous);
++  };
++}
++
++export async function stopRecording(native: Recorder, clear: boolean) {
++  detach();
++  if (clear) await native.clear();
++  else await native.stop();
++}
++
++// Never pass exception text, URLs, file names, or arbitrary component names across the bridge.
++export function recordException(
++  kind: "render" | "rejection" | "js" | "fatal",
++  error: unknown,
++  components?: string,
++) {
++  if (!recorder) return;
++  try {
++    const name = error instanceof Error ? error.name : "unknown";
++    const type = /^(Type|Range|Syntax|Reference)?Error$/.test(name) ? name : "unknown";
++    const frames = Array.from(
++      (components ?? "")
++        .slice(0, 3000)
++        .matchAll(
++          /^\s*at (ThreadFeed|ThreadMarkdownImage(?:View|Request)?|ThreadMediaVisibility|LegendList|View|Image)\b/gm,
++        ),
++      (match) => match[1],
++    ).slice(0, 4);
++    const stack = error instanceof Error ? (error.stack ?? "") : "";
++    const positions = Array.from(
++      stack.slice(0, 3000).matchAll(/^\s*at .+?:(\d{1,9}:\d{1,9})\)?$/gm),
++      (match) => match[1],
++    ).slice(0, 4);
++    recorder.record([kind, type, ...frames, ...positions].join(" "));
++  } catch {
++    // A throwing stack getter must not interfere with normal crash handling.
++  }
++}
++
++export function recordFeed(
++  state: { start: number; end: number; contentLength: number; scroll: number },
++  count: number,
++) {
++  if (!recorder) return;
++  const now = performance.now();
++  if (now - lastFeed < 250) return;
++  lastFeed = now;
++  recorder.record(
++    [
++      "feed",
++      state.start,
++      state.end,
++      count,
++      Math.round(state.contentLength),
++      Math.round(state.scroll),
++    ].join(" "),
++  );
++}
++
++export function beginImage(thumbnail: boolean) {
++  if (!recorder) return null;
++  const id = ++imageId;
++  const started = performance.now();
++  recorder.record(["image_start", id, Number(thumbnail)].join(" "));
++  return { id, started, session };
++}
++
++export function recordImage(
++  request: ReturnType<typeof beginImage>,
++  event: "image_load" | "image_display" | "image_error",
++  size?: { width: number; height: number },
++) {
++  if (!recorder || !request || request.session !== session) return;
++  const elapsed = Math.round(performance.now() - request.started);
++  const dimensions = size ? [Math.round(size.width), Math.round(size.height)] : [];
++  recorder.record([event, request.id, elapsed, ...dimensions].join(" "));
++}
+diff --git a/apps/mobile/src/features/observability/observe.ts b/apps/mobile/src/features/observability/observe.ts
+--- a/apps/mobile/src/features/observability/observe.ts
++++ b/apps/mobile/src/features/observability/observe.ts
+@@ -1,5 +1,6 @@
+ import Constants from "expo-constants";
+ import { Observe } from "expo-observe";
++import { recordException } from "../diagnostics/runtimeDiagnostics";
+
+ // Importing expo-observe installs its global JS error handler; reports leave only through the relay.
+ const relayUrl: unknown = Constants.expoConfig?.extra?.relay?.url;
+@@ -19,7 +20,10 @@
+   const hermes: PromiseRejectionTracker | undefined = Reflect.get(globalThis, "HermesInternal");
+   hermes?.enablePromiseRejectionTracker?.({
+     allRejections: true,
+-    onUnhandled: (_id, rejection) => Observe.reportError(rejection),
++    onUnhandled: (_id, rejection) => {
++      recordException("rejection", rejection);
++      Observe.reportError(rejection);
++    },
+   });
+ }
+
+diff --git a/apps/mobile/src/features/threads/ThreadFeed.tsx b/apps/mobile/src/features/threads/ThreadFeed.tsx
+--- a/apps/mobile/src/features/threads/ThreadFeed.tsx
++++ b/apps/mobile/src/features/threads/ThreadFeed.tsx
+@@ -12,6 +12,7 @@
+ import { Button } from "../../components/ui/Button";
+ import * as Dialog from "../../components/ui/Dialog";
+ import { ASSISTANT_CITATION_MAX_TEXT_LENGTH, type AssistantCitation } from "@t3tools/contracts";
++import { recordFeed } from "../diagnostics/runtimeDiagnostics";
+ import { useOpenPullRequest } from "../../native/useOpenPullRequest";
+ import { useWorkspaceSettledContentWidth } from "../layout/workspace-content-width";
+ import { fileBasename } from "@t3tools/shared/path";
+@@ -4150,6 +4151,7 @@
+   const reportMetrics = (ready: boolean) => {
+     const state = listRef.current?.getState();
+     if (!state) return;
++    recordFeed(state, props.feed.length);
+     if (
+       settling &&
+       ready &&
+diff --git a/apps/mobile/src/features/threads/ThreadMarkdownImage.tsx b/apps/mobile/src/features/threads/ThreadMarkdownImage.tsx
+--- a/apps/mobile/src/features/threads/ThreadMarkdownImage.tsx
++++ b/apps/mobile/src/features/threads/ThreadMarkdownImage.tsx
+@@ -5,7 +5,8 @@
+ import { AsyncResult, Atom } from "effect/reactivity";
+ import { Image } from "expo-image";
+ import { T, useGT } from "gt-react-native";
+-import { createContext, useContext, useId, useState } from "react";
++import { createContext, useContext, useId, useRef, useState } from "react";
++import { beginImage, recordImage } from "../diagnostics/runtimeDiagnostics";
+ import { fetch } from "expo/fetch";
+ import { parse, SvgAst, type JsxAST } from "react-native-svg";
+ import { Pressable, StyleSheet, View, type ViewStyle } from "react-native";
+@@ -240,6 +241,7 @@
+   readonly onError: () => void;
+ }) {
+   const [loaded, setLoaded] = useState(false);
++  const request = useRef<ReturnType<typeof beginImage>>(null);
+   const thumbnail = useContext(ViewedImageThumbnailContext);
+
+   return (
+@@ -249,11 +251,19 @@
+         contentFit="contain"
+         cachePolicy={thumbnail ? "disk" : "memory-disk"}
+         accessible={false}
++        onLoadStart={() => {
++          request.current = beginImage(thumbnail);
++        }}
++        onDisplay={() => recordImage(request.current, "image_display")}
+         onLoad={(event) => {
++          recordImage(request.current, "image_load", event.source);
+           setLoaded(true);
+           if (!thumbnail) props.onLoad(event.source);
+         }}
+-        onError={props.onError}
++        onError={() => {
++          recordImage(request.current, "image_error");
++          props.onError();
++        }}
+         style={{ width: "100%", height: "100%", opacity: loaded ? 1 : 0 }}
+       />
+       {loaded ? null : <ThreadMarkdownImageLoading />}

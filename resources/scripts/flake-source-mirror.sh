@@ -127,7 +127,7 @@ if [ -z "$source_records" ]; then
     exit 0
 fi
 
-prefetch_timeout="${ENVY_FLAKE_SOURCE_PREFETCH_TIMEOUT_SECONDS:-120}"
+prefetch_timeout="${ENVY_FLAKE_SOURCE_PREFETCH_TIMEOUT_SECONDS:-300}"
 case "$prefetch_timeout" in
     ''|*[!0-9]*)
         printf '[WARN] Invalid Flake source prefetch timeout: %s\n' "$prefetch_timeout" >&2

@@ -43,6 +43,14 @@ APP_SPECS: dict[str, AppSpec] = {
         commands=["okular"],
         processes=["okular"],
     ),
+    "ddns-go": AppSpec(
+        name="ddns-go",
+        packages=["ddns-go"],
+        commands=["ddns-go"],
+        processes=["ddns-go"],
+        should_run=True,
+        state_paths=[HOME_DIR / ".ddns_go_config.yaml"],
+    ),
     "sunshine": AppSpec(
         name="Sunshine",
         packages=["sunshine"],

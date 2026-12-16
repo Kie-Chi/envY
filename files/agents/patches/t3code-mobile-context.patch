@@ -1,0 +1,56 @@
+diff --git a/apps/mobile/src/features/threads/PiContext.tsx b/apps/mobile/src/features/threads/PiContext.tsx
+new file mode 100644
+--- /dev/null
++++ b/apps/mobile/src/features/threads/PiContext.tsx
+@@ -0,0 +1,51 @@
++import type { PiContextUsage } from "@t3tools/contracts";
++import { View } from "react-native";
++import { AppText as Text } from "../../components/ui/AppText";
++
++export function PiContext({ usage }: { readonly usage: PiContextUsage }) {
++  const { tokens, contextWindow: capacity } = usage;
++  const percent = tokens === null || !capacity ? null : Math.min(100, (tokens * 100) / capacity);
++  const parts = [
++    ["system", "System prompt"],
++    ["tools", "Tools (" + usage.toolCount + ")"],
++    ["history", "Messages"],
++    ["results", "Tool results"],
++    ["summaries", "Summaries"],
++    ["other", "Other"],
++  ] as const;
++  return (
++    <View className="gap-2">
++      <Text accessibilityRole="header" className="font-t3-bold text-foreground">
++        Context · {tokens?.toLocaleString() ?? "—"} / {capacity?.toLocaleString() ?? "—"}
++      </Text>
++      {percent !== null ? (
++        <View className="h-2 overflow-hidden rounded-full bg-subtle-strong">
++          <View
++            className={
++              percent > 80
++                ? "h-2 bg-red-500"
++                : percent >= 50
++                  ? "h-2 bg-amber-500"
++                  : "h-2 bg-emerald-500"
++            }
++            style={{ width: `${percent}%` }}
++          />
++        </View>
++      ) : null}
++      {parts.map(([key, label]) => (
++        <View key={key} className="flex-row justify-between gap-2">
++          <Text className="text-sm text-foreground-muted">{label}</Text>
++          <Text className="text-sm text-foreground">≈{usage.parts[key].toLocaleString()}</Text>
++        </View>
++      ))}
++      <Text className="text-xs text-foreground-muted">
++        Free{" "}
++        {tokens === null || capacity === null
++          ? "—"
++          : Math.max(0, capacity - tokens).toLocaleString()}{" "}
++        · {usage.active} active / {usage.history} entries · Auto-compact{" "}
++        {usage.autoCompact ? "on" : "off"}
++      </Text>
++    </View>
++  );
++}

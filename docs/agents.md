@@ -62,9 +62,15 @@ pi/package.nix 在 Pi 的 workspace 构建阶段打补丁，库和打包后的 C
 
 `envy agent` 的 Python 运行时生成器使用相同兼容规则，切换 profile 时不会把不支持的档位重新写回 `models.json`。`tests/models.nix` 求值实际 provider 的托管配置；`tests/pi-models.py` 对比 Nix 与运行时配置；`tests/model-lists.nix` 通过实际选项 schema 和共享默认值验证模型列表、profile 覆盖、显式 null、去重及非法输入；`tests/pi-models.mjs` 用真实 `/btw` 执行函数与 Pi 请求编码器执行离线回归，检查模型 schema、档位钳制及两种 OpenAI API 和 Anthropic 的参数。两平台的 `pi-model-tests` flake check 和 CI 运行这些检查；使用假凭据，在请求发送前捕获参数并禁止 fetch，不调用模型。
 
+### Gemini 原生接口
+
+给 `envy.llm.endpoints.<name>` 设置 `protocol = "gemini-compatible"`，`baseUrl` 填完整版本路径（例如 `https://gateway.example.com/gemini/v1beta`，不含 `/models`）。Pi 的单模型、profile 和多模型列表引用该 endpoint 后，自动使用 `google-generative-ai`；也可显式填写同名 `api`，但不能选其他 API。此 endpoint 仅供 Pi 使用。
+
+Pi 通过 `x-goog-api-key` 认证。通过 `credential` 引用 sops 中的密钥；envY 只向 Pi 注入此连接专用的环境变量，不会把网关密钥放进 `models.json` 或覆盖官方 `google` provider 的 `GEMINI_API_KEY`。
+
 ### Pi 多模型列表
 
-`envy.agents.pi.models` 可以同时注册多个模型，混用 `openai-completions`、`openai-responses` 和 `anthropic-messages`。`envy.agents.codex.models` 也支持同样的 profile 继承、显式覆盖和去重，但所有候选项（含默认选择）必须使用同一个 endpoint、credential 和 `maxTokens`，且 API 必须为 Responses；其他 adapter 不支持非空列表。
+`envy.agents.pi.models` 可以同时注册多个模型，混用 `openai-completions`、`openai-responses`、`anthropic-messages` 和 `google-generative-ai`。`envy.agents.codex.models` 也支持同样的 profile 继承、显式覆盖和去重，但所有候选项（含默认选择）必须使用同一个 endpoint、credential 和 `maxTokens`，且 API 必须为 Responses；其他 adapter 不支持非空列表。
 
 ```nix
 envy.agents.pi.models = [

@@ -7,14 +7,21 @@ let
     llm = {
       endpoints.a = { baseUrl = "https://a.example/v1"; protocol = "openai-compatible"; };
       endpoints.b = { baseUrl = "https://b.example"; protocol = "anthropic-compatible"; };
+      endpoints.gemini = { baseUrl = "https://gemini.example/gemini/v1beta"; protocol = "gemini-compatible"; };
       credentials.a.secretPath = "llm/a/key";
       credentials.b.secretPath = "llm/b/key";
+      credentials.gemini.secretPath = "llm/gemini/key";
     };
     agentProfiles.fast = {
       endpoint = "a";
       credential = "a";
       api = "openai-responses";
       model = "gpt-6.1-sol";
+    };
+    agentProfiles.gemini = {
+      endpoint = "gemini";
+      credential = "gemini";
+      model = "gemini-3-flash-preview";
     };
     agentProfiles.partial = {
       endpoint = "a";
@@ -118,6 +125,10 @@ assert lib.all invalid [
   { models = [ { profile = "fast"; endpoint = "missing"; } ]; }
   { models = [ { profile = "fast"; credential = "missing"; } ]; }
   { models = [ { profile = "fast"; api = "invalid"; } ]; }
+  { models = [ { profile = "gemini"; api = "openai-completions"; } ]; }
+  { models = [ { profile = "fast"; api = "google-generative-ai"; } ]; }
+  { adapter = "codex"; profile = "gemini"; }
+  { adapter = "claude-code"; endpoint = "gemini"; }
   { models = [ { profile = "fast"; maxTokens = 0; } ]; }
   { models = [ { profile = "fast"; maxTokens = true; } ]; }
   { models = [ { profile = "fast"; apiKey = "not-allowed"; } ]; }
@@ -136,6 +147,9 @@ assert lib.all invalid [
   (fixture "thinking-shared-default" { thinkingLevelMap = { off = null; }; models = candidates; } 2 3 "gpt-6.1-sol")
   ((fixture "thinking-profile-default" { profile = "thinking"; } 1 1 "thinking-model") // { expectedThinking."thinking-model" = { off = null; minimal = null; ultra = null; }; })
   (fixture "list-only" { models = candidates; } 2 3 "gpt-6.1-sol")
+  ((fixture "gemini-profile" { profile = "gemini"; moreThinking = true; } 1 1 "gemini-3-flash-preview") // { expectedThinking."gemini-3-flash-preview" = null; })
+  (fixture "gemini-no-credential" { endpoint = "gemini"; credential = null; model = "gemini-3-flash-preview"; } 1 1 "gemini-3-flash-preview")
+  (fixture "gemini-mixed" { models = candidates ++ [ { profile = "gemini"; api = "google-generative-ai"; } ]; } 3 4 "gpt-6.1-sol")
   (fixture "list-reordered" { models = lib.reverseList candidates; } 2 3 "other")
   (fixture "profile-and-list" { profile = "fast"; model = "stale"; contextWindow = 999; models = candidates; } 2 3 "gpt-6.1-sol")
   (fixture "legacy-and-list" { endpoint = "a"; credential = "a"; model = "legacy"; models = candidates; } 3 4 "legacy")

@@ -78,6 +78,42 @@ async function capture(model, context, options = {}) {
   return { payload, response };
 }
 
+test("native Gemini gateway uses the configured version path and scoped key", async () => {
+  const fixture = fixtures.find(item => item.name === "gemini-profile");
+  const [provider, config] = Object.entries(fixture.data.providers)[0];
+  assert.equal(config.api, "google-generative-ai");
+  assert.match(config.apiKey, /^[$]ENVY_PI_KEY_[A-F0-9]{16}$/);
+  assert.equal(config.models[0].thinkingLevelMap, undefined, "OpenAI extended thinking levels must not leak into Gemini");
+  const model = { ...config.models[0], provider, api: config.api, baseUrl: config.baseUrl };
+  const { streamSimple } = await load("pi-ai", "api/" + model.api);
+  const apiKey = "fake-gemini-key";
+  let requests = 0;
+  const result = await streamSimple(model, normalizeContext({
+    messages: [{ role: "user", content: "fixture", timestamp: 1 }],
+  }), {
+    apiKey,
+    maxRetries: 0,
+    fetch: async (input, init) => {
+      requests++;
+      const url = new URL(input instanceof Request ? input.url : input);
+      const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+      assert.equal(url.href, config.baseUrl + "/models/" + model.id + ":streamGenerateContent?alt=sse");
+      assert.equal(init?.method ?? input.method, "POST");
+      assert.equal(headers.get("x-goog-api-key"), apiKey);
+      assert.equal(headers.get("authorization"), null);
+      const event = { candidates: [{
+        content: { role: "model", parts: [{ text: "mock response" }] }, finishReason: "STOP",
+      }] };
+      return new Response("data: " + JSON.stringify(event) + "\n\n", {
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    },
+  }).result();
+  assert.equal(requests, 1);
+  assert.equal(result.stopReason, "stop", result.errorMessage);
+  assert.ok(result.content.some(part => part.type === "text" && part.text === "mock response"));
+});
+
 for (const fixture of fixtures.filter(item => item.modelListFixture)) {
   test(fixture.name + ": model picker availability and isolated credentials", async () => {
     const modelsPath = path.join(root, fixture.name + ".json");

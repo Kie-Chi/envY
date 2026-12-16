@@ -43,9 +43,17 @@ def check_model_list(fixture) -> None:
     env = _runtime_env(values, agent, {})
     assert f"export ENVY_AGENT_PROVIDER={default['provider']}" in env
     for entry in bindings:
-        if entry["selection"]["credential"] is not None and agent["models"]:
+        if entry["selection"]["credential"] is not None and entry["isolatedKey"]:
             assert f"export {entry['keyVariable']}=" in fixture["template"]
             assert f"export {entry['keyVariable']}=''" in env
+        if entry["api"] == "google-generative-ai":
+            provider = providers[entry["provider"]]
+            assert provider["baseUrl"] == "https://gemini.example/gemini/v1beta"
+            assert provider["apiKey"] == (f"${entry['keyVariable']}" if entry["selection"]["credential"] else "envy-no-key")
+            assert entry["keyVariable"].startswith("ENVY_PI_KEY_")
+    if default["api"] == "google-generative-ai":
+        for script in (env, fixture["template"]):
+            assert not any(f"export {name}=" in script for name in ("OPENAI_BASE_URL", "OPENAI_API_KEY", "GEMINI_API_KEY"))
 
 
 def main() -> None:

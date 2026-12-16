@@ -31,7 +31,7 @@ in
             description = "Non-sensitive API endpoint base URL.";
           };
           protocol = mkOption {
-            type = types.enum [ "openai-compatible" "anthropic-compatible" "native" ];
+            type = types.enum [ "openai-compatible" "anthropic-compatible" "gemini-compatible" "native" ];
             default = "openai-compatible";
             description = "Wire protocol expected by the endpoint.";
           };

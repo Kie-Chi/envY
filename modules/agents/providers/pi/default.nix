@@ -17,26 +17,23 @@ let
   defaultAgent = piConfig // defaultSelection.selection;
   wrapper = import ../../wrapper.nix { inherit lib pkgs; };
   endpointFor = agent: (wrapper.resolve config agent).endpoint;
-  apiFor = agent: endpoint:
-    if agent.api != null then agent.api
-    else if endpoint != null && endpoint.protocol == "anthropic-compatible" then "anthropic-messages"
-    else "openai-completions";
   isAnthropicApi = api: api == "anthropic-messages";
+  isOpenAiApi = api: builtins.elem api [ "openai-completions" "openai-responses" ];
   templateNameFor = name: "envy-agent-${name}";
   templateFor = agent: let
     inherit (wrapper.resolve config agent) endpoint credentialName credential;
-    api = apiFor agent endpoint;
+    inherit (agent) api;
   in ''
     ${lib.optionalString (endpoint != null && isAnthropicApi api) ''
     export ANTHROPIC_BASE_URL=${lib.escapeShellArg endpoint.baseUrl}
     ''}
-    ${lib.optionalString (endpoint != null && !(isAnthropicApi api)) ''
+    ${lib.optionalString (endpoint != null && isOpenAiApi api) ''
     export OPENAI_BASE_URL=${lib.escapeShellArg endpoint.baseUrl}
     ''}
     ${lib.optionalString (credentialName != null && isAnthropicApi api) ''
     export ANTHROPIC_API_KEY=${lib.escapeShellArg credential}
     ''}
-    ${lib.optionalString (credentialName != null && !(isAnthropicApi api)) ''
+    ${lib.optionalString (credentialName != null && isOpenAiApi api) ''
     export OPENAI_API_KEY=${lib.escapeShellArg credential}
     ''}
     # The image-PPT skill reads this selector from the caller environment.
@@ -44,8 +41,8 @@ let
   '';
   modelConfigFor = providerName: agent: apiKey: let
     endpoint = endpointFor agent;
-    api = apiFor agent endpoint;
-    isSolModel = builtins.elem api [ "openai-completions" "openai-responses" ]
+    inherit (agent) api;
+    isSolModel = isOpenAiApi api
       && agent.model != null
       && (agent.model == "gpt-6.1-sol" || lib.hasPrefix "gpt-6.1-sol-" agent.model
         || builtins.elem agent.model [ "stepcode-gpt-6.1-sol" "stepcode-gpt-6.1-sol-eastus2" ]);
@@ -53,7 +50,7 @@ let
     # Pi sends for requests without a reasoning level (for example /btw).
     compatibilityMap = lib.optionalAttrs (api == "anthropic-messages") {
       off = null;
-    } // lib.optionalAttrs (agent.adapter == "pi" && agent.moreThinking) {
+    } // lib.optionalAttrs (agent.adapter == "pi" && agent.moreThinking && api != "google-generative-ai") {
       xhigh = "xhigh";
       max = "max";
       ultra = "ultra";
@@ -126,10 +123,10 @@ in
     sops.templates.${templateNameFor "pi"}.content = templateFor defaultAgent
       + lib.concatMapStrings (entry: let
         resolved = wrapper.resolve config entry.selection;
-      in lib.optionalString (selections.multi && resolved.credentialName != null) ''
+      in lib.optionalString (entry.isolatedKey && resolved.credentialName != null) ''
         export ${entry.keyVariable}=${lib.escapeShellArg resolved.credential}
       '') (lib.unique (map (entry: {
-        inherit (entry) keyVariable;
+        inherit (entry) keyVariable isolatedKey;
         selection = { endpoint = null; credential = entry.selection.credential; };
       }) selections.bindings));
 

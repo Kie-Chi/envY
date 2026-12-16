@@ -46,6 +46,8 @@ let
   binding = item: let
     inherit (item) selection path origins;
     endpoint = if selection.endpoint == null then null else endpoints.${selection.endpoint} or null;
+    protocol = endpoint.protocol or null;
+    isGemini = protocol == "gemini-compatible";
     withSource = field: message: message + lib.optionalString (origins.${field} != "${path}.${field}")
       " (inherited from ${origins.${field}})";
     problem = field: code: message: hint: fail code "${path}.${field}" (withSource field message) hint;
@@ -71,6 +73,12 @@ let
       else if endpoint != null && (endpoint.baseUrl or "") == "" then
         problem "endpoint" "missing-required" "endpoint '${selection.endpoint}' baseUrl is not set"
           "Set ${endpointPath} to the endpoint URL."
+      else if (isGemini || selection.api == "google-generative-ai") && (agent.adapter or "pi") != "pi" then
+        problem "endpoint" "invalid-value" "Gemini requires the pi adapter" "Select the pi adapter or a different endpoint."
+      else if isGemini && selection.api != null && selection.api != "google-generative-ai" then
+        problem "api" "invalid-value" "gemini-compatible endpoints require google-generative-ai" "Clear the API override or set it to google-generative-ai."
+      else if !isGemini && selection.api == "google-generative-ai" then
+        problem "api" "invalid-value" "google-generative-ai requires a gemini-compatible endpoint" "Select a Gemini endpoint or clear the API override."
       else if selection.credential != null && !(builtins.hasAttr selection.credential credentials) then
         problem "credential" "unknown-reference" "credential '${selection.credential}' is not declared"
           "Declare ${credentialPath} first, or correct the reference at ${origins.credential}."
@@ -79,17 +87,20 @@ let
           "Set ${credentialPath} to the encrypted YAML path; the key value belongs in sops, not Nix."
       else true;
     api = if selection.api != null then selection.api
-      else if endpoint != null && endpoint.protocol == "anthropic-compatible" then "anthropic-messages"
+      else if isGemini then "google-generative-ai"
+      else if protocol == "anthropic-compatible" then "anthropic-messages"
       else defaultApi;
     identity = builtins.substring 0 16 (builtins.hashString "sha256"
       (builtins.toJSON [ selection.endpoint api selection.credential ]));
     provider = if multi then "envy-pi-${identity}" else "envy-pi";
-    keyVariable = if multi then "ENVY_PI_KEY_${lib.toUpper identity}"
+    # Keep gateway credentials separate from built-in providers, even in single-model mode.
+    isolatedKey = multi || isGemini;
+    keyVariable = if isolatedKey then "ENVY_PI_KEY_${lib.toUpper identity}"
       else if api == "anthropic-messages" then "ANTHROPIC_API_KEY" else "OPENAI_API_KEY";
   in builtins.seq valid {
-    inherit endpoint api provider keyVariable;
+    inherit endpoint api provider keyVariable isolatedKey;
     selection = selection // { inherit api; };
-    apiKey = if multi && selection.credential == null then "envy-no-key" else "$" + keyVariable;
+    apiKey = if isolatedKey && selection.credential == null then "envy-no-key" else "$" + keyVariable;
   };
   resolved = builtins.foldl' (acc: item: let
     entry = binding item;

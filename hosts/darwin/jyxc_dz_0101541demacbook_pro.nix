@@ -114,6 +114,8 @@
   envy.llm.endpoints.deepseek-openai.protocol = "openai-compatible";
   envy.llm.endpoints.stepfun-anthropic.baseUrl = "https://mp.z01.normandyfunc.com";
   envy.llm.endpoints.stepfun-anthropic.protocol = "anthropic-compatible";
+  envy.llm.endpoints.stepfun-gemini.baseUrl = "https://mp.z01.normandyfunc.com/gemini/v1beta";
+  envy.llm.endpoints.stepfun-gemini.protocol = "gemini-compatible";
   envy.llm.endpoints.stepfun-openai.baseUrl = "https://mp.z01.normandyfunc.com/v1";
   envy.llm.endpoints.stepfun-openai.protocol = "openai-compatible";
   envy.llm.endpoints.sub2api-anthropic.baseUrl = "https://49.233.149.230:3389";
@@ -122,10 +124,24 @@
   envy.llm.endpoints.xikai-openai.protocol = "openai-compatible";
 
   # --- AGENT PROFILES ---
+  envy.agentProfiles.mpa.api = "anthropic-messages";
+  envy.agentProfiles.mpa.contextWindow = 272000;
+  envy.agentProfiles.mpa.endpoint = "stepfun-anthropic";
+  envy.agentProfiles.mpa.maxTokens = 128000;
+  envy.agentProfiles.mpa.model = "<redacted>";
+  envy.agentProfiles.mpo.api = "openai-responses";
+  envy.agentProfiles.mpo.contextWindow = 272000;
+  envy.agentProfiles.mpo.endpoint = "stepfun-openai";
+  envy.agentProfiles.mpo.maxTokens = 128000;
+  envy.agentProfiles.mpo.model = "<redacted>";
   envy.agentProfiles.stepfun-anthropic.api = "anthropic-messages";
   envy.agentProfiles.stepfun-anthropic.credential = "mp-new";
   envy.agentProfiles.stepfun-anthropic.endpoint = "stepfun-anthropic";
   envy.agentProfiles.stepfun-anthropic.model = "claude-opus-5-5-qiye";
+  envy.agentProfiles.stepfun-gemini.api = "google-generative-ai";
+  envy.agentProfiles.stepfun-gemini.credential = "mp-new";
+  envy.agentProfiles.stepfun-gemini.endpoint = "stepfun-gemini";
+  envy.agentProfiles.stepfun-gemini.model = "gemini-4-neon-working";
   envy.agentProfiles.stepfun-openai-ds.api = "openai-responses";
   envy.agentProfiles.stepfun-openai-ds.credential = "mp-new";
   envy.agentProfiles.stepfun-openai-ds.endpoint = "stepfun-openai";
@@ -134,16 +150,6 @@
   envy.agentProfiles.stepfun-openai-new.credential = "mp-new";
   envy.agentProfiles.stepfun-openai-new.endpoint = "stepfun-openai";
   envy.agentProfiles.stepfun-openai-new.model = "gpt-6.1-sol-qiye";
-  envy.agentProfiles.mpo.api = "openai-responses";
-  envy.agentProfiles.mpo.endpoint = "stepfun-openai";
-  envy.agentProfiles.mpo.contextWindow = 272000;
-  envy.agentProfiles.mpo.maxTokens = 128000;
-  envy.agentProfiles.mpo.model = "<redacted>";
-  envy.agentProfiles.mpa.api = "anthropic-messages";
-  envy.agentProfiles.mpa.endpoint = "stepfun-anthropic";
-  envy.agentProfiles.mpa.model = "<redacted>";
-  envy.agentProfiles.mpa.contextWindow = 272000;
-  envy.agentProfiles.mpa.maxTokens = 128000;
   envy.agentProfiles.xikai-magpie.api = "openai-responses";
   envy.agentProfiles.xikai-magpie.contextWindow = 272000;
   envy.agentProfiles.xikai-magpie.credential = "xikai";
@@ -166,53 +172,6 @@
   envy.agents.codex.model = "gpt-6.1-sol-qiye";
   envy.agents.codex.profile = "stepfun-openai-new";
   envy.agents.pi.adapter = "pi";
-  envy.agents.pi.models = [
-    {
-      profile = "mpo";
-      credential = "mp-go";
-      model = "stepcode-gpt-6.1-sol-eastus2";
-    }
-    {
-      profile = "mpo";
-      credential = "mp-go";
-      model = "gpt-6-astra";
-    }
-    {
-      profile = "mpa";
-      credential = "mp-go";
-      model = "claude-opus-5.5";
-    }
-    {
-      profile = "stepfun-openai-new";
-      model = "gpt-6.1-sol-working";
-    }
-    {
-      profile = "stepfun-openai-new";
-      model = "gpt-6.2-sol-working";
-    }
-    {
-      profile = "stepfun-anthropic";
-      model = "claude-opus-5-5-working";
-    }
-    {
-      profile = "stepfun-openai-ds";
-    }
-    {
-      profile = "xikai-magpie";
-    }
-    {
-      profile = "xikai-magpie";
-      model = "gpt-6.2-astra";
-    }
-    {
-      profile = "xikai-magpie";
-      model = "gpt-6.2-sol";
-    }
-    {
-      profile = "xikai-magpie";
-      model = "gpt-6.3-astra";
-    }
-  ];
   envy.agents.pi.additionalSettings = builtins.fromJSON "{\"compaction\": {\"keepRecentTokens\": 27200, \"reserveTokens\": 40960}, \"defaultTools\": [\"+codemode\"]}";
   envy.agents.pi.api = "openai-responses";
   envy.agents.pi.contextWindow = 272000;
@@ -220,6 +179,7 @@
   envy.agents.pi.endpoint = "stepfun-openai";
   envy.agents.pi.maxTokens = 128000;
   envy.agents.pi.model = "gpt-6.1-sol-working";
+  envy.agents.pi.models = [ { "profile" = "mpo"; "credential" = "mp-go"; "model" = "stepcode-gpt-6.1-sol-eastus2"; } { "profile" = "mpo"; "credential" = "mp-go"; "model" = "gpt-6-astra"; } { "profile" = "mpa"; "credential" = "mp-go"; "model" = "claude-opus-5.5"; } { "profile" = "stepfun-openai-new"; "model" = "gpt-6.1-sol-working"; } { "profile" = "stepfun-openai-new"; "model" = "gpt-6.2-sol-working"; } { "profile" = "stepfun-anthropic"; "model" = "claude-opus-5-5-working"; } { "profile" = "stepfun-openai-ds"; } { "profile" = "xikai-magpie"; } { "profile" = "xikai-magpie"; "model" = "gpt-6.2-astra"; } { "profile" = "xikai-magpie"; "model" = "gpt-6.2-sol"; } { "profile" = "xikai-magpie"; "model" = "gpt-6.3-astra"; } { "profile" = "stepfun-gemini"; "model" = "gemini-4-neon-working"; } ];
   envy.agents.pi.moreThinking = true;
   envy.agents.pi.profile = "stepfun-openai-new";
   # END ENVY MANAGED AGENTS

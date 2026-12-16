@@ -2,6 +2,7 @@
 
 let
   inherit (lib) mkOption types;
+  wireApis = [ "openai-completions" "openai-responses" "anthropic-messages" "google-generative-ai" ];
   explicitThinkingLevelMap = options: mkOption {
     type = types.bool;
     internal = true;
@@ -26,7 +27,7 @@ in
         _explicitThinkingLevelMap = explicitThinkingLevelMap options;
         endpoint = mkOption { type = types.nonEmptyStr; description = "Named endpoint for this reusable agent profile."; };
         credential = mkOption { type = types.nullOr types.str; default = null; description = "Logical credential reference for this reusable agent profile."; };
-        api = mkOption { type = types.nullOr (types.enum [ "openai-completions" "openai-responses" "anthropic-messages" ]); default = null; description = "Optional wire API override."; };
+        api = mkOption { type = types.nullOr (types.enum wireApis); default = null; description = "Optional wire API override."; };
         model = mkOption { type = types.nonEmptyStr; description = "Model selected by this reusable agent profile."; };
         contextWindow = mkOption { type = types.nullOr types.ints.positive; default = null; };
         maxTokens = mkOption { type = types.nullOr types.ints.positive; default = null; };
@@ -63,7 +64,7 @@ in
           description = "Logical encrypted credential reference used by this agent.";
         };
         api = mkOption {
-          type = types.nullOr (types.enum [ "openai-completions" "openai-responses" "anthropic-messages" ]);
+          type = types.nullOr (types.enum wireApis);
           default = null;
           description = "Optional wire API override; Pi derives it from the endpoint protocol when unset.";
         };
@@ -79,7 +80,7 @@ in
               endpoint = mkOption { type = types.nullOr types.nonEmptyStr; default = null; };
               credential = mkOption { type = types.nullOr types.nonEmptyStr; default = null; };
               api = mkOption {
-                type = types.nullOr (types.enum [ "openai-completions" "openai-responses" "anthropic-messages" ]);
+                type = types.nullOr (types.enum wireApis);
                 default = null;
               };
               model = mkOption { type = types.nullOr types.nonEmptyStr; default = null; };
@@ -195,11 +196,16 @@ in
     }));
     default = { };
     apply = lib.mapAttrs (name: agent: let
-      profileMap = value: (config.envy.agentProfiles.${if (value.profile or null) == null then "" else value.profile} or {}).thinkingLevelMap or null;
-      hasMap = value: (value.thinkingLevelMap or null) != null || profileMap value != null;
+      profileFor = value: if (value.profile or null) == null then {} else config.envy.agentProfiles.${value.profile} or {};
+      hasMap = value: (value.thinkingLevelMap or null) != null || ((profileFor value).thinkingLevelMap or null) != null;
+      usesGemini = value: (value.api or null) == "google-generative-ai"
+        || ((value.endpoint or null) != null && (config.envy.llm.endpoints.${value.endpoint}.protocol or null) == "gemini-compatible");
+      hasGemini = value: usesGemini value || usesGemini (profileFor value);
       cleaned = stripThinkingDefaults agent;
     in if agent.adapter != "pi" && (hasMap agent || lib.any hasMap agent.models)
       then throw "envy.agents.${name}.thinkingLevelMap: thinkingLevelMap requires the pi adapter."
+      else if agent.adapter != "pi" && hasGemini agent
+      then throw "envy.agents.${name}.endpoint: Gemini requires the pi adapter."
       else cleaned);
     description = "Machine-owned agent instances and their endpoint/model selection.";
   };

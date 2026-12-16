@@ -29,6 +29,7 @@ let
       diagnosticsPatch=${../../../../../files/agents/patches/t3code-mobile-diagnostics.patch}
       installerPatch=${../../../../../files/agents/patches/t3code-mobile-apk-installer.patch}
       productionHelper=${./production.py}
+      progressUI=${../../../../../files/agents/t3code}
       src=${package.unwrapped.src}
       version=${lib.escapeShellArg package.version}
       patches=(${lib.escapeShellArgs (map toStringStore patches)})

@@ -4,16 +4,19 @@ let
     ../../../../files/agents/patches/t3code-pi-queue-messages.patch
     ../../../../files/agents/patches/t3code-pi-context.patch
     ../../../../files/agents/patches/t3code-activity-core.patch
+    ../../../../files/agents/patches/t3code-progress-shared.patch
   ];
 in
 {
   desktop = shared ++ [
     ../../../../files/agents/patches/t3code-desktop-name.patch
     ../../../../files/agents/patches/t3code-nix-service.patch
+    ../../../../files/agents/patches/t3code-side-chat-notifications.patch
     ../../../../files/agents/patches/t3code-auth-qr.patch
     ../../../../files/agents/patches/t3code-turn-activity.patch
     ../../../../files/agents/patches/t3code-pi-composer.patch
     ../../../../files/agents/patches/t3code-desktop-math-tests.patch
+    ../../../../files/agents/patches/t3code-progress-desktop.patch
   ];
   android = shared ++ [
     ../../../../files/agents/patches/t3code-mobile-goal.patch
@@ -26,5 +29,6 @@ in
     ../../../../files/agents/patches/t3code-mobile-backup.patch
     ./android/ota/mobile.patch
     ../../../../files/agents/patches/t3code-mobile-apk-client.patch
+    ../../../../files/agents/patches/t3code-progress-mobile.patch
   ];
 }

@@ -532,16 +532,15 @@
              ),
 --- a/apps/mobile/src/state/use-composer-drafts.ts
 +++ b/apps/mobile/src/state/use-composer-drafts.ts
-@@ -24,6 +24,8 @@
+@@ -24,6 +24,7 @@
    type ThreadId,
  } from "@t3tools/contracts";
  import * as Schema from "effect/Schema";
 +import * as Equal from "effect/Equal";
-+import { portableDraftDocument } from "../features/backup/backup-draft-content";
  import { useEffect, useState } from "react";
  import { AsyncResult, Atom, type AtomRegistry } from "effect/reactivity";
  import * as Option from "effect/Option";
-@@ -35,6 +37,7 @@
+@@ -35,6 +36,7 @@
  import { draftModelPickMatchesThread } from "@t3tools/shared/model";
  
  import { writeFileAtomically } from "../lib/atomic-file";
@@ -549,7 +548,7 @@
  import { createComposerContextHistory, referencedComposerContext } from "../lib/composerContext";
  import { isQueuedEditDraftKey } from "./queued-edit-draft-key";
  import {
-@@ -537,7 +540,7 @@
+@@ -537,7 +539,7 @@
    project: Schema.optional(ComposerDraftProjectSchema),
  });
  
@@ -558,7 +557,50 @@
    schemaVersion: Schema.Literal(COMPOSER_DRAFTS_SCHEMA_VERSION),
    drafts: Schema.Record(Schema.String, ComposerDraftSchema),
    stickyModelSelection: Schema.optional(ModelSelectionSchema),
-@@ -815,13 +818,15 @@
+@@ -562,3 +564,42 @@
++type DraftDocument = typeof PersistedComposerDraftsSchema.Type;
++type Drafts = DraftDocument["drafts"];
++
++export function clearDraftUpload(attachment: Drafts[string]["attachments"][number]) {
++  const { uploadedAttachmentId: _id, uploadEnvironmentId: _environment, ...local } = attachment;
++  return local;
++}
++
++function portableDrafts(drafts: Drafts): Drafts {
++  return Object.fromEntries(
++    Object.entries(drafts)
++      .filter(([key]) => !isQueuedEditDraftKey(key) && !key.startsWith("pending-task:"))
++      .map(([key, draft]) => [
++        key,
++        {
++          ...draft,
++          attachments: draft.attachments.map(clearDraftUpload),
++        },
++      ]),
++  );
++}
++
++type DraftContent = Omit<DraftDocument, "signedOutDrafts"> & {
++  readonly signedOutDrafts?: Readonly<Record<string, { readonly drafts: Drafts }>>;
++};
++
++export function portableDraftDocument(document: DraftContent): DraftDocument {
++  return {
++    ...document,
++    drafts: portableDrafts(document.drafts),
++    signedOutDrafts: Object.fromEntries(
++      Object.entries(document.signedOutDrafts ?? {}).map(([id, saved]) => [
++        id,
++        { drafts: portableDrafts(saved.drafts), queuedMessages: [] },
++      ]),
++    ),
++  };
++}
++
+ const decodePersistedComposerDraftsDocument = Schema.decodeUnknownSync(
+   PersistedComposerDraftsSchema,
+ );
+@@ -815,13 +856,15 @@
    };
  }
  
@@ -575,7 +617,7 @@
  async function loadPersistedComposerState(): Promise<
    ReturnType<typeof decodePersistedComposerState>
  > {
-@@ -839,7 +844,10 @@
+@@ -839,7 +882,10 @@
      operation = "read";
      const raw = await file.text();
      operation = "decode";
@@ -587,7 +629,7 @@
    } catch (cause) {
      throw new ComposerDraftPersistenceError({
        operation,
-@@ -887,6 +895,9 @@
+@@ -887,6 +933,9 @@
      const encoded = JSON.stringify(document);
      operation = "write";
      await writeFileAtomically(file, encoded);
@@ -1055,52 +1097,8 @@
 +  return counts;
 +}
 --- /dev/null
-+++ b/apps/mobile/src/features/backup/backup-draft-content.ts
-@@ -0,0 +1,41 @@
-+import { isQueuedEditDraftKey } from "../../state/queued-edit-draft-key";
-+import type { PersistedComposerDraftsSchema } from "../../state/use-composer-drafts";
-+
-+type DraftDocument = typeof PersistedComposerDraftsSchema.Type;
-+type Drafts = DraftDocument["drafts"];
-+
-+export function clearUpload(attachment: Drafts[string]["attachments"][number]) {
-+  const { uploadedAttachmentId: _id, uploadEnvironmentId: _environment, ...local } = attachment;
-+  return local;
-+}
-+
-+function portableDrafts(drafts: Drafts): Drafts {
-+  return Object.fromEntries(
-+    Object.entries(drafts)
-+      .filter(([key]) => !isQueuedEditDraftKey(key) && !key.startsWith("pending-task:"))
-+      .map(([key, draft]) => [
-+        key,
-+        {
-+          ...draft,
-+          attachments: draft.attachments.map(clearUpload),
-+        },
-+      ]),
-+  );
-+}
-+
-+type DraftContent = Omit<DraftDocument, "signedOutDrafts"> & {
-+  readonly signedOutDrafts?: Readonly<Record<string, { readonly drafts: Drafts }>>;
-+};
-+
-+export function portableDraftDocument(document: DraftContent): DraftDocument {
-+  return {
-+    ...document,
-+    drafts: portableDrafts(document.drafts),
-+    signedOutDrafts: Object.fromEntries(
-+      Object.entries(document.signedOutDrafts ?? {}).map(([id, saved]) => [
-+        id,
-+        { drafts: portableDrafts(saved.drafts), queuedMessages: [] },
-+      ]),
-+    ),
-+  };
-+}
---- /dev/null
 +++ b/apps/mobile/src/features/backup/backup-drafts.ts
-@@ -0,0 +1,190 @@
+@@ -0,0 +1,191 @@
 +import type { ConnectionCatalogDocument } from "@t3tools/client-runtime/platform";
 +import { composerDraftEnvironmentId } from "../../lib/composerAttachmentUploadQueue";
 +import * as Schema from "effect/Schema";
@@ -1109,10 +1107,11 @@
 +  COMPOSER_ATTACHMENT_DIRECTORY,
 +  resolveOwnedComposerAttachmentFileUri,
 +} from "../../lib/composerAttachmentFiles";
-+import { portableDraftDocument, clearUpload } from "./backup-draft-content";
 +import { getInfoAsync } from "expo-file-system/legacy";
 +import {
++  clearDraftUpload,
 +  flushComposerDrafts,
++  portableDraftDocument,
 +  getComposerDraftsFile,
 +  PersistedComposerDraftsSchema,
 +} from "../../state/use-composer-drafts";
@@ -1244,7 +1243,7 @@
 +  const relocate = (draft: Drafts[string]): Drafts[string] => ({
 +    ...draft,
 +    attachments: draft.attachments.map((attachment) => {
-+      const local = clearUpload(attachment);
++      const local = clearDraftUpload(attachment);
 +      if (
 +        local.fileUri === undefined &&
 +        local.type === "image" &&

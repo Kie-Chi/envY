@@ -131,6 +131,7 @@ chmod -R u+rwX .
 for patchFile in "${patches[@]}"; do
   patch -p1 --batch --forward --fuzz=0 --no-backup-if-mismatch < "$patchFile"
 done
+cp "$progressUI"/Progress*.ts{,x} apps/mobile/src/
 cp "$mapleFont" apps/mobile/assets/fonts/
 cp .env.example .env
 pnpm install --frozen-lockfile --prefer-offline --ignore-scripts \
@@ -155,12 +156,15 @@ if "$diagnostics"; then
   pnpm exec vp test run --project unit src/features/diagnostics
   pnpm exec vp test run --project unit src/reactCompilerCoverage.test.ts -t 'SettingsDiagnosticsRouteScreen|RenderErrorBoundary'
 fi
-pnpm exec vp test run --project unit app.config.test.ts src/features/updates/ src/features/agent-awareness/remoteRegistration.test.ts \
+T3_MOBILE_TEST_PLATFORM=android pnpm exec vp test run --project react \
+  src/features/files/ThreadFilesRouteScreen.test.tsx src/lib/filePreview.test.ts src/features/threads/ThreadMarkdownImage.test.tsx
+pnpm exec vp test run --project unit src/dependency-graph.test.ts app.config.test.ts src/features/updates/ src/features/agent-awareness/remoteRegistration.test.ts \
   src/lib/threadActivity.test.ts src/lib/layout.test.ts src/features/threads/thread-feed-scroll-position.test.ts \
+  src/features/threads/threadMessageJump.test.ts src/features/review/reviewModel.test.ts \
   src/lib/markdownDocument.test.ts src/lib/mobileThemeRuntime.test.ts src/lib/storage.test.ts \
   src/features/threads/pending-thread-feed.test.ts src/features/threads/piMobile.test.ts src/features/threads/use-composer-command-menu.test.ts
 pnpm exec vp test run --project unit src/reactCompilerCoverage.test.ts \
-  -t 'ApkUpdateDialog|SettingsAboutRouteScreen|PiQueue|ThreadComposer|ThreadDetailScreen|ThreadFeed|ThreadMarkdownImage|EnrichedMarkdownText|AppearancePreferencesProvider|TextAppearanceSection|thread-work-log|GoalTasksSheet|PiContext|use-composer-command-menu'
+  -t 'ProgressPanel|ProgressClock|ProgressUI|ReviewSheet|ThreadFilesRouteScreen|HomeScreen|ApkUpdateDialog|SettingsAboutRouteScreen|PiQueue|ThreadComposer|ThreadDetailScreen|ThreadFeed|ThreadMarkdownImage|EnrichedMarkdownText|AppearancePreferencesProvider|TextAppearanceSection|thread-work-log|GoalTasksSheet|PiContext|use-composer-command-menu'
 export NODE_ENV=production
 if "$publish"; then
   python3 -I "$productionHelper" export "$reference" "$work" "$version"

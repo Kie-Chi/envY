@@ -161,12 +161,16 @@
       "locked": {
         "lastModified": 1796005629,
         "narHash": "sha256-TX1TmqQHTcyriLfnMfH1ILxaM0+VpFTAGNVxh3ixuqw=",
-        "type": "tarball",
-        "url": "https://api.github.com/repos/JuneYaooo/gpt-image2-ppt-skills/tarball/main"
+        "owner": "JuneYaooo",
+        "repo": "gpt-image2-ppt-skills",
+        "rev": "8d0a89436ba1e6d60c4c1721a239686c156cf04b",
+        "type": "github"
       },
       "original": {
-        "type": "tarball",
-        "url": "https://api.github.com/repos/JuneYaooo/gpt-image2-ppt-skills/tarball/main"
+        "owner": "JuneYaooo",
+        "ref": "main",
+        "repo": "gpt-image2-ppt-skills",
+        "type": "github"
       }
     },
     "home-manager": {
@@ -387,12 +391,16 @@
       "locked": {
         "lastModified": 1780329093,
         "narHash": "sha256-x6bDA3CqUKJXW9NwE+TK9NPBDQu/ectVOv43rQnRpAA=",
-        "type": "tarball",
-        "url": "https://api.github.com/repos/Categorytyy/ppt-master/tarball/master"
+        "owner": "Categorytyy",
+        "repo": "ppt-master",
+        "rev": "f5fe4392f895f48222a6d4f72bc3501138237497",
+        "type": "github"
       },
       "original": {
-        "type": "tarball",
-        "url": "https://api.github.com/repos/Categorytyy/ppt-master/tarball/master"
+        "owner": "Categorytyy",
+        "ref": "master",
+        "repo": "ppt-master",
+        "type": "github"
       }
     },
     "prompt-master": {

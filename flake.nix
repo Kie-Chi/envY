@@ -25,12 +25,13 @@
       url = "github:Kiterlin/anti-defensive-writing";
       flake = false;
     };
+    # Use the GitHub fetcher so the lock records commits, not moving tarball URLs.
     ppt-master = {
-      url = "tarball+https://api.github.com/repos/Categorytyy/ppt-master/tarball/master";
+      url = "github:Categorytyy/ppt-master/master";
       flake = false;
     };
     gpt-image2-ppt-skills = {
-      url = "tarball+https://api.github.com/repos/JuneYaooo/gpt-image2-ppt-skills/tarball/main";
+      url = "github:JuneYaooo/gpt-image2-ppt-skills/main";
       flake = false;
     };
     emil-skills = {

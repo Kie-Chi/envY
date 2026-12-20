@@ -719,9 +719,8 @@
  }
 --- a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
 +++ b/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
-@@ -6,6 +6,11 @@
- import { AppText } from "../../components/ui/AppText";
- import { ScrollView } from "react-native";
+@@ -5,5 +5,10 @@
+ import { PiSheet } from "./PiSheet";
  import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 +import { ProgressPanel, DraftSyncProvider } from "../../ProgressPanel";
 +import { uuidv4 } from "../../lib/uuid";

@@ -1,8 +1,79 @@
+diff --git a/apps/mobile/src/features/threads/PiSheet.tsx b/apps/mobile/src/features/threads/PiSheet.tsx
+new file mode 100644
+--- /dev/null
++++ b/apps/mobile/src/features/threads/PiSheet.tsx
+@@ -0,0 +1,66 @@
++import { useState, type ReactNode } from "react";
++import { FormSheet } from "react-native-screens";
++import { Platform, ScrollView, useWindowDimensions, View } from "react-native";
++import { useSafeAreaInsets } from "react-native-safe-area-context";
++import { useResolveClassNames } from "uniwind";
++import { AppBar } from "../../components/ui/AppBar";
++import { BottomSheetContext } from "../../components/ui/BottomSheetContext";
++import { RoutedFormSheetContext } from "../../components/ui/RoutedFormSheetContext";
++import { ScreenContent } from "../../components/ui/ScreenContent";
++
++export function PiSheet(props: {
++  readonly children: ReactNode;
++  readonly onClose: () => void;
++  readonly dismissDisabled?: boolean;
++}) {
++  const containerStyle = useResolveClassNames("bg-header");
++  const [isOpen, setIsOpen] = useState(true);
++  const isAndroid = Platform.OS === "android";
++  const { height: windowHeight } = useWindowDimensions();
++  const { bottom: bottomInset } = useSafeAreaInsets();
++  return (
++    <FormSheet
++      isOpen={isOpen}
++      detents={isAndroid ? "fitToContents" : [0.5, 0.9]}
++      prefersGrabberVisible={false}
++      preventNativeDismiss={props.dismissDisabled}
++      nativeContainerStyle={containerStyle}
++      onDismiss={props.onClose}
++      onNativeDismiss={props.onClose}
++    >
++      <BottomSheetContext value>
++        <RoutedFormSheetContext value={false}>
++          <View
++            collapsable={false}
++            className={isAndroid ? "flex-col-reverse bg-header" : "absolute inset-0 bg-header"}
++            style={isAndroid ? { maxHeight: windowHeight * 0.92 } : undefined}
++          >
++            <ScreenContent fitToContents={isAndroid}>
++              <ScrollView
++                nestedScrollEnabled={isAndroid}
++                contentInsetAdjustmentBehavior="automatic"
++                keyboardShouldPersistTaps="handled"
++                className={isAndroid ? "shrink grow-0" : "flex-1"}
++                contentContainerStyle={
++                  isAndroid ? { paddingBottom: Math.max(bottomInset, 18) + 18 } : undefined
++                }
++              >
++                <View className="gap-6 px-5 py-4">{props.children}</View>
++              </ScrollView>
++            </ScreenContent>
++            <AppBar
++              sheet
++              title="Pi"
++              onBack={props.dismissDisabled ? undefined : () => setIsOpen(false)}
++              hideBottomBorder
++            />
++            <View
++              pointerEvents="none"
++              className="absolute top-1 h-1 w-8 self-center rounded-full bg-header-foreground/40"
++            />
++          </View>
++        </RoutedFormSheetContext>
++      </BottomSheetContext>
++    </FormSheet>
++  );
++}
 diff --git a/apps/mobile/src/features/threads/PiQueue.tsx b/apps/mobile/src/features/threads/PiQueue.tsx
 new file mode 100644
 --- /dev/null
 +++ b/apps/mobile/src/features/threads/PiQueue.tsx
-@@ -0,0 +1,288 @@
+@@ -0,0 +1,405 @@
 +import type { OrchestrationV2QueueMessages, ProviderQueueControl } from "@t3tools/contracts";
 +import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 +import {
@@ -10,8 +81,10 @@ new file mode 100644
 +  squashAtomCommandFailure,
 +} from "@t3tools/client-runtime/state/runtime";
 +import { useEffect, useEffectEvent, useRef, useState } from "react";
-+import { Keyboard, View } from "react-native";
++import { Keyboard, Pressable, View } from "react-native";
 +import { AppText as Text, AppTextInput } from "../../components/ui/AppText";
++import { IconButton } from "../../components/ui/IconButton";
++import { SymbolView } from "../../components/ui/AppSymbol";
 +import { Button } from "../../components/ui/Button";
 +import * as Dialog from "../../components/ui/Dialog";
 +import { uuidv4 } from "../../lib/uuid";
@@ -21,6 +94,47 @@ new file mode 100644
 +
 +type Queue = OrchestrationV2QueueMessages;
 +type Action = Omit<ProviderQueueControl, "revision">;
++type QueueStatus = "next" | "held" | "pending" | "running" | "failed";
++
++const QUEUE_STATUS_META = {
++  next: { label: "Next", icon: "play", tint: "accent-primary-text", text: "text-primary-text" },
++  held: { label: "Held", icon: "pause", tint: "accent-warning-foreground", text: "text-warning-foreground" },
++  pending: { label: "Pending", icon: "circle.dashed", tint: "accent-icon-muted", text: "text-foreground-secondary" },
++  running: { label: "Running", icon: "terminal", tint: "accent-adaptive-emerald-600-400", text: "text-adaptive-emerald-700-300" },
++  failed: { label: "Failed", icon: "exclamationmark.circle", tint: "accent-danger-foreground", text: "text-danger-foreground" },
++} as const;
++
++function queueItemStatus(item: Queue["items"][number], queue: Queue): QueueStatus {
++  if (queue.plan?.errorHold && item.dispatchHead) return "failed";
++  if (queue.activity !== null && item.dispatchHead && !queue.paused) return "running";
++  if (item.paused || item.held || (queue.paused && item.dispatchHead)) return "held";
++  if (item.dispatchHead) return "next";
++  return "pending";
++}
++
++function queueStatusCounts(queue: Queue) {
++  const counts: Record<QueueStatus, number> = {
++    next: 0,
++    held: 0,
++    pending: Math.max(0, queue.total - queue.items.length),
++    running: 0,
++    failed: 0,
++  };
++  for (const item of queue.items) counts[queueItemStatus(item, queue)] += 1;
++  return counts;
++}
++
++function QueueStatusMetric({ status, count }: { readonly status: QueueStatus; readonly count: number }) {
++  if (count === 0) return null;
++  const meta = QUEUE_STATUS_META[status];
++  return (
++    <View className="flex-row items-center gap-2">
++      <SymbolView name={meta.icon} size={19} tintColorClassName={meta.tint} />
++      <Text className={"text-base tabular-nums " + meta.text}>{count}</Text>
++    </View>
++  );
++}
++
 +
 +export function usePiQueue(
 +  thread: EnvironmentThreadShell,
@@ -160,94 +274,164 @@ new file mode 100644
 +
 +export function PiQueue({ model }: { model: ReturnType<typeof usePiQueue> }) {
 +  const { queue, locked, mine, perform, readOnly, busy } = model;
++  const [showDetails, setShowDetails] = useState(true);
 +  const [expanded, setExpanded] = useState<string | null>(null);
 +  if (!queue?.total) return null;
++  const counts = queueStatusCounts(queue);
 +  return (
-+    <View className="gap-3">
-+      <View className="flex-row items-center justify-between gap-2">
-+        <Text className="flex-1 font-t3-bold text-foreground">
-+          Pi queue · {queue.total}
-+          {queue.plan?.errorHold ? " · Paused after failure" : ""}
-+        </Text>
-+        <Button
-+          label={queue.paused ? "Resume" : "Pause"}
-+          disabled={locked}
-+          size="compact"
-+          onPress={() => void perform({ action: "pause", paused: !queue.paused })}
-+        />
-+      </View>
-+      {mine ? (
-+        <Editor key={mine.owner} editor={mine} disabled={readOnly || busy} perform={perform} />
-+      ) : queue.plan?.editor ? (
-+        <Text className="text-foreground-muted">Editing in another view</Text>
-+      ) : null}
-+      {queue.items.map((item, index) => (
-+        <View key={item.id} className="gap-1 border-t border-border pt-2">
-+          <Text className="text-xs text-foreground-muted">
-+            {item.id} ·{" "}
-+            {item.paused || item.held
-+              ? "Held"
-+              : item.dispatchHead && !queue.paused
-+                ? "Next"
-+                : "Pending"}
-+            {item.imageCount ? " · Images " + item.imageCount : ""}
-+            {item.truncated ? " · Truncated preview" : ""}
-+          </Text>
-+          <Text
-+            className="py-1 text-sm text-foreground"
-+            numberOfLines={expanded === item.id ? 0 : 3}
-+            onPress={() => setExpanded(expanded === item.id ? null : item.id)}
-+          >
-+            {item.text || (item.imageCount ? "Image only" : "No text")}
-+          </Text>
-+          {readOnly ? null : (
-+            <View className="flex-row flex-wrap gap-1">
-+              <Button
-+                label="Edit"
-+                size="compact"
-+                disabled={locked}
-+                onPress={() => void model.edit(item.id)}
-+              />
-+              <Button
-+                label={item.paused ? "Resume" : "Hold"}
-+                size="compact"
-+                disabled={locked}
-+                onPress={() =>
-+                  void perform({ action: "row-pause", id: item.id, paused: !item.paused })
-+                }
-+              />
-+              {([-1, 1] as const).map((direction) => (
-+                <Button
-+                  key={direction}
-+                  label={direction < 0 ? "↑" : "↓"}
-+                  accessibilityLabel={direction < 0 ? "Move up" : "Move down"}
-+                  size="compact"
-+                  disabled={locked || index + direction < 0 || index + direction >= queue.total}
-+                  onPress={() => void perform({ action: "move", id: item.id, direction })}
-+                />
-+              ))}
-+              <Button
-+                label="Remove"
-+                tone="text"
-+                size="compact"
-+                disabled={locked}
-+                onPress={() =>
-+                  Dialog.confirm({
-+                    title: "Remove this message?",
-+                    confirmText: "Remove",
-+                    destructive: true,
-+                    onConfirm: () => void perform({ action: "remove", id: item.id }),
-+                  })
-+                }
-+              />
-+            </View>
-+          )}
++    <View className="gap-4">
++      <View className="overflow-hidden rounded-2xl border border-border-subtle bg-secondary">
++        <View className="flex-row items-center gap-3 border-b border-border-subtle px-4 py-3">
++          <SymbolView name="line.3.horizontal" size={22} tintColorClassName="accent-icon-muted" />
++          <Text className="flex-1 text-lg font-t3-bold text-foreground">Queue</Text>
++          <Text className="text-xl tabular-nums text-foreground">{queue.total}</Text>
++          <IconButton
++            accessibilityLabel={queue.paused ? "Resume queue" : "Pause queue"}
++            icon={queue.paused ? "play" : "pause"}
++            disabled={locked}
++            variant="tonal"
++            onPress={() => void perform({ action: "pause", paused: !queue.paused })}
++          />
 +        </View>
-+      ))}
-+      {queue.total > queue.items.length ? (
-+        <Text className="text-foreground-muted">
-+          {queue.total - queue.items.length} more messages outside this preview
-+        </Text>
++        <Pressable
++          accessibilityRole="button"
++          accessibilityLabel={showDetails ? "Hide queue details" : "Show queue details"}
++          accessibilityState={{ expanded: showDetails }}
++          onPress={() => setShowDetails((value) => !value)}
++          className="min-h-14 flex-row items-center gap-6 px-4 active:bg-foreground/5"
++        >
++          <QueueStatusMetric status="next" count={counts.next} />
++          <QueueStatusMetric status="held" count={counts.held} />
++          <QueueStatusMetric status="running" count={counts.running} />
++          <QueueStatusMetric status="failed" count={counts.failed} />
++          <QueueStatusMetric status="pending" count={counts.pending} />
++          <SymbolView
++            name={showDetails ? "chevron.up" : "chevron.down"}
++            size={16}
++            tintColorClassName="accent-icon-muted"
++          />
++        </Pressable>
++        {queue.plan?.errorHold ? (
++          <View className="flex-row items-center gap-2 border-t border-border-subtle px-4 py-2">
++            <SymbolView name="exclamationmark.circle" size={15} tintColorClassName="accent-danger-foreground" />
++            <Text className="text-xs text-danger-foreground">Paused after a failed run</Text>
++          </View>
++        ) : null}
++      </View>
++      {showDetails ? (
++        <View className="overflow-hidden rounded-2xl border border-border-subtle bg-secondary">
++          <View className="flex-row items-center gap-3 border-b border-border-subtle px-4 py-3">
++            <SymbolView name="list.number" size={19} tintColorClassName="accent-icon-muted" />
++            <Text className="flex-1 text-base font-t3-bold text-foreground">Queue details</Text>
++            <Text className="text-sm tabular-nums text-foreground-muted">{queue.total}</Text>
++          </View>
++          {mine ? (
++            <View className="border-b border-border-subtle p-3">
++              <Editor key={mine.owner} editor={mine} disabled={readOnly || busy} perform={perform} />
++            </View>
++          ) : queue.plan?.editor ? (
++            <View className="border-b border-border-subtle px-4 py-3">
++              <Text className="text-sm text-foreground-muted">Editing in another view</Text>
++            </View>
++          ) : null}
++          {queue.items.map((item, index) => {
++            const status = queueItemStatus(item, queue);
++            const meta = QUEUE_STATUS_META[status];
++            const isExpanded = expanded === item.id;
++            return (
++              <View key={item.id} className="border-b border-border-subtle last:border-b-0">
++                <Pressable
++                  accessibilityRole="button"
++                  accessibilityLabel={meta.label + ": " + (item.text || (item.imageCount ? "Image only message" : "No text"))}
++                  accessibilityState={{ expanded: isExpanded }}
++                  onPress={() => setExpanded(isExpanded ? null : item.id)}
++                  className="min-h-14 flex-row items-center gap-3 px-4 active:bg-foreground/5"
++                >
++                  <SymbolView name={meta.icon} size={20} tintColorClassName={meta.tint} />
++                  <Text className={"flex-1 text-sm " + meta.text} numberOfLines={isExpanded ? undefined : 1}>
++                    {item.text || (item.imageCount ? "Image only message" : "No text")}
++                  </Text>
++                  <SymbolView
++                    name={isExpanded ? "chevron.up" : "chevron.down"}
++                    size={15}
++                    tintColorClassName="accent-icon-muted"
++                  />
++                </Pressable>
++                {isExpanded ? (
++                  <View className="gap-3 px-4 pb-4">
++                    <View className="flex-row flex-wrap items-center gap-x-4 gap-y-1">
++                      <Text className={"text-xs " + meta.text}>{meta.label}</Text>
++                      {item.imageCount ? (
++                        <View className="flex-row items-center gap-1">
++                          <SymbolView name="photo" size={14} tintColorClassName="accent-icon-muted" />
++                          <Text className="text-xs text-foreground-muted">{item.imageCount} image{item.imageCount === 1 ? "" : "s"}</Text>
++                        </View>
++                      ) : null}
++                      {item.truncated ? (
++                        <View className="flex-row items-center gap-1">
++                          <SymbolView name="exclamationmark.circle" size={14} tintColorClassName="accent-warning-foreground" />
++                          <Text className="text-xs text-warning-foreground">Preview truncated</Text>
++                        </View>
++                      ) : null}
++                    </View>
++                    {item.text ? (
++                      <Text className="rounded-xl bg-subtle-strong p-3 text-sm leading-5 text-foreground">
++                        {item.text}
++                      </Text>
++                    ) : null}
++                    {!readOnly ? (
++                      <View className="flex-row flex-wrap items-center gap-1">
++                        <IconButton
++                          accessibilityLabel="Edit queued message"
++                          icon="square.and.pencil"
++                          disabled={locked}
++                          onPress={() => void model.edit(item.id)}
++                        />
++                        <IconButton
++                          accessibilityLabel={item.paused ? "Resume queued message" : "Hold queued message"}
++                          icon={item.paused ? "play" : "pause"}
++                          disabled={locked}
++                          onPress={() => void perform({ action: "row-pause", id: item.id, paused: !item.paused })}
++                        />
++                        <IconButton
++                          accessibilityLabel="Move queued message up"
++                          icon="arrow.up"
++                          disabled={locked || index === 0}
++                          onPress={() => void perform({ action: "move", id: item.id, direction: -1 })}
++                        />
++                        <IconButton
++                          accessibilityLabel="Move queued message down"
++                          icon="arrow.down"
++                          disabled={locked || index + 1 >= queue.items.length}
++                          onPress={() => void perform({ action: "move", id: item.id, direction: 1 })}
++                        />
++                        <IconButton
++                          accessibilityLabel="Remove queued message"
++                          icon="trash"
++                          variant="danger"
++                          disabled={locked}
++                          onPress={() =>
++                            Dialog.confirm({
++                              title: "Remove this message?",
++                              confirmText: "Remove",
++                              destructive: true,
++                              onConfirm: () => void perform({ action: "remove", id: item.id }),
++                            })
++                          }
++                        />
++                      </View>
++                    ) : null}
++                  </View>
++                ) : null}
++              </View>
++            );
++          })}
++          {queue.total > queue.items.length ? (
++            <Text className="px-4 py-3 text-xs text-foreground-muted">
++              {queue.total - queue.items.length} more messages outside this preview
++            </Text>
++          ) : null}
++        </View>
 +      ) : null}
 +    </View>
 +  );
@@ -265,11 +449,15 @@ new file mode 100644
 +  const [text, setText] = useState(editor.text);
 +  const { id, owner } = editor;
 +  return (
-+    <View className="gap-2">
++    <View className="gap-3 rounded-xl bg-subtle-strong p-3">
++      <View className="flex-row items-center gap-2">
++        <SymbolView name="square.and.pencil" size={17} tintColorClassName="accent-primary-text" />
++        <Text className="text-sm font-t3-medium text-foreground">Edit queued message</Text>
++      </View>
 +      <AppTextInput
 +        multiline
 +        accessibilityLabel="Queued message"
-+        className="min-h-24 rounded-xl bg-subtle-strong p-3 text-foreground"
++        className="min-h-24 rounded-xl border border-border-subtle bg-secondary p-3 text-foreground"
 +        value={text}
 +        onChangeText={setText}
 +        editable={!disabled}
@@ -295,7 +483,7 @@ diff --git a/apps/mobile/src/features/threads/piMobile.test.ts b/apps/mobile/src
 new file mode 100644
 --- /dev/null
 +++ b/apps/mobile/src/features/threads/piMobile.test.ts
-@@ -0,0 +1,54 @@
+@@ -0,0 +1,55 @@
 +import { expect, it } from "vite-plus/test";
 +import type { OrchestrationV2QueueMessages } from "@t3tools/contracts";
 +import {
@@ -350,6 +538,7 @@ new file mode 100644
 +  expect(parsePiQueueComposerCommand("/queue")).toEqual({ kind: "list" });
 +  expect(parsePiQueueComposerCommand("/other")).toBeNull();
 +});
++
 diff --git a/apps/mobile/src/features/threads/piQueueCommands.ts b/apps/mobile/src/features/threads/piQueueCommands.ts
 new file mode 100644
 --- /dev/null
@@ -458,19 +647,24 @@ new file mode 100644
 diff --git a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx b/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
 --- a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
 +++ b/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
-@@ -1,5 +1,10 @@
+@@ -1,5 +1,15 @@
  import { ChildThreadApprovals } from "./ChildThreadApprovals";
 -import { GoalTasksSheet } from "./GoalTasksSheet";
-+import { GoalTasks } from "./GoalTasksSheet";
++import {
++  GoalTasks,
++} from "./GoalTasksSheet";
++import {
++  resolveGoalTasks,
++  updateGoalTaskSnapshot,
++  type GoalTaskSnapshotCache,
++} from "./goalTaskSnapshots";
 +import { PiQueue, usePiQueue } from "./PiQueue";
 +import { PiContext } from "./PiContext";
-+import { Sheet } from "../../components/ui/Sheet";
-+import { AppText } from "../../components/ui/AppText";
-+import { ScrollView } from "react-native";
++import { PiSheet } from "./PiSheet";
  import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
  import { useOpenThreadInspector } from "./thread-inspector-navigation";
  import { useSidebarWorkspaceTabs } from "../layout/workspace/useSystemWorkspaceTabBar";
-@@ -779,20 +784,28 @@
+@@ -779,20 +783,73 @@
      props.selectedThread.pendingBackgroundTasks,
      messages,
    );
@@ -478,7 +672,48 @@ diff --git a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx b/apps/mobi
 -  const goalTasks = props.extensionStatuses?.find(
 -    (status) => status.goalTasks !== undefined,
 -  )?.goalTasks;
-+  const goalTasks = props.extensionStatuses?.find((status) => status.goalTasks)?.goalTasks;
+-  const extensionStatus = props.extensionStatuses?.length
++  const liveGoalTasks = props.extensionStatuses?.find(
++    (status) => status.goalTasks !== undefined,
++  )?.goalTasks;
++  const [goalTaskSnapshotState, setGoalTaskSnapshotState] = useState<{
++    readonly threadKey: string;
++    readonly cache: GoalTaskSnapshotCache;
++    readonly activeGoalId: string | null;
++  }>({ threadKey: selectedThreadKey, cache: new Map(), activeGoalId: null });
++  const goalTaskSnapshotCache =
++    goalTaskSnapshotState.threadKey === selectedThreadKey
++      ? goalTaskSnapshotState.cache
++      : new Map();
++  useEffect(() => {
++    setGoalTaskSnapshotState((current) =>
++      current.threadKey === selectedThreadKey
++        ? current
++        : { threadKey: selectedThreadKey, cache: new Map(), activeGoalId: null },
++    );
++  }, [selectedThreadKey]);
++  useEffect(() => {
++    if (!liveGoalTasks) return;
++    setGoalTaskSnapshotState((current) => {
++      const base =
++        current.threadKey === selectedThreadKey
++          ? current
++          : { threadKey: selectedThreadKey, cache: new Map(), activeGoalId: null };
++      const existing = base.cache.get(selectedThreadKey + ":" + liveGoalTasks.goalId);
++      if (existing?.goal === liveGoalTasks && base.activeGoalId === liveGoalTasks.goalId) return current;
++      return {
++        threadKey: selectedThreadKey,
++        cache: updateGoalTaskSnapshot(selectedThreadKey, liveGoalTasks, base.cache),
++        activeGoalId: liveGoalTasks.goalId,
++      };
++    });
++  }, [selectedThreadKey, liveGoalTasks]);
++  const goalTasks = resolveGoalTasks(
++    selectedThreadKey,
++    goalTaskSnapshotState.threadKey === selectedThreadKey ? goalTaskSnapshotState.activeGoalId : null,
++    liveGoalTasks,
++    goalTaskSnapshotCache,
++  );
 +  const queue = props.extensionStatuses?.find((status) => status.key === "queue")?.queueMessages;
 +  const context = props.extensionStatuses?.find((status) => status.piContext)?.piContext;
 +  const pi = usePiQueue(props.selectedThread, queue, props.canOperateThread);
@@ -494,8 +729,12 @@ diff --git a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx b/apps/mobi
 +  ]
 +    .filter(Boolean)
 +    .join(" · ");
--  const extensionStatus = props.extensionStatuses?.length
-+  const statuses = props.extensionStatuses?.filter((status) => status.queueMessages?.total !== 0);
++  const statuses = props.extensionStatuses?.filter(
++    (status) =>
++      status.key === "goal" ||
++      status.piContext !== undefined ||
++      (status.queueMessages?.total ?? 0) !== 0,
++  );
 +  const extensionStatus = statuses?.length
      ? {
 -        label: `Pi · ${props.extensionStatuses.map((status) => status.text).join(" · ")}`,
@@ -512,7 +751,7 @@ diff --git a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx b/apps/mobi
        }
      : null;
    const backgroundLine = ((): ThreadStatusLineModel | null => {
-@@ -2022,6 +2035,8 @@
+@@ -2022,6 +2039,8 @@
                          }
                          serverConfig={props.serverConfig}
                          queueCount={props.selectedThreadQueueCount}
@@ -521,7 +760,7 @@ diff --git a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx b/apps/mobi
                          activeThreadBusy={props.activeThreadBusy}
                          redirectsApproval={
                            props.activePendingApprovals.length > 0 &&
-@@ -2083,12 +2098,33 @@
+@@ -2083,12 +2102,15 @@
            </ComposerPopoverHost>
          </KeyboardStickyView>
        ) : null}
@@ -532,32 +771,14 @@ diff --git a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx b/apps/mobi
 -          onClose={() => setOpenGoalKey(null)}
 -        />
 +      {pi.open ? (
-+        <Sheet
-+          title="Pi"
++        <PiSheet
 +          onClose={pi.close}
 +          dismissDisabled={pi.busy || (!!pi.mine && !pi.readOnly)}
 +        >
-+          <ScrollView
-+            contentInsetAdjustmentBehavior="automatic"
-+            keyboardShouldPersistTaps="handled"
-+            className="flex-1"
-+          >
-+            <View className="gap-6 px-5 py-4">
-+              <PiQueue model={pi} />
-+              {goalTasks ? <GoalTasks key={goalTasks.goalId} goal={goalTasks} /> : null}
-+              {context ? <PiContext usage={context} /> : null}
-+              {props.extensionStatuses
-+                ?.filter(
-+                  (status) => !status.piContext && !status.goalTasks && !status.queueMessages,
-+                )
-+                .map((status) => (
-+                  <AppText key={status.key} className="text-sm text-foreground-muted">
-+                    {status.text}
-+                  </AppText>
-+                ))}
-+            </View>
-+          </ScrollView>
-+        </Sheet>
++          <PiQueue model={pi} />
++          {goalTasks ? <GoalTasks key={goalTasks.goalId} goal={goalTasks} /> : null}
++          {context ? <PiContext usage={context} /> : null}
++        </PiSheet>
        ) : null}
      </View>
    );

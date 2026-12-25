@@ -35,6 +35,7 @@ export type MetricProps = {
   status?: Status | undefined;
 };
 export type ChangeProps = {
+  expanded?: boolean;
   path?: string;
   count?: number;
   additions?: number | undefined;

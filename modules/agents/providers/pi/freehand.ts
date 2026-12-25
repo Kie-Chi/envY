@@ -1,21 +1,12 @@
+import { lstatSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { isContextOverflow, type Message, type ToolCall } from "@earendil-works/pi-ai";
+import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
+import { buildSessionProjection, convertToLlm, estimateTokens } from "@earendil-works/pi-coding-agent";
 import type { Component, TUI, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
-import { estimateTokens } from "@earendil-works/pi-coding-agent";
-import type {
-  ContextEditableContent,
-  ExtensionAPI,
-  ExtensionContext,
-  ExtensionToolContext,
-  ProjectedSessionEntry,
-  SessionBoundaryDraft,
-  SessionEntry,
-  Theme,
-} from "@earendil-works/pi-coding-agent";
 import { truncateToWidth } from "@earendil-works/pi-tui";
-import { Type } from "typebox";
 
-const MAX_INSPECT_ENTRIES = 32;
-const MAX_RESULT_CHARS = 12000;
-const MAX_PREVIEW_CHARS = 240;
 const CONTEXT_WIDGET_KEY = "envy-freehand-context";
 
 type ContextPart = "system" | "tools" | "history" | "results" | "summaries" | "other";
@@ -33,113 +24,11 @@ type ContextWidgetState = {
   breakdown?: ContextBreakdown;
 };
 
-const ContextFreehandParams = Type.Object({
-  operation: Type.Union([
-    Type.Literal("status"),
-    Type.Literal("inspect"),
-    Type.Literal("recall"),
-    Type.Literal("shorten"),
-    Type.Literal("discard"),
-    Type.Literal("checkpoint"),
-  ]),
-  entryId: Type.Optional(Type.String({ description: "Session entry ID returned by status or inspect." })),
-  content: Type.Optional(Type.String({ description: "Replacement text for shorten, or checkpoint summary." })),
-  firstKeptEntryId: Type.Optional(Type.Union([
-    Type.String({ description: "Entry ID to retain after a checkpoint." }),
-    Type.Null(),
-  ])),
-  limit: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_INSPECT_ENTRIES })),
-  includeContent: Type.Optional(Type.Boolean()),
-});
-
-type ContextFreehandParams = {
-  operation: "status" | "inspect" | "recall" | "shorten" | "discard" | "checkpoint";
-  entryId?: string;
-  content?: string;
-  firstKeptEntryId?: string | null;
-  limit?: number;
-  includeContent?: boolean;
-};
-
-type ContextToolContent = ContextEditableContent;
-
-type SessionProjection = ReturnType<ExtensionContext["sessionManager"]["buildSessionProjection"]>;
-
-function truncate(value: string, limit: number): string {
-  if (value.length <= limit) return value;
-  return value.slice(0, Math.max(0, limit - 32)) + "\n... [truncated, " + value.length + " chars total]";
-}
-
-function preview(value: string, limit = MAX_PREVIEW_CHARS): string {
-  return truncate(value.replace(/\s+/g, " ").trim(), limit);
-}
-
 function formatTokens(value: number | null | undefined): string {
   if (value == null) return "?";
   if (value < 1000) return String(value);
   if (value < 1_000_000) return (value / 1000).toFixed(value < 10_000 ? 1 : 0) + "k";
   return (value / 1_000_000).toFixed(1) + "m";
-}
-
-function contentToText(content: unknown): string {
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-
-  return content.map((block) => {
-    if (!block || typeof block !== "object") return "";
-    const value = block as Record<string, unknown>;
-    switch (value.type) {
-      case "text":
-        return typeof value.text === "string" ? value.text : "";
-      case "thinking":
-        return typeof value.thinking === "string" ? value.thinking : "";
-      case "image":
-        return "[image" + (typeof value.mimeType === "string" ? " " + value.mimeType : "") + "]";
-      case "toolCall":
-        return "[tool call " + (typeof value.name === "string" ? value.name : "unknown") + "]";
-      default:
-        return typeof value.text === "string" ? value.text : "[" + String(value.type ?? "content") + "]";
-    }
-  }).filter(Boolean).join("\n");
-}
-
-function entryRole(entry: SessionEntry): string {
-  if (entry.type === "message") return entry.message.role;
-  if (entry.type === "custom_message") return "custom_message:" + entry.customType;
-  if (entry.type === "compaction") return "compaction";
-  if (entry.type === "branch_summary") return "branch_summary";
-  if (entry.type === "context_edit") return "context_edit";
-  return entry.type;
-}
-
-function editableContent(entry: SessionEntry): ContextToolContent | undefined {
-  if (entry.type === "custom_message") return entry.content;
-  if (entry.type !== "message") return undefined;
-
-  const message = entry.message;
-  if (message.role === "user" || message.role === "assistant" || message.role === "toolResult") {
-    return message.content;
-  }
-  return undefined;
-}
-
-function entryText(entry: SessionEntry): string {
-  if (entry.type === "message" && "content" in entry.message) return contentToText(entry.message.content);
-  if (entry.type === "custom_message") return contentToText(entry.content);
-  if (entry.type === "compaction" || entry.type === "branch_summary") return entry.summary;
-  if (entry.type === "context_edit") return contentToText(entry.replacement?.content);
-  return "";
-}
-
-function projectionEntry(projection: SessionProjection, id: string): ProjectedSessionEntry | undefined {
-  return projection.entries.find((entry) => entry.sourceEntry.id === id);
-}
-
-function entryState(projection: SessionProjection, entry: SessionEntry): string {
-  const projected = projectionEntry(projection, entry.id);
-  if (!projected) return "outside-active-context";
-  if (projected.messages.length > 0) return "active";
-  return editableContent(entry) ? "omitted" : "state-only";
 }
 
 function estimateTextTokens(text: string): number {
@@ -376,107 +265,203 @@ function refreshStatus(ctx: ExtensionContext, pi: ExtensionAPI, state: ContextWi
   return status;
 }
 
-function result(text: string, details: unknown) {
-  return {
-    content: [{ type: "text" as const, text: truncate(text, MAX_RESULT_CHARS) }],
-    details,
-  };
-}
+type Item = Exclude<Message, { role: "system" }>;
+const transcriptType = "envy-freehand-transcript-v1";
 
-function branchEntry(ctx: ExtensionToolContext, entryId: string | undefined): SessionEntry | undefined {
-  if (!entryId) return undefined;
-  return ctx.sessionManager.getBranch().find((entry) => entry.id === entryId);
-}
-
-function requireEntry(ctx: ExtensionToolContext, entryId: string | undefined): SessionEntry {
-  if (!entryId) throw new Error("entryId is required for this operation");
-  const entry = branchEntry(ctx, entryId);
-  if (!entry) throw new Error("Entry not found on the active branch: " + entryId);
-  return entry;
-}
-
-function inspectEntries(ctx: ExtensionToolContext, params: ContextFreehandParams) {
-  const branch = ctx.sessionManager.getBranch();
-  const projection = ctx.sessionManager.buildSessionProjection();
-  const limit = Math.min(params.limit ?? 16, MAX_INSPECT_ENTRIES);
-  const selected = params.entryId ? [requireEntry(ctx, params.entryId)] : branch.slice(-limit);
-  const includeContent = params.includeContent ?? Boolean(params.entryId);
-  const lines = selected.map((entry) => {
-    const text = entryText(entry);
-    const header = entry.id + " | " + entryRole(entry) + " | " + entryState(projection, entry) + " | " + text.length + " chars";
-    if (!includeContent) return text ? header + " | " + preview(text) : header;
-    return text ? header + "\n" + truncate(text, 4000) : header;
-  });
-
-  return result(
-    [
-      "Active context entries: " + projection.entries.filter((entry) => entry.messages.length > 0).length,
-      "Showing " + selected.length + " of " + branch.length + " active-branch entries.",
-      ...lines,
-    ].join("\n"),
-    { operation: "inspect", entryIds: selected.map((entry) => entry.id) },
-  );
-}
-
-function scheduleEdit(pending: SessionBoundaryDraft[], targetId: string, content: ContextToolContent | null): void {
-  pending.push({
-    type: "context_edit",
-    targetId,
-    replacement: content === null ? null : { content },
-  });
-}
-
-function scheduleRecall(ctx: ExtensionToolContext, pending: SessionBoundaryDraft[], entry: SessionEntry): string {
-  const content = editableContent(entry);
-  if (content === undefined) throw new Error("Entry cannot be recalled into context: " + entry.id);
-
-  const projection = ctx.sessionManager.buildSessionProjection();
-  const projected = projectionEntry(projection, entry.id);
-  if (projected?.messages.length) return "Entry is already active in context";
-
-  if (projected) {
-    scheduleEdit(pending, entry.id, content);
-    return "Queued recall of " + entry.id + " using a native context edit";
+// Only expose conversation content. Keep provider replay fields on unchanged
+// messages without putting reasoning, usage or nested tool logs in the file.
+function visibleItem(message: Item) {
+  const content = typeof message.content === "string" ? message.content : message.content
+    .filter(block => block.type !== "thinking")
+    .map(block => {
+      if (block.type === "toolCall") return { type: block.type, id: block.id, name: block.name, arguments: block.arguments };
+      if (block.type === "text") return { type: block.type, text: block.text };
+      return block;
+    });
+  if (message.role === "toolResult") {
+    const { role, toolCallId, toolName, isError } = message;
+    return { role, toolCallId, toolName, isError, content };
   }
+  return { role: message.role, content };
+}
 
-  // Outside the projection Pi replays the recall as user content, which only accepts text and images.
-  const recalled = typeof content === "string" ? content : content.filter(block => block.type === "text" || block.type === "image");
-  if (!recalled.length) throw new Error("Entry has no text or images to recall: " + entry.id);
-  pending.push({
-    type: "custom_message",
-    customType: "envy-freehand-recall",
-    content: recalled,
-    display: false,
-    details: { sourceEntryId: entry.id },
+function object(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function parseItem(value: unknown, ctx: ExtensionContext): Item {
+  if (!object(value)) throw new Error("expected a message object");
+  const { role, content } = value;
+  const timestamp = Date.now();
+  const blocks = typeof content === "string" ? [{ type: "text", text: content }] : content;
+  if (!Array.isArray(blocks)) throw new Error("expected text or content blocks");
+  const parts = blocks.map((part: unknown) => {
+    if (!object(part)) throw new Error("invalid content block");
+    if (part.type === "text" && typeof part.text === "string") return { type: "text" as const, text: part.text };
+    if (role !== "assistant" && part.type === "image" && typeof part.data === "string"
+      && typeof part.mimeType === "string" && part.mimeType.startsWith("image/")) {
+      return { type: "image" as const, mimeType: part.mimeType, data: part.data };
+    }
+    if (role === "assistant" && part.type === "toolCall" && typeof part.id === "string" && part.id
+      && typeof part.name === "string" && part.name && object(part.arguments)) {
+      return { type: "toolCall" as const, id: part.id, name: part.name, arguments: part.arguments as ToolCall["arguments"] };
+    }
+    throw new Error("unsupported or malformed content block");
   });
-  return "Queued recall of " + entry.id + " as a hidden native session message";
+  if (role === "assistant" && ctx.model) {
+    const { api, provider, id: model } = ctx.model;
+    const content = parts.filter(part => part.type !== "image");
+    return { role, api, provider, model, content, timestamp,
+      stopReason: content.some(part => part.type === "toolCall") ? "toolUse" : "stop",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
+  }
+  const body = parts.filter(part => part.type !== "toolCall");
+  if (role === "user") return { role, content: typeof content === "string" ? content : body, timestamp };
+  if (role === "toolResult" && typeof value.toolCallId === "string" && typeof value.toolName === "string") {
+    return { role, toolCallId: value.toolCallId, toolName: value.toolName, isError: value.isError === true, content: body, timestamp };
+  }
+  throw new Error("expected user, assistant or toolResult");
+}
+
+function parseTranscript(raw: string, original: Item[], ctx: ExtensionContext): Item[] {
+  let file: unknown;
+  try { file = JSON.parse(raw); } catch { throw new Error("invalid JSON"); }
+  if (!object(file) || !Array.isArray(file.items)) throw new Error("expected an items array");
+  const originals = new Map<string, Item[]>();
+  for (const message of original) {
+    const key = JSON.stringify(visibleItem(message));
+    const matches = originals.get(key) ?? [];
+    matches.push(message);
+    originals.set(key, matches);
+  }
+  const pending = new Map<string, string>();
+  const items = file.items.map((value: unknown, index: number) => {
+    try {
+      const message = originals.get(JSON.stringify(value))?.shift() ?? parseItem(value, ctx);
+      if (message.role === "toolResult") {
+        if (pending.get(message.toolCallId) !== message.toolName) throw new Error("unmatched tool result");
+        pending.delete(message.toolCallId);
+      } else {
+        if (pending.size) throw new Error("missing tool result");
+        if (message.role === "assistant") for (const block of message.content) {
+          if (block.type !== "toolCall") continue;
+          if (pending.has(block.id)) throw new Error("duplicate tool call");
+          pending.set(block.id, block.name);
+        }
+      }
+      return message;
+    } catch (error) {
+      throw new Error("items[" + index + "]: " + (error as Error).message);
+    }
+  });
+  if (pending.size) throw new Error("missing tool result");
+  return items;
+}
+
+function conversation(messages: Parameters<typeof convertToLlm>[0]) {
+  return convertToLlm(messages).filter((message): message is Item => message.role !== "system");
+}
+
+function writeSnapshot(path: string, raw: string) {
+  const tmp = path + ".tmp";
+  try {
+    writeFileSync(tmp, raw, { mode: 0o600, flag: "wx" });
+    renameSync(tmp, path);
+  } finally {
+    rmSync(tmp, { force: true });
+  }
 }
 
 export default function (pi: ExtensionAPI) {
-  const pending: SessionBoundaryDraft[] = [];
   const widgetState: ContextWidgetState = { expanded: false };
-
+  let directory: string | undefined;
+  let snapshot: { throughId: string; items: Item[]; raw: string } | undefined;
+  let notice = "";
   let turn = 1;
-  pi.on("turn_start", (event) => {
-    turn = event.turnIndex + 1;
+
+  function path() {
+    directory ??= mkdtempSync(join(tmpdir(), "pi-freehand-"));
+    return join(directory, "transcript.json");
+  }
+
+  pi.on("before_agent_start", event => {
+    event.systemPromptOptions.sections.freehand =
+      'Your editable context is ' + JSON.stringify(path()) + ' (JSON {"items":[...]}). '
+      + 'Each item has role user, assistant or toolResult and content (text or Pi blocks). '
+      + 'You can remove, rewrite, insert or reorder items in one shell script via tools.bash. Keep tool calls paired with their results. '
+      + 'Pi applies the file before the next request, retaining new messages, system instructions and tools.';
+  });
+  pi.on("turn_start", event => { turn = event.turnIndex + 1; });
+
+  // Mirror the canonical branch, excluding transient request-only extension messages.
+  pi.on("context_with_system", (event, ctx) => {
+    snapshot = undefined;
+    const throughId = ctx.sessionManager.getLeafId();
+    if (throughId) {
+      const items = conversation(ctx.sessionManager.buildSessionProjection().messages);
+      const raw = JSON.stringify({ items: items.map(visibleItem) }) + "\n";
+      try {
+        writeSnapshot(path(), raw);
+        snapshot = { throughId, items, raw };
+      } catch {
+        notice = "transcript unavailable this turn";
+      }
+    }
+    const content = usageLine(ctx, turn) + (notice ? " | " + notice : "");
+    notice = "";
+    return { messages: [...event.messages, {
+      role: "custom", customType: "envy-freehand-usage", content, display: false, timestamp: Date.now(),
+    }] };
   });
 
-  // Append only to the outgoing request, preserving Pi's prompt, tool patches and session history.
-  pi.on("context_with_system", (event, ctx) => ({
-    messages: [...event.messages, {
-      role: "custom",
-      customType: "envy-freehand-usage",
-      content: usageLine(ctx, turn),
-      display: false,
-      timestamp: Date.now(),
-    }],
-  }));
-
-  // Pi commits these drafts before evaluating the next turn's compaction threshold.
   pi.on("turn_end", (event, ctx) => {
     refreshStatus(ctx, pi, widgetState);
-    if (pending.length === 0) return undefined;
-    return { entries: [...event.entries, ...pending.splice(0)] };
+    const before = snapshot;
+    snapshot = undefined;
+    if (!before) return;
+    // Undo only an immediately rejected transcript. Leave transport retries,
+    // cancellation and context overflow recovery to Pi.
+    if (event.outcome === "error" && event.message.role === "assistant" && !isContextOverflow(event.message)
+      && /\b(?:400|422|invalid_request_error|invalid_argument)\b/i.test(event.message.errorMessage ?? "")) {
+      const branch = ctx.sessionManager.getBranch();
+      const latest = branch.slice(0, branch.findIndex(entry => entry.id === before.throughId) + 1)
+        .findLast(entry => entry.type === "compaction" || entry.type === "message" && entry.message.role === "assistant"
+          || entry.type === "custom" && entry.customType === transcriptType);
+      if (latest?.type === "custom" && object(latest.data) && typeof latest.data.throughId === "string") {
+        const throughId = latest.data.throughId;
+        const items = conversation(buildSessionProjection(branch, throughId).messages);
+        notice = "provider rejected edit, previous context restored";
+        return { entries: [...event.entries,
+          { type: "custom", customType: transcriptType, data: { throughId, items } },
+          { type: "context_edit", targetId: event.messageEntryId, replacement: null },
+        ] };
+      }
+    }
+    if (event.outcome !== "completed") return;
+    const file = path();
+    try {
+      if (!lstatSync(file).isFile()) throw new Error("expected a regular file");
+      const raw = readFileSync(file, "utf8");
+      if (raw === before.raw) return;
+      const items = parseTranscript(raw, before.items, ctx);
+      if (items.length === before.items.length && items.every((item, i) => item === before.items[i])) return;
+      notice = "edited " + before.items.length + " -> " + items.length + " items";
+      return { entries: [...event.entries, {
+        type: "custom", customType: transcriptType, data: { throughId: before.throughId, items },
+      }] };
+    } catch (error) {
+      const reason = error instanceof Error && !("code" in error) ? error.message : "file unavailable";
+      notice = "edit ignored: " + reason;
+      writeSnapshot(file, before.raw);
+    }
+  });
+
+  pi.on("session_shutdown", () => {
+    snapshot = undefined;
+    notice = "";
+    if (directory) rmSync(directory, { recursive: true, force: true });
+    directory = undefined;
   });
 
   const updateStatus = (_event: unknown, ctx: ExtensionContext) => {
@@ -489,85 +474,4 @@ export default function (pi: ExtensionAPI) {
   pi.on("agent_start", updateStatus);
   pi.on("model_select", updateStatus);
   pi.on("agent_settled", updateStatus);
-
-  pi.registerTool({
-    name: "context_freehand",
-    label: "Context FreeHand",
-    description: "Inspect and manage the model context using Pi's native session controls. Start with status or inspect. Use discard, shorten, recall, and checkpoint deliberately. Changes are appended to the session and applied before the next model request.",
-    promptSnippet: "inspect and edit the active session context",
-    parameters: ContextFreehandParams,
-
-    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const status = refreshStatus(ctx, pi, widgetState);
-
-      switch (params.operation) {
-        case "status": {
-          const projection = ctx.sessionManager.buildSessionProjection();
-          const branch = ctx.sessionManager.getBranch();
-          return result(
-            [
-              status,
-              "Leaf: " + (ctx.sessionManager.getLeafId() ?? "none"),
-              "Active projection messages: " + projection.messages.length,
-              "Active branch entries: " + branch.length,
-              "Recent active IDs: " + (projection.entries.filter((entry) => entry.messages.length > 0).slice(-12).map((entry) => entry.sourceEntry.id).join(", ") || "none"),
-            ].join("\n"),
-            { operation: "status", activeEntryCount: projection.entries.filter((entry) => entry.messages.length > 0).length },
-          );
-        }
-
-        case "inspect":
-          return inspectEntries(ctx, params);
-
-        case "recall": {
-          const entry = requireEntry(ctx, params.entryId);
-          const message = scheduleRecall(ctx, pending, entry);
-          return result(message, { operation: "recall", entryId: entry.id });
-        }
-
-        case "shorten": {
-          const entry = requireEntry(ctx, params.entryId);
-          const replacement = params.content?.trim();
-          if (!replacement) throw new Error("content is required for shorten");
-          if (editableContent(entry) === undefined) throw new Error("Entry cannot be shortened: " + entry.id);
-          const projection = ctx.sessionManager.buildSessionProjection();
-          if (!projectionEntry(projection, entry.id)?.messages.length) {
-            throw new Error("Entry is not active and cannot be shortened: " + entry.id);
-          }
-          scheduleEdit(pending, entry.id, replacement);
-          return result("Queued shortening of " + entry.id, { operation: "shorten", entryId: entry.id });
-        }
-
-        case "discard": {
-          const entry = requireEntry(ctx, params.entryId);
-          if (editableContent(entry) === undefined) throw new Error("Entry cannot be discarded: " + entry.id);
-          const projection = ctx.sessionManager.buildSessionProjection();
-          if (!projectionEntry(projection, entry.id)?.messages.length) {
-            return result("Entry is already omitted from context: " + entry.id, { operation: "discard", entryId: entry.id });
-          }
-          scheduleEdit(pending, entry.id, null);
-          return result("Queued discard of " + entry.id, { operation: "discard", entryId: entry.id });
-        }
-
-        case "checkpoint": {
-          const summary = params.content?.trim();
-          if (!summary) throw new Error("content is required for checkpoint");
-          const firstKeptEntryId = params.firstKeptEntryId ?? null;
-          if (firstKeptEntryId !== null && !branchEntry(ctx, firstKeptEntryId)) {
-            throw new Error("firstKeptEntryId is not on the active branch: " + firstKeptEntryId);
-          }
-          pending.push({
-            type: "compaction",
-            summary,
-            firstKeptEntryId,
-            details: { source: "envy-freehand", kind: "checkpoint" },
-          });
-          return result(
-            "Queued checkpoint with " + (firstKeptEntryId === null ? "no preceding entries retained" : "entries retained from " + firstKeptEntryId),
-            { operation: "checkpoint", firstKeptEntryId },
-          );
-        }
-      }
-    },
-  });
 }

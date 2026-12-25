@@ -2,7 +2,7 @@ diff --git a/apps/mobile/src/features/threads/PiContext.tsx b/apps/mobile/src/fe
 new file mode 100644
 --- /dev/null
 +++ b/apps/mobile/src/features/threads/PiContext.tsx
-@@ -0,0 +1,145 @@
+@@ -0,0 +1,131 @@
 +import type { PiContextUsage } from "@t3tools/contracts";
 +import { useState } from "react";
 +import { Pressable, View } from "react-native";
@@ -10,12 +10,13 @@ new file mode 100644
 +import { SymbolView } from "../../components/ui/AppSymbol";
 +
 +const PARTS = [
-+  ["system", "System", "brain", "accent-violet-500", "bg-violet-500"],
-+  ["tools", "Tools", "hammer", "accent-orange-500", "bg-orange-500"],
-+  ["history", "Messages", "bubble.left.and.bubble.right", "accent-primary-text", "bg-primary"],
-+  ["results", "Results", "terminal", "accent-warning-foreground", "bg-amber-500"],
-+  ["summaries", "Summaries", "doc.text", "accent-cyan-500", "bg-cyan-500"],
-+  ["other", "Other", "circle.dashed", "accent-icon-muted", "bg-subtle-strong"],
++  ["system", "System prompt", "brain", "accent-adaptive-violet-600-400"],
++  ["tools", "Tools", "hammer", "accent-adaptive-amber-700-400"],
++  ["history", "Messages", "bubble.left.and.bubble.right", "accent-adaptive-sky-600-400"],
++  ["results", "Tool results", "terminal", "accent-adaptive-emerald-600-400"],
++  ["summaries", "Summaries", "doc.text", "accent-adaptive-rose-600-400"],
++  ["other", "Other", "circle.dashed", "accent-icon-muted"],
++  ["free", "Free", "circle", "accent-icon-muted"],
 +] as const;
 +
 +function compact(value: number | null) {
@@ -26,121 +27,106 @@ new file mode 100644
 +  return (value / 1_000_000).toFixed(1).replace(/\.0$/, "") + "M";
 +}
 +
-+function meterTone(percent: number | null) {
-+  if (percent === null) return "accent-icon-muted";
-+  if (percent >= 95) return "accent-danger-foreground";
-+  if (percent >= 80) return "accent-orange-500";
-+  if (percent >= 60) return "accent-warning-foreground";
-+  return "accent-adaptive-emerald-600-400";
-+}
-+
-+function meterClass(percent: number | null) {
-+  if (percent === null) return "bg-transparent";
-+  if (percent >= 95) return "bg-red-500";
-+  if (percent >= 80) return "bg-orange-500";
-+  if (percent >= 60) return "bg-amber-500";
-+  return "bg-emerald-500";
++function meter(percent: number | null) {
++  if (percent === null) return { tint: "accent-icon-muted", bar: "bg-transparent" };
++  if (percent >= 95) return { tint: "accent-danger-foreground", bar: "bg-red-500" };
++  if (percent >= 80) return { tint: "accent-orange-500", bar: "bg-orange-500" };
++  if (percent >= 60) return { tint: "accent-warning-foreground", bar: "bg-amber-500" };
++  return { tint: "accent-adaptive-emerald-600-400", bar: "bg-emerald-500" };
 +}
 +
 +export function PiContext({ usage }: { readonly usage: PiContextUsage }) {
 +  const [expanded, setExpanded] = useState(false);
 +  const { tokens, contextWindow: capacity } = usage;
-+  const percent = tokens === null || capacity === null || capacity <= 0
-+    ? null
-+    : Math.min(100, (tokens * 100) / capacity);
-+  const free = tokens === null || capacity === null ? null : Math.max(0, capacity - tokens);
++  const share = (value: number | null) =>
++    value === null || !capacity ? null : Math.min(100, (value * 100) / capacity);
++  const percent = share(tokens);
++  const free = tokens === null || !capacity ? null : Math.max(0, capacity - tokens);
++  const tone = meter(percent);
 +  return (
-+    <View className="gap-2 border-b border-border-subtle pb-3">
++    <View className="gap-2 border-b border-border-subtle py-2">
 +      <Pressable
 +        accessibilityRole="button"
 +        accessibilityLabel={
-+          "Context, " + compact(tokens) + " of " + compact(capacity) + " tokens, " +
++          "Context, " +
++          compact(tokens) +
++          " of " +
++          compact(capacity) +
++          " tokens, " +
 +          (percent === null ? "unknown usage" : Math.round(percent) + " percent used")
 +        }
 +        accessibilityState={{ expanded }}
 +        onPress={() => setExpanded((value) => !value)}
-+        className="gap-2 active:opacity-70"
++        className="min-h-11 justify-center gap-2 py-1 active:opacity-60"
 +      >
-+        <View className="min-h-11 flex-row items-center gap-2">
-+          <SymbolView name="chart.bar.xaxis" size={18} tintColorClassName={meterTone(percent)} />
-+          <Text className="font-t3-bold text-foreground">Context</Text>
-+          <Text className="ml-auto text-sm tabular-nums text-foreground">
-+            {compact(tokens)} / {compact(capacity)}
-+          </Text>
-+          <Text className="w-10 text-right text-sm tabular-nums text-foreground">
++        <View className="flex-row items-center gap-2">
++          <SymbolView name="chart.bar.xaxis" size={18} tintColorClassName={tone.tint} />
++          <View className="min-w-0 flex-1 flex-row flex-wrap items-center gap-x-2 gap-y-1">
++            <Text className="text-sm font-t3-medium text-foreground">Context</Text>
++            <Text className="ms-auto text-xs tabular-nums text-foreground-secondary">
++              {compact(tokens)} / {compact(capacity)}
++            </Text>
++          </View>
++          <Text className="text-sm tabular-nums text-foreground">
 +            {percent === null ? "—" : Math.round(percent) + "%"}
 +          </Text>
 +          <SymbolView
 +            name={expanded ? "chevron.down" : "chevron.right"}
-+            size={14}
++            size={13}
 +            tintColorClassName="accent-icon-muted"
 +          />
 +        </View>
-+        <View className="h-2 overflow-hidden rounded-full bg-subtle-strong">
++        <View className="h-1 overflow-hidden rounded-full bg-subtle-strong">
 +          <View
-+            className={"h-2 rounded-full " + meterClass(percent)}
++            className={"h-1 rounded-full " + tone.bar}
 +            style={{ width: String(percent ?? 0) + "%" }}
 +          />
 +        </View>
-+        <View className="flex-row flex-wrap gap-x-4 gap-y-1">
-+          {PARTS.slice(0, 4).map(([key, , icon, tint]) => (
-+            <View key={key} className="flex-row items-center gap-1">
-+              <SymbolView name={icon} size={14} tintColorClassName={tint} />
-+              <Text className="text-xs tabular-nums text-foreground-secondary">
-+                {compact(usage.parts[key])}
-+              </Text>
-+            </View>
-+          ))}
-+        </View>
 +      </Pressable>
 +      {expanded ? (
-+        <View className="gap-2 pt-1">
-+          {PARTS.map(([key, label, icon, tint, bar]) => {
-+            const value = usage.parts[key];
-+            const partPercent = capacity && capacity > 0
-+              ? Math.min(100, (value * 100) / capacity)
-+              : null;
++        <View>
++          {PARTS.map(([key, label, icon, tint]) => {
++            const value = key === "free" ? free : usage.parts[key];
++            const partPercent = share(value);
 +            return (
-+              <View key={key} className="gap-1">
-+                <View className="flex-row items-center gap-2">
-+                  <SymbolView name={icon} size={17} tintColorClassName={tint} />
-+                  <Text className="flex-1 text-sm text-foreground-secondary">
-+                    {label}{key === "tools" ? " · " + usage.toolCount : ""}
-+                  </Text>
-+                  <Text className="text-sm tabular-nums text-foreground">{compact(value)}</Text>
-+                  <Text className="w-12 text-right text-xs tabular-nums text-foreground-muted">
-+                    {partPercent === null ? "—" : Math.round(partPercent) + "%"}
-+                  </Text>
-+                </View>
-+                <View className="ms-7 h-1 overflow-hidden rounded-full bg-subtle-strong">
-+                  <View
-+                    className={"h-1 rounded-full " + bar}
-+                    style={{ width: String(partPercent ?? 0) + "%" }}
-+                  />
-+                </View>
++              <View key={key} className="min-h-8 flex-row items-center gap-2">
++                <SymbolView name={icon} size={17} tintColorClassName={tint} />
++                <Text className="min-w-0 flex-1 text-sm text-foreground-secondary">
++                  {label}
++                  {key === "tools" ? " · " + usage.toolCount : ""}
++                </Text>
++                <Text className="text-sm tabular-nums text-foreground">
++                  {key !== "free" && value ? "≈" : ""}
++                  {compact(value)}
++                </Text>
++                <Text className="min-w-12 text-right text-xs tabular-nums text-foreground-muted">
++                  {partPercent === null ? "—" : Math.round(partPercent) + "%"}
++                </Text>
 +              </View>
 +            );
 +          })}
-+          <View className="flex-row flex-wrap items-center gap-x-4 gap-y-1 pt-1">
++          <View className="mt-1 flex-row flex-wrap items-center gap-x-4 gap-y-2 border-t border-border-subtle pt-2">
 +            <View className="flex-row items-center gap-1">
-+              <SymbolView name="circle" size={14} tintColorClassName="accent-icon-muted" />
-+              <Text className="text-xs tabular-nums text-foreground-muted">{compact(free)}</Text>
-+            </View>
-+            <View className="flex-row items-center gap-1">
-+              <SymbolView name="person.2" size={14} tintColorClassName="accent-primary-text" />
-+              <Text className="text-xs tabular-nums text-foreground-muted">{usage.active}</Text>
-+            </View>
-+            <View className="flex-row items-center gap-1">
-+              <SymbolView name="square.3.layers.3d" size={14} tintColorClassName="accent-icon-muted" />
-+              <Text className="text-xs tabular-nums text-foreground-muted">{compact(usage.history)}</Text>
++              <SymbolView
++                name="square.3.layers.3d"
++                size={15}
++                tintColorClassName="accent-icon-muted"
++              />
++              <Text className="shrink text-xs tabular-nums text-foreground-secondary">
++                {usage.active} active / {compact(usage.history)} entries
++              </Text>
 +            </View>
 +            <View className="flex-row items-center gap-1">
 +              <SymbolView
 +                name={usage.autoCompact ? "checkmark.circle.fill" : "circle.dashed"}
-+                size={14}
-+                tintColorClassName={usage.autoCompact ? "accent-adaptive-emerald-600-400" : "accent-icon-muted"}
++                size={15}
++                tintColorClassName={
++                  usage.autoCompact ? "accent-adaptive-emerald-600-400" : "accent-icon-muted"
++                }
 +              />
-+              <Text className="text-xs text-foreground-muted">{usage.autoCompact ? "on" : "off"}</Text>
++              <Text className="shrink text-xs text-foreground-secondary">
++                Auto-compact {usage.autoCompact ? "on" : "off"}
++              </Text>
 +            </View>
 +          </View>
 +        </View>

@@ -2,9 +2,12 @@
 umask 077
 output="$PWD"
 check=false
-variant=preview
+variant=production
 diagnostics=false
 buildNumber=
+buildNumberRequested=false
+allowNativeVersionBump=false
+currentProductionCode=9
 releaseNotes=
 upload=false
 while (( $# )); do
@@ -13,14 +16,17 @@ while (( $# )); do
     --variant) variant=${2:?Expected preview or production}; shift 2 ;;
     --check) check=true; shift ;;
     --diagnostics) diagnostics=true; shift ;;
-    --build-number) buildNumber=${2:?Expected Android version code}; shift 2 ;;
+    --build-number) buildNumber=${2:?Expected Android version code}; buildNumberRequested=true; shift 2 ;;
+    --allow-native-version-bump) allowNativeVersionBump=true; shift ;;
     --publish-apk) upload=true; releaseNotes=${2:?Expected release notes}; shift 2 ;;
     -h|--help)
-      echo 'Usage: nix run path:.#t3code-android -- [--variant preview|production] [--output DIR] [--check] [--diagnostics] [--build-number N] [--publish-apk NOTES]'
-      echo 'Production builds default to v5 with diagnostics and in-app APK updates.'
+      echo 'Usage: nix run path:.#t3code-android -- [--variant preview|production] [--output DIR] [--check] [--diagnostics] [--build-number N --allow-native-version-bump] [--publish-apk NOTES]'
+      echo 'Production v9 is the default. Select Preview explicitly with --variant preview.'
       echo '--publish-apk builds, verifies, signs and publishes a new Production build on the NAS.'
       echo '--diagnostics adds local runtime logs and uses a separate native runtime (Production v4).'
-      echo 'Build an arm64 APK. Preview (default) coexists with the official app.'
+      echo '--build-number with --allow-native-version-bump is only for new native Android functionality.'
+      echo 'Normal JavaScript, UI and style changes must use the Production OTA command.'
+      echo 'Build an arm64 APK. Preview coexists with the official app when explicitly selected.'
       echo 'Production requires the envY age key for t3code/android/production in secrets/secrets.yaml.'
       echo 'Production conflicts with the official Android app. Test on a separate device.'
       echo '--check only tests and bundles the frontend without the SDK, Production settings or signing.'
@@ -33,25 +39,43 @@ done
 if "$upload" && { "$publish" || "$check" || [[ $variant != production || -z ${releaseNotes//[[:space:]]/} ]]; }; then
   echo 'APK publication requires Production, release notes and a full build.' >&2; exit 2
 fi
+if "$upload" && { [[ $buildNumberRequested != true ]] || [[ $allowNativeVersionBump != true ]]; }; then
+  echo 'APK publication requires --build-number N and --allow-native-version-bump.' >&2
+  exit 2
+fi
 output=$(realpath -m "$output")
 services=${T3CODE_ANDROID_GOOGLE_SERVICES_FILE:-}
 case "$variant" in
   preview)
     if [[ -n $buildNumber ]]; then echo 'Build number requires Production.' >&2; exit 2; fi
+    if "$allowNativeVersionBump"; then echo 'Native version bump requires Production.' >&2; exit 2; fi
     package=com.t3tools.t3code.preview
     scheme=t3code-preview ;;
   production)
     package=com.t3tools.t3code
     if "$diagnostics"; then
-      if [[ -n $buildNumber ]]; then echo 'Select either --diagnostics or --build-number.' >&2; exit 2; fi
+      if [[ $buildNumberRequested == true ]]; then echo 'Select either --diagnostics or --build-number.' >&2; exit 2; fi
+      if "$allowNativeVersionBump"; then echo 'Diagnostics cannot be combined with a native version bump.' >&2; exit 2; fi
       buildNumber=4
     fi
-    productionCode=${buildNumber:-5}
+    if "$allowNativeVersionBump" && [[ -z $buildNumber ]]; then
+      echo '--allow-native-version-bump requires --build-number N.' >&2
+      exit 2
+    fi
+    productionCode=${buildNumber:-$currentProductionCode}
     if [[ ! $productionCode =~ ^[1-9][0-9]{0,9}$ ]] || (( productionCode < 3 || productionCode > 2100000000 )); then
       echo 'Expected build number 3 to 2100000000.' >&2; exit 2
     fi
+    if [[ $buildNumberRequested == true && $allowNativeVersionBump == false ]]; then
+      echo "--build-number requires --allow-native-version-bump for a new native Android build." >&2
+      exit 2
+    fi
+    if "$allowNativeVersionBump" && (( productionCode <= currentProductionCode )); then
+      echo "--allow-native-version-bump requires a versionCode greater than v$currentProductionCode." >&2
+      exit 2
+    fi
     if (( productionCode >= 4 )); then diagnostics=true; fi
-    if "$upload" && (( productionCode < 5 )); then echo 'Publish v5 or later.' >&2; exit 2; fi
+    if "$upload" && (( productionCode < currentProductionCode )); then echo "Publish v$currentProductionCode or later." >&2; exit 2; fi
     scheme=t3code
     if [[ -n "$services" ]]; then
       echo 'Unset T3CODE_ANDROID_GOOGLE_SERVICES_FILE. Production uses the pinned APK.' >&2
@@ -89,7 +113,7 @@ if [[ $variant == production && $check == false && $publish == false ]]; then
 fi
 mkdir -p "$cache"
 cache=$(realpath "$cache")
-# Keep the verified OTA baseline for installed v3 clients intact.
+# Keep the verified OTA baseline for installed Production v9 clients intact.
 reference="$cache/reference"
 if "$diagnostics"; then
   reference="$reference/diagnostics"
@@ -157,14 +181,17 @@ if "$diagnostics"; then
   pnpm exec vp test run --project unit src/reactCompilerCoverage.test.ts -t 'SettingsDiagnosticsRouteScreen|RenderErrorBoundary'
 fi
 T3_MOBILE_TEST_PLATFORM=android pnpm exec vp test run --project react \
+  src/TurnChanges.test.tsx src/features/threads/PiSheet.test.tsx \
   src/features/files/ThreadFilesRouteScreen.test.tsx src/lib/filePreview.test.ts src/features/threads/ThreadMarkdownImage.test.tsx
 pnpm exec vp test run --project unit src/dependency-graph.test.ts app.config.test.ts src/features/updates/ src/features/agent-awareness/remoteRegistration.test.ts \
   src/lib/threadActivity.test.ts src/lib/layout.test.ts src/features/threads/thread-feed-scroll-position.test.ts \
   src/features/threads/threadMessageJump.test.ts src/features/review/reviewModel.test.ts \
   src/lib/markdownDocument.test.ts src/lib/mobileThemeRuntime.test.ts src/lib/storage.test.ts \
-  src/features/threads/pending-thread-feed.test.ts src/features/threads/piMobile.test.ts src/features/threads/use-composer-command-menu.test.ts
+  src/features/threads/pending-thread-feed.test.ts src/features/threads/piMobile.test.ts src/features/threads/goalTaskSnapshots.test.ts \
+  src/features/threads/use-composer-command-menu.test.ts \
+  src/lib/composerImages.test.ts src/state/use-composer-drafts.test.ts src/state/threadOutboxDelivery.test.ts
 pnpm exec vp test run --project unit src/reactCompilerCoverage.test.ts \
-  -t 'ProgressPanel|ProgressClock|ProgressUI|ReviewSheet|ThreadFilesRouteScreen|HomeScreen|ApkUpdateDialog|SettingsAboutRouteScreen|PiQueue|ThreadComposer|ThreadDetailScreen|ThreadFeed|ThreadMarkdownImage|EnrichedMarkdownText|AppearancePreferencesProvider|TextAppearanceSection|thread-work-log|GoalTasksSheet|PiContext|use-composer-command-menu'
+  -t 'ProgressPanel|ProgressClock|ProgressUI|ReviewSheet|ThreadFilesRouteScreen|HomeScreen|ApkUpdateDialog|SettingsAboutRouteScreen|PiSheet|PiQueue|ThreadComposer|ThreadDetailScreen|ThreadFeed|ThreadMarkdownImage|EnrichedMarkdownText|AppearancePreferencesProvider|TextAppearanceSection|thread-work-log|GoalTasksSheet|PiContext|use-composer-command-menu'
 export NODE_ENV=production
 if "$publish"; then
   python3 -I "$productionHelper" export "$reference" "$work" "$version"

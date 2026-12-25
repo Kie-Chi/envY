@@ -1,6 +1,6 @@
 --- /dev/null
 +++ b/apps/mobile/src/ProgressUI.tsx
-@@ -0,0 +1,428 @@
+@@ -0,0 +1,440 @@
 +import type {
 +  MenuProps,
 +  CatchUpProps,
@@ -227,7 +227,7 @@
 +    </View>
 +  );
 +}
-+export function ChangeRow({ path, count, additions, deletions, onPress }: ChangeProps) {
++export function ChangeRow({ path, count, additions, deletions, onPress, expanded }: ChangeProps) {
 +  const gt = useGT();
 +  const contents = (
 +    <>
@@ -265,11 +265,23 @@
 +  return onPress ? (
 +    <Pressable
 +      accessibilityRole="button"
-+      accessibilityHint={path ? gt`Open file diff` : gt`Open diff`}
++      accessibilityState={{ expanded }}
++      accessibilityHint={
++        expanded === undefined
++          ? path
++            ? gt`Open file diff`
++            : gt`Open diff`
++          : gt`Toggle edit history`
++      }
 +      onPress={onPress}
 +      className="min-h-11 flex-row items-center gap-2 active:opacity-60"
 +    >
 +      {contents}
++      <SymbolView
++        name={expanded ? "chevron.down" : "chevron.right"}
++        size={13}
++        tintColorClassName="accent-icon-muted"
++      />
 +    </Pressable>
 +  ) : (
 +    <View className="min-h-8 flex-row items-center gap-2">{contents}</View>
@@ -429,6 +441,483 @@
 +    </View>
 +  );
 +}
+--- a/apps/mobile/vite.config.ts
++++ b/apps/mobile/vite.config.ts
+@@ -6,2 +6,4 @@
+ const reactTests = [
++  "src/TurnChanges.test.tsx",
++  "src/features/threads/PiSheet.test.tsx",
+   "src/features/browser/LocalPreviewRouteScreen.test.tsx",
+--- /dev/null
++++ b/apps/mobile/src/TurnChanges.test.tsx
+@@ -0,0 +1,227 @@
++import { act, type ReactNode } from "react";
++import { createRoot } from "react-dom/client";
++import * as DateTime from "effect/DateTime";
++import { afterEach, expect, it, vi } from "vite-plus/test";
++import type { EnvironmentThreadShell, ThreadStructure } from "@t3tools/client-runtime/state/models";
++import { ProgressPanel } from "./ProgressPanel";
++
++const client = vi.hoisted(() => ({
++  query: vi.fn(),
++  turnItem: vi.fn(({ input }) => input.itemId),
++}));
++vi.mock("./state/entities", () => ({ useServerConfigs: () => new Map() }));
++vi.mock("./state/session", () => ({ useEnvironmentScope: () => true }));
++vi.mock("./state/server", () => ({ serverEnvironment: {} }));
++vi.mock("./state/threads", () => ({ threadEnvironment: {}, environmentThreadDetails: {} }));
++vi.mock("./state/orchestration", () => ({
++  orchestrationEnvironment: { turnItem: client.turnItem },
++}));
++vi.mock("./state/query", () => ({ useEnvironmentQuery: client.query }));
++vi.mock("./state/use-atom-command", () => ({ useAtomCommand: () => vi.fn() }));
++vi.mock("react-native", () => ({
++  View: "div",
++  ScrollView: "div",
++  Image: () => null,
++  Pressable: ({
++    children,
++    onPress,
++    disabled,
++  }: {
++    children?: ReactNode;
++    onPress: () => void;
++    disabled?: boolean;
++  }) => (
++    <button disabled={disabled} onClick={onPress}>
++      {children}
++    </button>
++  ),
++}));
++vi.mock("./components/ui/AppText", () => ({
++  AppText: ({ children }: { children: ReactNode }) => <span>{children}</span>,
++}));
++vi.mock("./components/ui/AppSymbol", () => ({ SymbolView: () => null }));
++vi.mock("./components/ui/Sheet", () => ({
++  Sheet: ({ children }: { children: ReactNode }) => children,
++}));
++vi.mock("./components/ui/IconButton", () => ({ IconButton: () => null }));
++vi.mock("./components/ui/SegmentedControl", () => ({}));
++vi.mock("./components/ui/ThemedSwitch", () => ({}));
++vi.mock("./components/ui/Dialog", () => ({}));
++vi.mock("./components/ui/Pane", () => ({}));
++vi.mock("./native/v5-workspace-context", () => ({}));
++vi.mock("./features/threads/thread-list-v2-items", () => ({}));
++vi.mock("./features/threads/threadMessageJump", () => ({}));
++vi.mock("./features/threads/use-visible-second-clock", () => ({
++  useVisibleSecondClock: () => 3000,
++}));
++vi.mock("./lib/appState", () => ({ useAppActive: () => false }));
++vi.mock("./lib/scopedEntities", () => ({}));
++vi.mock("./lib/markdownFileIcons", () => ({ markdownFileIconSource: String }));
++vi.mock("./lib/markdownLinks", () => ({ resolveMarkdownFileIcon: String }));
++vi.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ bottom: 0 }) }));
++vi.mock("@react-navigation/native", () => ({ useIsFocused: () => true }));
++
++const time = DateTime.makeUnsafe(1000);
++const file = { path: "main.ts", kind: "modified", additions: 3, deletions: 2 };
++const checkpoint = {
++  runId: "run",
++  scopeId: "root",
++  appRunOrdinal: 8,
++  status: "ready",
++  files: [file],
++};
++const edit = {
++  id: "a",
++  type: "file_change",
++  threadId: "thread",
++  runId: "run",
++  ordinal: 1,
++  fileName: "main.ts",
++  status: "completed",
++  updatedAt: time,
++};
++const container = document.createElement("div");
++let root: ReturnType<typeof createRoot>;
++const openDiff = vi.fn();
++const press = async (prefix: string) => {
++  const button = [...container.querySelectorAll("button")].find((b) =>
++    b.textContent?.startsWith(prefix),
++  );
++  expect(button, prefix + " should be interactive").toBeDefined();
++  await act(() => button!.click());
++};
++async function show(changes: object, running = false) {
++  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
++  root = createRoot(container);
++  const projection = {
++    nodes: [],
++    attempts: [],
++    providerTurns: [],
++    turnItems: [],
++    checkpoints: [],
++    checkpointScopes: [],
++    runs: [
++      {
++        id: "run",
++        ordinal: 5,
++        status: running ? "running" : "completed",
++        startedAt: time,
++        completedAt: running ? null : time,
++      },
++    ],
++    ...changes,
++  } as unknown as ThreadStructure;
++  await act(() =>
++    root.render(
++      <ProgressPanel
++        thread={{ id: "thread", environmentId: "env" } as EnvironmentThreadShell}
++        projection={projection}
++        connected
++        history={undefined}
++        position={() => null}
++        getDraft={() => null}
++        setDraft={vi.fn()}
++        openFile={vi.fn()}
++        openDiff={openDiff}
++      />,
++    ),
++  );
++  await press("Turn 5");
++}
++afterEach(async () => {
++  await act(() => root.unmount());
++  vi.clearAllMocks();
++});
++
++it.each(["Changes", "main.ts"])("opens %s at the checkpoint's review ordinal", async (label) => {
++  await show({ checkpoints: [checkpoint] });
++  await press(label);
++  expect(openDiff).toHaveBeenCalledWith("run", 8, label === "Changes" ? undefined : label);
++  expect(container.textContent).not.toContain("Changes");
++});
++
++it("includes a tracked repository when the thread folder has no diff", async () => {
++  await show({
++    checkpointScopes: [
++      { id: "root", cwd: "/work" },
++      { id: "repo", parentScopeId: "root", cwd: "/work/pkg", repositoryPath: "/work/pkg" },
++    ],
++    checkpoints: [
++      { ...checkpoint, status: "missing", files: [] },
++      { ...checkpoint, scopeId: "repo", appRunOrdinal: null },
++    ],
++  });
++  await press("pkg/main.ts");
++  expect(openDiff).toHaveBeenCalledWith("run", 8, "pkg/main.ts");
++});
++
++it("opens only this turn's edits in order and loads one detail at a time", async () => {
++  client.query.mockImplementation((id) => ({
++    data: { item: { ...edit, id, diffStr: "+patch-" + id } },
++  }));
++  await show(
++    {
++      turnItems: [
++        { ...edit, id: "b", ordinal: 2 },
++        { ...edit, id: "other", runId: "old" },
++        edit,
++        { ...edit, id: "hidden", toolNonExecutionKind: "denied" },
++      ],
++    },
++    true,
++  );
++  expect(client.turnItem).not.toHaveBeenCalled();
++  await press("Changes");
++  expect(container.textContent).toContain("+patch-a");
++  expect(client.turnItem).toHaveBeenCalledWith({
++    environmentId: "env",
++    input: { threadId: "thread", itemId: "a", revision: DateTime.formatIso(time) },
++  });
++  await press("Next edit");
++  expect(container.textContent).toContain("+patch-b");
++  expect(container.textContent).not.toContain("+patch-a");
++  await press("Changes");
++  expect(container.textContent).not.toContain("+patch-b");
++  expect(openDiff).not.toHaveBeenCalled();
++});
++
++it.each([
++  [{ isPending: true }, "Loading diff"],
++  [{ error: "offline" }, "Could not load diff"],
++  [{ data: { item: null } }, "No diff available"],
++])("reports the result of a detail query %j", async (query, label) => {
++  client.query.mockReturnValue(query);
++  await show({ turnItems: [edit] });
++  await press("main.ts");
++  expect(container.textContent).toContain(label);
++});
++
++it("filters by file, shows before/after, and distinguishes missing and failed edits", async () => {
++  client.query.mockReturnValue({ data: { item: edit } });
++  await show({
++    checkpoints: [{ ...checkpoint, status: "missing", files: [] }],
++    turnItems: [
++      edit,
++      { ...edit, id: "b", ordinal: 2, fileName: "lib.ts", oldStr: "before()", newStr: "after()" },
++      {
++        ...edit,
++        id: "c",
++        ordinal: 3,
++        fileName: "bad.ts",
++        status: "failed",
++        diffStr: "provider failure",
++      },
++    ],
++  });
++  await press("lib.ts");
++  expect(container.textContent).toContain("before()");
++  expect(container.textContent).toContain("after()");
++  expect(container.textContent).not.toContain("Next edit");
++  await press("main.ts");
++  expect(container.textContent).toContain("No diff available");
++  await press("bad.ts");
++  expect(container.textContent).toContain("Edit failed");
++  expect(container.textContent).not.toContain("provider failure");
++  expect(client.turnItem.mock.calls.every(([target]) => target.input.itemId === "a")).toBe(true);
++  expect(openDiff).not.toHaveBeenCalled();
++});
+--- /dev/null
++++ b/apps/mobile/src/features/threads/PiSheet.test.tsx
+@@ -0,0 +1,237 @@
++import { act, type ReactNode, type ComponentProps } from "react";
++import { createRoot } from "react-dom/client";
++import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
++import type { OrchestrationV2GoalTasks, PiContextUsage } from "@t3tools/contracts";
++import { GoalTasks } from "./GoalTasksSheet";
++import { PiContext } from "./PiContext";
++import { PiQueue } from "./PiQueue";
++
++const native = vi.hoisted(() => ({
++  confirm: vi.fn(),
++  menu: vi.fn(),
++  input: vi.fn(),
++}));
++vi.mock("react-native", () => ({
++  Platform: { OS: "android" },
++  View: "div",
++  Keyboard: {},
++  Pressable: ({
++    children,
++    onPress,
++    accessibilityLabel,
++  }: {
++    children?: ReactNode;
++    onPress: () => void;
++    accessibilityLabel: string;
++  }) => (
++    <button aria-label={accessibilityLabel} onClick={onPress}>
++      {children}
++    </button>
++  ),
++}));
++vi.mock("../../components/ui/AppText", () => ({
++  AppText: ({ children, numberOfLines }: { children: ReactNode; numberOfLines?: number }) => (
++    <span data-lines={numberOfLines}>{children}</span>
++  ),
++  AppTextInput: (props: unknown) => {
++    native.input(props);
++    return null;
++  },
++}));
++vi.mock("../../components/ui/AppSymbol", () => ({
++  SymbolView: ({ name, tintColorClassName }: { name: string; tintColorClassName: string }) => (
++    <i data-name={name} data-tint={tintColorClassName} />
++  ),
++}));
++vi.mock("../../components/ui/Button", () => ({
++  Button: ({ label, onPress }: { label: string; onPress: () => void }) => (
++    <button aria-label={label} onClick={onPress} />
++  ),
++}));
++vi.mock("../../components/ui/IconButton", () => ({
++  IconButton: ({
++    accessibilityLabel,
++    disabled,
++  }: {
++    accessibilityLabel: string;
++    disabled: boolean;
++  }) => <button disabled={disabled} aria-label={accessibilityLabel} />,
++}));
++vi.mock("@react-native-menu/menu", () => ({
++  MenuView: (props: { children: ReactNode }) => {
++    native.menu(props);
++    return props.children;
++  },
++}));
++vi.mock("../../components/ui/Menu", () => ({ Menu: () => null }));
++vi.mock("../../components/ui/Dialog", () => ({ confirm: native.confirm }));
++vi.mock("../../state/threads", () => ({}));
++vi.mock("../../state/use-atom-command", () => ({}));
++vi.mock("../../lib/uuid", () => ({}));
++vi.mock("@t3tools/client-runtime/state/runtime", () => ({}));
++
++const container = document.createElement("div");
++let root: ReturnType<typeof createRoot>;
++beforeEach(() => {
++  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
++  root = createRoot(container);
++});
++afterEach(async () => {
++  await act(() => root.unmount());
++  vi.clearAllMocks();
++});
++const show = async (node: ReactNode) => act(() => root.render(node));
++const button = (prefix: string) =>
++  container.querySelector<HTMLButtonElement>('button[aria-label^="' + prefix + '"]');
++const press = async (prefix: string) => act(() => button(prefix)!.click());
++const rows = (text: string) =>
++  [...container.querySelectorAll("span")].filter((span) => span.textContent?.includes(text));
++
++it("expands long titles and nested tasks once, with a separate current phase", async () => {
++  const title = "A long objective ".repeat(20).trim();
++  const task = "deep/".repeat(45) + "test.ts";
++  const goal: OrchestrationV2GoalTasks = {
++    version: 1,
++    title,
++    goalId: "g",
++    status: "running",
++    completed: 1,
++    total: 2,
++    currentTaskId: "test",
++    currentTaskInferred: true,
++    tasks: [
++      { id: "phase", title: "Phase", depth: 0, status: "pending" },
++      { id: "test", title: task, depth: 64, status: "pending" },
++    ],
++  };
++  await show(<GoalTasks goal={goal} />);
++  expect(rows(title)[0]?.dataset.lines).toBe("2");
++  expect(rows(task)).toHaveLength(1);
++  await press("Goal");
++  expect(rows(title)[0]?.dataset.lines).toBeUndefined();
++  expect(rows(task)).toHaveLength(1);
++  expect(rows(task)[0]?.dataset.lines).toBeUndefined();
++  expect(rows("Next")).toHaveLength(1);
++  await press("Current phase");
++  expect(rows(task)).toHaveLength(0);
++  await press("Current phase");
++  expect(rows(task)).toHaveLength(1);
++});
++
++it("labels all context categories, keeps warning thresholds and handles unknown capacity", async () => {
++  const usage: PiContextUsage = {
++    version: 1,
++    tokens: 59,
++    contextWindow: 100,
++    active: 3,
++    history: 9,
++    toolCount: 5,
++    autoCompact: true,
++    parts: { system: 10, tools: 10, history: 10, results: 10, summaries: 10, other: 9 },
++  };
++  await show(<PiContext usage={usage} />);
++  await press("Context");
++  for (const text of [
++    "System prompt",
++    "Tools · 5",
++    "Messages",
++    "Tool results",
++    "Summaries",
++    "Other",
++    "Free",
++    "41%",
++    "3 active / 9 entries",
++    "Auto-compact on",
++  ]) {
++    expect(container.textContent).toContain(text);
++  }
++  const chart = () =>
++    container.querySelector<HTMLElement>('[data-name="chart.bar.xaxis"]')?.dataset.tint;
++  expect(chart()).toContain("emerald");
++  for (const [tokens, color] of [
++    [60, "warning"],
++    [80, "orange"],
++    [95, "danger"],
++  ] as const) {
++    await show(<PiContext usage={{ ...usage, tokens }} />);
++    expect(chart()).toContain(color);
++  }
++  await show(<PiContext usage={{ ...usage, contextWindow: null }} />);
++  expect(container.textContent).not.toMatch(/%|NaN/);
++});
++
++function queueModel(): ComponentProps<typeof PiQueue>["model"] {
++  return {
++    queue: {
++      version: 1,
++      total: 1,
++      activity: "active",
++      paused: false,
++      items: [
++        {
++          id: "f-19",
++          text: "First line\nsecond line",
++          paused: false,
++          truncated: true,
++          imageCount: 2,
++          dispatchHead: true,
++        },
++      ],
++    },
++    open: true,
++    busy: false,
++    locked: false,
++    mine: null,
++    readOnly: false,
++    show: vi.fn(),
++    close: vi.fn(),
++    edit: vi.fn(),
++    perform: vi.fn(),
++    submit: vi.fn(),
++  };
++}
++
++it("keeps queue actions separate from inline expansion and confirms removal", async () => {
++  const model = queueModel();
++  await show(<PiQueue model={model} />);
++  expect(rows("First line")[0]?.dataset.lines).toBe("1");
++  expect(container.textContent).toContain("2 images");
++  expect(container.textContent).toContain("Truncated");
++  expect(container.querySelector('[data-name="terminal"]')?.getAttribute("data-tint")).toContain(
++    "sky",
++  );
++  await press("1, Running");
++  expect(rows("First line")).toHaveLength(1);
++  expect(rows("First line")[0]?.dataset.lines).toBeUndefined();
++  expect(model.perform).not.toHaveBeenCalled();
++  expect(button("Actions for queued message 1")).not.toBeNull();
++  const menu = native.menu.mock.lastCall![0];
++  expect(menu.actions.map((action: { image: string }) => action.image)).toEqual([
++    "ic_menu_edit",
++    "ic_media_pause",
++    "arrow_up_float",
++    "arrow_down_float",
++    "ic_menu_delete",
++  ]);
++  menu.onPressAction({ nativeEvent: { event: "remove" } });
++  expect(model.perform).not.toHaveBeenCalled();
++  native.confirm.mock.lastCall![0].onConfirm();
++  expect(model.perform).toHaveBeenCalledWith({ action: "remove", id: "f-19" });
++  await show(<PiQueue model={{ ...model, readOnly: true, locked: true }} />);
++  expect(button("Actions for queued message 1")).toBeNull();
++  expect(button("Pause queue")?.disabled).toBe(true);
++});
++
++it("uses the visible position in the editor and keeps the edit identity for saving", async () => {
++  const model = queueModel();
++  const mine = { id: "f-19", owner: "lease", text: "message" };
++  await show(<PiQueue model={{ ...model, locked: true, mine }} />);
++  const input = () => native.input.mock.lastCall![0];
++  expect(container.textContent).not.toContain(mine.id);
++  expect(input()).toMatchObject({ style: { height: 48 }, maxLength: 65536, editable: true });
++  await act(() => input().onContentSizeChange({ nativeEvent: { contentSize: { height: 200 } } }));
++  expect(input()).toMatchObject({ style: { height: 128 }, scrollEnabled: true });
++  await act(() => input().onChangeText("changed"));
++  await press("Save");
++  expect(model.perform).toHaveBeenCalledWith({ ...mine, text: "changed", action: "save-edit" });
++});
 --- a/apps/mobile/src/features/files/ThreadFilesRouteScreen.tsx
 +++ b/apps/mobile/src/features/files/ThreadFilesRouteScreen.tsx
 @@ -1,6 +1,7 @@

@@ -1,0 +1,90 @@
+--- a/packages/coding-agent/src/core/agent-session.ts
++++ b/packages/coding-agent/src/core/agent-session.ts
+@@ -128,6 +128,7 @@
+ 	type CompactionEntry,
+ 	type ContextEditEntry,
+ 	getLatestCompactionEntry,
++	isTranscriptEdit,
+ 	type SessionEntry,
+ 	SessionManager,
+ 	type SessionProjection,
+@@ -3207,7 +3208,7 @@
+ 		const branch = this.sessionManager.getBranch();
+ 		const assistantIndex = assistantEntryId ? branch.findIndex((entry) => entry.id === assistantEntryId) : -1;
+ 		const entriesAfterAssistant = assistantIndex >= 0 ? branch.slice(assistantIndex + 1) : [];
+-		const hasPostAssistantContextEdit = entriesAfterAssistant.some((entry) => entry.type === "context_edit");
++		const hasPostAssistantContextEdit = entriesAfterAssistant.some((entry) => entry.type === "context_edit" || isTranscriptEdit(entry));
+ 		const latestAssistantEdit = entriesAfterAssistant
+ 			.filter(
+ 				(entry): entry is ContextEditEntry => entry.type === "context_edit" && entry.targetId === assistantEntryId,
+@@ -3270,7 +3271,7 @@
+ 		// responses can still compact and do not reset context accounting.
+ 		let contextTokens: number;
+ 		const projection = currentProjection;
+-		const hasContextEdits = projection.entries.some((entry) => entry.sourceEntry.type === "context_edit");
++		const hasContextEdits = projection.entries.some((entry) => entry.sourceEntry.type === "context_edit" || isTranscriptEdit(entry.sourceEntry));
+ 		const directContextTokens = assistantMessage.usage ? calculateContextTokens(assistantMessage.usage) : 0;
+ 		if (hasContextEdits) {
+ 			contextTokens = estimateProjectedContextTokens(projection, branch).tokens;
+--- a/packages/coding-agent/src/core/session-manager.ts
++++ b/packages/coding-agent/src/core/session-manager.ts
+@@ -465,6 +465,31 @@
+ 	return [];
+ }
+ 
++// FreeHand replaces a prefix of the active branch. The entry itself is appended
++// after the current turn, whose new messages must survive the replacement.
++type TranscriptEdit = CustomEntry<{ throughId: string; items: Exclude<Message, SystemMessage>[] }>;
++
++export function isTranscriptEdit(entry: SessionEntry): entry is TranscriptEdit {
++	return entry.type === "custom" && entry.customType === "envy-freehand-transcript-v1";
++}
++
++function applyTranscript(path: SessionEntry[]): SessionEntry[] {
++	const edit = path.findLast(isTranscriptEdit);
++	if (!edit) return path;
++	const through = path.findIndex((entry) => entry.id === edit.data?.throughId);
++	if (through < 0 || through >= path.indexOf(edit) || !Array.isArray(edit.data?.items)) return path;
++	// Keep Pi's system sections and tool declarations outside the editable file.
++	const system = getCurrentSystemMessage(path.slice(0, through + 1).flatMap((entry) =>
++		entry.type === "message" && entry.message.role === "system" ? [entry.message] : [],
++	));
++	const items: Message[] = system ? [system, ...edit.data.items] : edit.data.items;
++	// Stable per-item IDs let a later native compaction keep part of the edited prefix.
++	const prefix = items.map((message, index): SessionMessageEntry => ({
++		type: "message", id: edit.id + ":" + index, parentId: edit.id, timestamp: edit.timestamp, message,
++	}));
++	return [...prefix, ...path.slice(through + 1)];
++}
++
+ /**
+  * Build the active, compaction-aware session entry list.
+  *
+@@ -478,7 +503,7 @@
+ 	leafId?: string | null,
+ 	byId?: Map<string, SessionEntry>,
+ ): SessionEntry[] {
+-	const path = buildSessionPath(entries, leafId, byId);
++	const path = applyTranscript(buildSessionPath(entries, leafId, byId));
+ 	let compaction: CompactionEntry | null = null;
+ 
+ 	for (const entry of path) {
+--- a/packages/coding-agent/src/core/compaction/compaction.ts
++++ b/packages/coding-agent/src/core/compaction/compaction.ts
+@@ -28,6 +28,7 @@
+ import {
+ 	buildSessionProjection,
+ 	type CompactionEntry,
++	isTranscriptEdit,
+ 	type ProjectedSessionEntry,
+ 	type SessionEntry,
+ 	type SessionProjection,
+@@ -245,7 +246,7 @@
+ 		let latestInvalidatingEntryIndex = -1;
+ 		for (let i = branchEntries.length - 1; i >= 0; i--) {
+ 			const entry = branchEntries[i];
+-			if (entry.type === "context_edit" || entry.type === "compaction") {
++			if (entry.type === "context_edit" || entry.type === "compaction" || isTranscriptEdit(entry)) {
+ 				latestInvalidatingEntryIndex = i;
+ 				break;
+ 			}

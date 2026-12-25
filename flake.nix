@@ -701,7 +701,7 @@
           };
           subagents = import ./modules/agents/providers/pi/subagents.nix { inherit lib pkgs; };
           files = extensions.home.file // subagents.home.file;
-          sources = lib.mapAttrsToList (_: file: toString file.source)
+          sources = lib.mapAttrsToList (_: file: "${file.source}")
             (lib.filterAttrs (target: _: lib.hasPrefix ".pi/agent/extensions/" target) files);
           sourceJson = lib.escapeShellArg (builtins.toJSON sources);
           keybindings = (lib.findFirst (file: file.target == ".pi/agent/keybindings.json")

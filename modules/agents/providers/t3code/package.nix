@@ -83,7 +83,7 @@ let
         fi
         echo "Unpatched Nix service regression failed as expected."
         pnpm exec vp test run --config ../../vite.config.ts src/relay/AgentAwarenessRelay.test.ts src/progressExchange.test.ts \
-          src/orchestration-v2/WireProjection.test.ts
+          src/orchestration-v2/WireProjection.test.ts src/assets/AttachmentUpload.test.ts
         pnpm exec vp test run --config ../../vite.config.ts src/orchestration-v2/ProjectionStore.test.ts \
           -t 'counts history inherited by fork shells|SQL shells read a subagent family'
         pnpm exec vp test run --config ../../vite.config.ts src/serverSettings.test.ts \
@@ -106,6 +106,7 @@ let
           src/components/ThreadNotificationCoordinator.logic.test.ts src/components/chat/MessagesTimeline.logic.test.ts src/components/chat/MessagesTimeline.active-tools.test.ts \
           src/components/chat/turnActivity.test.ts src/components/chat/piQueueCommands.test.ts \
           src/components/chat/composerCommandKey.test.ts src/composer-logic.test.ts \
+          src/composerDraftStore.test.ts src/lib/attachmentUploadQueue.test.ts src/components/chat/composerImagePersistence.test.ts \
           src/components/chat/UsageLimitRecoveryBanner.test.tsx --project unit
       )
       (

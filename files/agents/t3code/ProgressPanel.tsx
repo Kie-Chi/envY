@@ -1,4 +1,5 @@
 import {
+  Fragment,
   type ReactNode,
   createContext,
   useEffect,
@@ -25,6 +26,7 @@ import {
   type ScopedThreadRef,
 } from "@t3tools/contracts";
 import { toServerClock } from "@t3tools/client-runtime/clock";
+import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import {
   catchUpPage,
   catchUpSummary,
@@ -47,7 +49,12 @@ import {
 } from "@t3tools/client-runtime/progress";
 import type { EnvironmentThreadShell, ThreadStructure } from "@t3tools/client-runtime/state/models";
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
-import type { Status } from "./ProgressTypes";
+import {
+  deriveTurnRepositoryChanges,
+  repositoryFilePath,
+  turnChanges,
+} from "@t3tools/client-runtime/state/thread-repositories";
+import type { ChangeProps, Status } from "./ProgressTypes";
 import { useServerConfigs } from "./state/entities";
 import { serverEnvironment } from "./state/server";
 import { useEnvironmentScope } from "./state/session";
@@ -91,6 +98,7 @@ function useAccess(environmentId: EnvironmentId | null) {
     supported,
     settings: supported && write,
     shared: config?.environment.capabilities.sharedDrafts === true,
+    attachments: config?.environment.capabilities.draftAttachments === true,
     auto:
       config?.environment.capabilities.sharedDrafts === true &&
       config.settings.autoSyncDraft === true,
@@ -151,6 +159,7 @@ export function DraftSyncProvider(props: {
   const access = useAccess(environmentId ?? null);
   const viewing = useViewing();
   const enabled = access.transfer && access.shared && access.auto;
+  const includeAttachments = access.attachments;
   const live = enabled && (viewing || device === "desktop") && props.connected;
   const paused =
     blocked ||
@@ -159,7 +168,7 @@ export function DraftSyncProvider(props: {
     !!thread?.pendingSubagentRequest;
   const stream = useEnvironmentQuery(
     live && environmentId && threadId
-      ? serverEnvironment.subscribeDraft({ environmentId, input: { threadId } })
+      ? serverEnvironment.subscribeDraft({ environmentId, input: { threadId, includeAttachments } })
       : null,
   );
   const write = useAtomCommand(serverEnvironment.writeDraft, { reportFailure: false });
@@ -178,7 +187,12 @@ export function DraftSyncProvider(props: {
       threadId,
       {
         ...current.current.source,
-        read: () => (current.current.paused ? null : current.current.source.read()),
+        read: () => {
+          if (current.current.paused) return null;
+          const local = current.current.source.read();
+          if (!includeAttachments && (local?.attachments?.length || local?.stamp?.hasAttachments)) return null;
+          return local;
+        },
       },
       async (input) => {
         if (!current.current.enabled || current.current.paused) return null;
@@ -194,12 +208,12 @@ export function DraftSyncProvider(props: {
       stop();
       controller.current = null;
     };
-  }, [live, environmentId, threadId]);
+  }, [live, environmentId, threadId, includeAttachments]);
   const snapshot = stream.isSuccess ? stream.data : null;
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reconcile only committed snapshots from the authenticated subscription
   useLayoutEffect(() => {
-    if (snapshot) controller.current?.receive(snapshot);
-  }, [snapshot, live, environmentId, threadId]);
+    if (snapshot && (includeAttachments || !snapshot.attachments?.length)) controller.current?.receive(snapshot);
+  }, [snapshot, live, environmentId, threadId, includeAttachments]);
   const unavailable = stream.error || (stream.isSuccess && !snapshot);
   const value: DraftContextValue | null = enabled
     ? {
@@ -342,18 +356,23 @@ function Handoff(props: ProgressProps & { viewing: boolean }) {
         {conflict && (
           <>
             <Label>
-              {gt`This device`} · {conflict.local.length} {gt`chars`}
+              {gt`This device`} · {conflict.local.text.length} {gt`chars`}
+              {!!conflict.local.attachments?.length && ` · ${conflict.local.attachments.length} ${gt`attachments`}`}
             </Label>
             <Label>
               {gt`Other device`} · {conflict.remote.text.length} {gt`chars`}
+              {!!conflict.remote.attachments?.length && ` · ${conflict.remote.attachments.length} ${gt`attachments`}`}
             </Label>
-            <Output>{conflict.remote.text.slice(0, 280) || gt`Empty draft`}</Output>
+            <Output>{[
+              replaceComposerContextReferences(conflict.remote.text, ({ label }) => label),
+              ...(conflict.remote.attachments ?? []).map((file) => file.name),
+            ].filter(Boolean).join("\n").slice(0, 280) || gt`Empty draft`}</Output>
             <Line>
               <Action icon="draft" onPress={() => sync?.resolve("local")}>{gt`Keep local`}</Action>
               <Action icon="sync" onPress={() => sync?.resolve("remote")}>{gt`Use remote`}</Action>
               <Action
                 icon="add"
-                disabled={conflict.local.length + conflict.remote.text.length + 2 > 32768}
+                disabled={!conflict.canCombine}
                 onPress={() => sync?.resolve("both")}
               >{gt`Keep both`}</Action>
             </Line>
@@ -645,6 +664,193 @@ function progressStatus(state: string): Status {
   return "working";
 }
 
+type Edit = Extract<ThreadStructure["turnItems"][number], { type: "file_change" }>;
+
+function EditDetail({ edit, environmentId }: { edit: Edit; environmentId: EnvironmentId }) {
+  const gt = useGT();
+  const needsDetail =
+    edit.status !== "failed" &&
+    !edit.diffStr?.trim() &&
+    edit.oldStr === undefined &&
+    edit.newStr === undefined;
+  const detail = useEnvironmentQuery(
+    needsDetail
+      ? orchestrationEnvironment.turnItem({
+          environmentId,
+          input: {
+            threadId: edit.threadId,
+            itemId: edit.id,
+            revision: turnItemDetailRevision(edit),
+          },
+        })
+      : null,
+  );
+  if (needsDetail && detail.isPending) return <Label>{gt`Loading diff…`}</Label>;
+  if (needsDetail && detail.error) return <Label>{gt`Could not load diff`}</Label>;
+  const item = needsDetail ? detail.data?.item : edit;
+  if (item?.type !== "file_change" || item.id !== edit.id)
+    return <Label>{gt`No diff available`}</Label>;
+  if (item.status === "failed") return <Label>{gt`Edit failed`}</Label>;
+  if (item.diffStr?.trim()) return <Output>{item.diffStr}</Output>;
+  if (item.oldStr === undefined && item.newStr === undefined)
+    return <Label>{gt`No diff available`}</Label>;
+  return (
+    <>
+      {item.oldStr !== undefined && (
+        <>
+          <Label>{gt`Before`}</Label>
+          <Output>{item.oldStr || gt`Empty`}</Output>
+        </>
+      )}
+      {item.newStr !== undefined && (
+        <>
+          <Label>{gt`After`}</Label>
+          <Output>{item.newStr || gt`Empty`}</Output>
+        </>
+      )}
+    </>
+  );
+}
+
+function EditHistory({
+  projection,
+  environmentId,
+  runId,
+  path,
+}: {
+  projection: ThreadStructure;
+  environmentId: EnvironmentId;
+  runId: RunId;
+  path: string | null;
+}) {
+  const gt = useGT();
+  const [selected, select] = useState<Edit["id"] | null>(null);
+  const edits = projection.turnItems
+    .filter(
+      (item): item is Edit =>
+        item.type === "file_change" &&
+        item.runId === runId &&
+        !item.toolNonExecutionKind &&
+        (path === null || item.fileName === path),
+    )
+    .sort((a, b) => a.ordinal - b.ordinal);
+  const selectedIndex = edits.findIndex((item) => item.id === selected);
+  const index = selectedIndex < 0 ? 0 : selectedIndex;
+  const edit = edits[index];
+  if (!edit) return <Label>{gt`No diff available`}</Label>;
+  const prev = edits[index - 1];
+  const next = edits[index + 1];
+  return (
+    <>
+      <Label>{gt`Edit` + " " + (index + 1) + "/" + edits.length + " · " + edit.fileName}</Label>
+      {edits.length > 1 && (
+        <Line>
+          <Action
+            icon="prev"
+            disabled={!prev}
+            onPress={() => prev && select(prev.id)}
+          >{gt`Previous edit`}</Action>
+          <Action
+            icon="next"
+            disabled={!next}
+            onPress={() => next && select(next.id)}
+          >{gt`Next edit`}</Action>
+        </Line>
+      )}
+      <EditDetail key={edit.id} edit={edit} environmentId={environmentId} />
+    </>
+  );
+}
+
+function ReportChanges({
+  result,
+  projection,
+  environmentId,
+  openDiff,
+}: {
+  result: ReturnType<typeof report>;
+  projection: ThreadStructure;
+  environmentId: EnvironmentId;
+  openDiff: ProgressProps["openDiff"];
+}) {
+  const gt = useGT();
+  const [more, setMore] = useState(false);
+  // null selects all edits. A path selects only that file's edits.
+  const [history, setHistory] = useState<string | null | undefined>();
+  const runId = result.run.id;
+  const mobile = device === "mobile";
+  // Review also covers tracked repositories inside a folder without a Git snapshot.
+  const repositories =
+    mobile && projection.checkpointScopes.length
+      ? deriveTurnRepositoryChanges(projection).get(runId)
+      : undefined;
+  const checkpoint =
+    result.checkpoint ??
+    (repositories &&
+      projection.checkpoints.findLast(
+        (entry) =>
+          entry.runId === runId && entry.status === "missing" && entry.appRunOrdinal !== null,
+      ));
+  const turn = checkpoint?.appRunOrdinal;
+  const changes = checkpoint && repositories ? turnChanges({ ...checkpoint, repositories }) : null;
+  const files = changes
+    ? [
+        ...changes.rootFiles,
+        ...changes.repositories.flatMap((repo) =>
+          repo.files.map((file) => ({
+            ...file,
+            path: repositoryFilePath(repo.relativePath ?? "", file.path),
+          })),
+        ),
+      ]
+    : result.files;
+  if (!turn && !files.length) return null;
+  const inline = mobile && !turn;
+  const row = (
+    path: string | null,
+    stats: Pick<ChangeProps, "count" | "additions" | "deletions">,
+  ) => {
+    const expanded = inline && history === path;
+    return (
+      <Fragment key={path ?? ""}>
+        <ChangeRow
+          {...(stats.count === undefined ? {} : { count: stats.count })}
+          additions={stats.additions}
+          deletions={stats.deletions}
+          {...(path === null ? {} : { path })}
+          {...(inline ? { expanded } : {})}
+          onPress={
+            turn
+              ? () => openDiff(runId, turn, path ?? undefined)
+              : inline
+                ? () => setHistory(expanded ? undefined : path)
+                : undefined
+          }
+        />
+        {expanded && (
+          <EditHistory
+            projection={projection}
+            environmentId={environmentId}
+            runId={runId}
+            path={path}
+          />
+        )}
+      </Fragment>
+    );
+  };
+  return (
+    <Block>
+      {row(null, changes?.totals ?? result.totals ?? { count: files.length })}
+      {files.slice(0, more ? undefined : 5).map((file) => row(file.path, file))}
+      {files.length > 5 && (
+        <Action icon={more ? "less" : "more"} onPress={() => setMore(!more)}>
+          {more ? gt`Show less` : gt`Show all files`}
+        </Action>
+      )}
+    </Block>
+  );
+}
+
 const warned = new Set<string>();
 function Report(
   props: ProgressProps & { viewing: boolean; preferences: ProgressPreferences; settings: boolean },
@@ -659,7 +865,6 @@ function Report(
   const [selected, select] = useState<RunId | null>(null);
   const [expanded, setExpanded] = useState(false);
   const [log, showLog] = useState(false);
-  const [moreFiles, setMoreFiles] = useState(false);
   const index = selected ? runs.findIndex((run) => run.id === selected) : -1;
   const current = index < 0 ? runs.length - 1 : index;
   const run = runs[current];
@@ -706,8 +911,6 @@ function Report(
   };
   const prev = runs[current - 1];
   const next = runs[current + 1];
-  const checkpoint = result.checkpoint;
-  const turn = checkpoint?.appRunOrdinal;
   const state =
     run !== latest || !inProgress(run)
       ? run.status
@@ -718,15 +921,9 @@ function Report(
           : thread.blockedOnThreadWait
             ? "Waiting on agent"
             : result.state;
-  const diff = (path?: string) => {
-    if (!turn) return;
-    setExpanded(false);
-    openDiff(run.id, turn, path);
-  };
   const change = (id: RunId) => {
     select(id === latest?.id ? null : id);
     showLog(false);
-    setMoreFiles(false);
   };
   const time = elapsed(run, now);
   const status = state.replaceAll("_", " ");
@@ -795,28 +992,16 @@ function Report(
           </Action>
         )}
       </Block>
-      {(!!turn || result.files.length > 0) && (
-        <Block>
-          <ChangeRow
-            {...(result.totals ?? { count: result.files.length })}
-            onPress={turn ? () => diff() : undefined}
-          />
-          {result.files.slice(0, moreFiles ? undefined : 5).map((file) => (
-            <ChangeRow
-              key={file.path}
-              path={file.path}
-              additions={file.additions}
-              deletions={file.deletions}
-              onPress={turn ? () => diff(file.path) : undefined}
-            />
-          ))}
-          {result.files.length > 5 && (
-            <Action icon={moreFiles ? "less" : "more"} onPress={() => setMoreFiles(!moreFiles)}>
-              {moreFiles ? gt`Show less` : gt`Show all files`}
-            </Action>
-          )}
-        </Block>
-      )}
+      <ReportChanges
+        key={run.id}
+        result={result}
+        projection={projection}
+        environmentId={thread.environmentId}
+        openDiff={(id, turn, path) => {
+          setExpanded(false);
+          openDiff(id, turn, path);
+        }}
+      />
       {result.log.length > 0 && (
         <Block>
           <Action

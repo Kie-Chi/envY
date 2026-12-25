@@ -5,6 +5,7 @@ let
     ../../../../files/agents/patches/t3code-pi-context.patch
     ../../../../files/agents/patches/t3code-activity-core.patch
     ../../../../files/agents/patches/t3code-progress-shared.patch
+    ../../../../files/agents/patches/t3code-draft-attachments-shared.patch
   ];
 in
 {
@@ -17,6 +18,7 @@ in
     ../../../../files/agents/patches/t3code-pi-composer.patch
     ../../../../files/agents/patches/t3code-desktop-math-tests.patch
     ../../../../files/agents/patches/t3code-progress-desktop.patch
+    ../../../../files/agents/patches/t3code-draft-attachments-desktop.patch
   ];
   android = shared ++ [
     ../../../../files/agents/patches/t3code-mobile-goal.patch
@@ -30,5 +32,6 @@ in
     ./android/ota/mobile.patch
     ../../../../files/agents/patches/t3code-mobile-apk-client.patch
     ../../../../files/agents/patches/t3code-progress-mobile.patch
+    ../../../../files/agents/patches/t3code-draft-attachments-mobile.patch
   ];
 }

@@ -1,7 +1,7 @@
 diff --git a/apps/mobile/src/features/threads/GoalTasksSheet.tsx b/apps/mobile/src/features/threads/GoalTasksSheet.tsx
 --- a/apps/mobile/src/features/threads/GoalTasksSheet.tsx
 +++ b/apps/mobile/src/features/threads/GoalTasksSheet.tsx
-@@ -1,70 +1,129 @@
+@@ -1,70 +1,234 @@
  import type { OrchestrationV2GoalTasks } from "@t3tools/contracts";
 -import { ScrollView, View } from "react-native";
 +import { useState } from "react";
@@ -15,17 +15,78 @@ diff --git a/apps/mobile/src/features/threads/GoalTasksSheet.tsx b/apps/mobile/s
 -  readonly onClose: () => void;
 -}) {
 +type GoalTask = OrchestrationV2GoalTasks["tasks"][number];
++type GoalStatus = OrchestrationV2GoalTasks["status"];
 +
-+function taskIcon(task: GoalTask, current: boolean) {
++const GOAL_STATUS_META = {
++  running: {
++    label: "Running",
++    icon: "play",
++    tint: "accent-primary-text",
++    text: "text-primary-text",
++    bar: "bg-primary",
++  },
++  idle: {
++    label: "Idle",
++    icon: "circle.dashed",
++    tint: "accent-icon-muted",
++    text: "text-foreground-muted",
++    bar: "bg-subtle-strong",
++  },
++  paused: {
++    label: "Paused",
++    icon: "pause",
++    tint: "accent-warning-foreground",
++    text: "text-warning-foreground",
++    bar: "bg-amber-500",
++  },
++  blocked: {
++    label: "Blocked",
++    icon: "exclamationmark.circle",
++    tint: "accent-danger-foreground",
++    text: "text-danger-foreground",
++    bar: "bg-red-500",
++  },
++  budget_limited: {
++    label: "Budget limit",
++    icon: "exclamationmark.circle",
++    tint: "accent-warning-foreground",
++    text: "text-warning-foreground",
++    bar: "bg-orange-500",
++  },
++  complete: {
++    label: "Complete",
++    icon: "checkmark.circle.fill",
++    tint: "accent-adaptive-emerald-600-400",
++    text: "text-adaptive-emerald-700-300",
++    bar: "bg-emerald-500",
++  },
++} as const;
++
++function taskIcon(task: GoalTask, current: boolean, goalStatus: GoalStatus) {
 +  if (task.status === "complete") return "checkmark.circle.fill" as const;
 +  if (task.status === "skipped") return "minus" as const;
-+  return current ? "circle.inset.filled" as const : "circle.dashed" as const;
++  if (current && goalStatus === "paused") return "pause" as const;
++  if (current && (goalStatus === "blocked" || goalStatus === "budget_limited"))
++    return "exclamationmark.circle" as const;
++  return current ? ("circle.inset.filled" as const) : ("circle.dashed" as const);
 +}
 +
-+function taskTone(task: GoalTask, current: boolean) {
++function taskTone(task: GoalTask, current: boolean, goalStatus: GoalStatus) {
 +  if (task.status === "complete") return "accent-adaptive-emerald-600-400";
 +  if (task.status === "skipped") return "accent-icon-muted";
-+  return current ? "accent-primary-text" : "accent-icon-muted";
++  return current ? GOAL_STATUS_META[goalStatus].tint : "accent-icon-muted";
++}
++
++function taskLabel(
++  task: GoalTask,
++  current: boolean,
++  goal: OrchestrationV2GoalTasks,
++  statusLabel: string,
++) {
++  if (task.status === "complete") return "Complete";
++  if (task.status === "skipped") return "Skipped";
++  if (!current) return "Pending";
++  return goal.currentTaskInferred ? "Next" : statusLabel;
 +}
 +
 +export function GoalTasks(props: { readonly goal: OrchestrationV2GoalTasks }) {
@@ -36,26 +97,54 @@ diff --git a/apps/mobile/src/features/threads/GoalTasksSheet.tsx b/apps/mobile/s
      .slice(0, currentIndex + 1)
      .findLast((task) => task.depth === 0)?.id;
 +  const currentTask = props.goal.tasks[currentIndex];
-+  const percent = props.goal.total > 0
-+    ? Math.min(100, Math.round((props.goal.completed * 100) / props.goal.total))
-+    : 0;
++  const status = GOAL_STATUS_META[props.goal.status];
++  const percent =
++    props.goal.total > 0
++      ? Math.min(100, Math.round((props.goal.completed * 100) / props.goal.total))
++      : 0;
 +  const rows = [];
 +  let hideChildren = false;
-+  for (const [index, task] of props.goal.tasks.entries()) {
-+    const phase = task.depth === 0 && (props.goal.tasks[index + 1]?.depth ?? 0) > 0;
-+    const rowExpanded =
-+      overrides[task.id] ?? (task.id === phaseId || (!phaseId && task.status === "pending"));
-+    if (task.depth === 0) hideChildren = phase && !rowExpanded;
-+    else if (hideChildren) continue;
-+    rows.push({ task, phase, rowExpanded });
++  if (expanded) {
++    for (const [index, task] of props.goal.tasks.entries()) {
++      const phase = task.depth === 0 && (props.goal.tasks[index + 1]?.depth ?? 0) > 0;
++      const rowExpanded =
++        overrides[task.id] ?? (task.id === phaseId || (!phaseId && task.status === "pending"));
++      if (task.depth === 0) hideChildren = phase && !rowExpanded;
++      else if (hideChildren) continue;
++      rows.push({ task, phase, rowExpanded });
++    }
 +  }
    return (
 -    <Sheet title={`Tasks ${props.goal.completed}/${props.goal.total}`} onClose={props.onClose}>
 -      <ScrollView contentInsetAdjustmentBehavior="automatic" className="flex-1">
 -        <View className="gap-3 px-5 py-4">
 -          <Text accessibilityRole="header" className="font-t3-bold text-base text-foreground">
--            {props.goal.title}
--          </Text>
++    <View className="gap-2 border-b border-border-subtle py-2">
++      <Pressable
++        accessibilityRole="button"
++        accessibilityLabel={[
++          "Goal",
++          props.goal.title,
++          status.label,
++          props.goal.completed + " of " + props.goal.total + " tasks",
++          !expanded && currentTask
++            ? (props.goal.currentTaskInferred ? "Next " : "Current ") + currentTask.title
++            : null,
++        ]
++          .filter(Boolean)
++          .join(", ")}
++        accessibilityState={{ expanded }}
++        onPress={() => setExpanded((value) => !value)}
++        className="min-h-11 gap-2 py-1 active:opacity-60"
++      >
++        <View className="flex-row items-start gap-2">
++          <SymbolView name="target" size={18} tintColorClassName="accent-icon-muted" />
++          <Text
++            className="min-w-0 flex-1 text-sm font-t3-medium text-foreground"
++            numberOfLines={expanded ? undefined : 2}
++          >
+             {props.goal.title}
+           </Text>
 -          {props.goal.tasks.map((task) => {
 -            const current = task.id === props.goal.currentTaskId || task.id === phaseId;
 -            const status =
@@ -78,11 +167,62 @@ diff --git a/apps/mobile/src/features/threads/GoalTasksSheet.tsx b/apps/mobile/s
 -                    ? "text-violet-700 dark:text-violet-300"
 -                    : "text-amber-700 dark:text-amber-300";
 -            return (
--              <View
++          <View className="pt-1">
++            <SymbolView
++              name={expanded ? "chevron.down" : "chevron.right"}
++              size={13}
++              tintColorClassName="accent-icon-muted"
++            />
++          </View>
++        </View>
++        <View className="flex-row flex-wrap items-center gap-2">
++          <SymbolView name={status.icon} size={16} tintColorClassName={status.tint} />
++          <Text className={"shrink text-xs " + status.text}>{status.label}</Text>
++          <Text className="ms-auto text-xs tabular-nums text-foreground-secondary">
++            {props.goal.completed} / {props.goal.total}
++          </Text>
++          <Text className="text-sm tabular-nums text-foreground">{percent}%</Text>
++        </View>
++        <View className="h-1 overflow-hidden rounded-full bg-subtle-strong">
++          <View
++            className={"h-1 rounded-full " + status.bar}
++            style={{ width: String(percent) + "%" }}
++          />
++        </View>
++        {!expanded && currentTask ? (
++          <View className="flex-row items-start gap-2">
++            <SymbolView
++              name={taskIcon(currentTask, true, props.goal.status)}
++              size={16}
++              tintColorClassName={taskTone(currentTask, true, props.goal.status)}
++            />
++            <Text className="min-w-0 flex-1 text-xs text-foreground-secondary" numberOfLines={2}>
++              {props.goal.currentTaskInferred ? "Next · " : ""}
++              {currentTask.title}
++            </Text>
++          </View>
++        ) : null}
++      </Pressable>
++      {expanded ? (
++        <View>
++          {rows.map(({ task, phase, rowExpanded }) => {
++            const current = task.id === props.goal.currentTaskId;
++            const label = taskLabel(task, current, props.goal, status.label);
++            const group = phase && !current && task.status === "pending";
++            const icon = group ? "square.3.layers.3d" : taskIcon(task, current, props.goal.status);
++            const tone = current
++              ? status.text
++              : task.status === "pending"
++                ? "text-foreground"
++                : "text-foreground-muted";
++            const content = (
+               <View
 -                key={task.id}
 -                className="flex-row gap-2"
 -                style={{ paddingStart: Math.min(task.depth, 6) * 16 }}
--              >
++                className="flex-row items-start gap-2 py-1.5"
++                style={{ paddingStart: Math.min(task.depth, 3) * 12 }}
+               >
 -                <Text accessibilityLabel={status} className={`w-4 text-center ${tone}`}>
 -                  {task.status === "complete"
 -                    ? "✓"
@@ -92,101 +232,54 @@ diff --git a/apps/mobile/src/features/threads/GoalTasksSheet.tsx b/apps/mobile/s
 -                        ? "●"
 -                        : "○"}
 -                </Text>
--                <Text
--                  className={`flex-1 text-sm ${tone}${current ? " font-t3-bold" : ""}`}
--                >
--                  {task.title}
--                  {current ? ` · ${status}` : ""}
--                </Text>
--              </View>
--            );
--          })}
--        </View>
--      </ScrollView>
--    </Sheet>
-+    <View className="gap-2 rounded-2xl border border-border-subtle bg-subtle-strong p-4">
-+      <Pressable
-+        accessibilityRole="button"
-+        accessibilityLabel={`Goal ${props.goal.title}, ${props.goal.completed} of ${props.goal.total} tasks`}
-+        accessibilityState={{ expanded }}
-+        onPress={() => setExpanded((value) => !value)}
-+        className="gap-2 active:opacity-70"
-+      >
-+        <View className="min-h-11 flex-row items-center gap-2">
-+          <SymbolView name="target" size={18} tintColorClassName="accent-primary-text" />
-+          <Text className="flex-1 font-t3-bold text-foreground" numberOfLines={1}>
-+            {props.goal.title}
-+          </Text>
-+          <Text className="text-sm tabular-nums text-foreground">
-+            {props.goal.completed}/{props.goal.total}
-+          </Text>
-+          <Text className="w-10 text-right text-sm tabular-nums text-primary-text">{percent}%</Text>
-+          <SymbolView
-+            name={expanded ? "chevron.down" : "chevron.right"}
-+            size={14}
-+            tintColorClassName="accent-icon-muted"
-+          />
-+        </View>
-+        <View className="h-2 overflow-hidden rounded-full bg-subtle-strong">
-+          <View className="h-2 rounded-full bg-primary" style={{ width: `${percent}%` }} />
-+        </View>
-+        {currentTask ? (
-+          <View className="flex-row items-center gap-2">
-+            <SymbolView
-+              name={taskIcon(currentTask, true)}
-+              size={15}
-+              tintColorClassName="accent-primary-text"
-+            />
-+            <Text className="flex-1 text-xs text-primary-text" numberOfLines={1}>
-+              {currentTask.title}
-+            </Text>
-+          </View>
-+        ) : null}
-+      </Pressable>
-+      {expanded ? (
-+        <View className="gap-1 pt-1">
-+          {rows.map(({ task, phase, rowExpanded }) => {
-+            const current = task.id === props.goal.currentTaskId || task.id === phaseId;
-+            const status = task.status === "complete"
-+              ? "Complete"
-+              : task.status === "skipped"
-+                ? "Skipped"
-+                : current
-+                  ? props.goal.currentTaskInferred ? "Next" : "Current"
-+                  : "Pending";
-+            return (
-+              <Pressable
-+                key={task.id}
-+                disabled={!phase}
-+                accessibilityRole={phase ? "button" : "text"}
-+                accessibilityLabel={`${status}: ${task.title}`}
-+                accessibilityState={phase ? { expanded: rowExpanded } : {}}
-+                onPress={() => setOverrides((previous) => ({ ...previous, [task.id]: !rowExpanded }))}
-+                className="min-h-8 flex-row items-center gap-2"
-+                style={{ paddingStart: Math.min(task.depth, 6) * 16 }}
-+              >
 +                <SymbolView
-+                  name={taskIcon(task, current)}
-+                  size={16}
-+                  tintColorClassName={taskTone(task, current)}
++                  name={icon}
++                  size={17}
++                  tintColorClassName={taskTone(task, current, props.goal.status)}
 +                />
-+                <Text
-+                  className={`flex-1 text-sm ${current ? "font-t3-bold" : ""} ${task.status === "complete" ? "text-foreground-muted" : "text-foreground"}`}
-+                  numberOfLines={2}
-+                >
-+                  {task.title}
-+                </Text>
-+                {phase ? (
+                 <Text
+-                  className={`flex-1 text-sm ${tone}${current ? " font-t3-bold" : ""}`}
++                  className={
++                    "min-w-0 flex-1 text-sm " + tone + (phase || current ? " font-t3-medium" : "")
++                  }
+                 >
++                  {current && props.goal.currentTaskInferred ? "Next · " : ""}
+                   {task.title}
+-                  {current ? ` · ${status}` : ""}
+                 </Text>
++                {phase && (
 +                  <SymbolView
 +                    name={rowExpanded ? "chevron.down" : "chevron.right"}
 +                    size={13}
 +                    tintColorClassName="accent-icon-muted"
 +                  />
-+                ) : null}
-+              </Pressable>
++                )}
++              </View>
 +            );
-+          })}
-+        </View>
++            const description =
++              (group && task.id === phaseId ? "Current phase" : label) + ": " + task.title;
++            return phase ? (
++              <Pressable
++                key={task.id}
++                accessibilityRole="button"
++                accessibilityLabel={description}
++                accessibilityState={{ expanded: rowExpanded }}
++                onPress={() =>
++                  setOverrides((previous) => ({ ...previous, [task.id]: !rowExpanded }))
++                }
++                className="min-h-11 justify-center active:opacity-60"
++              >
++                {content}
++              </Pressable>
++            ) : (
++              <View key={task.id} accessible accessibilityLabel={description}>
++                {content}
+               </View>
+             );
+           })}
+         </View>
+-      </ScrollView>
+-    </Sheet>
 +      ) : null}
 +    </View>
    );

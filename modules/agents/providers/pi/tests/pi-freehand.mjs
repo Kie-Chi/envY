@@ -13,11 +13,12 @@ const agentDir = path.join(root, "agent");
 const cwd = path.join(root, "project");
 fs.mkdirSync(path.join(agentDir, "extensions"), { recursive: true });
 fs.mkdirSync(cwd, { recursive: true });
+const shellPath = process.env.PATH;
 for (const key of Object.keys(process.env)) delete process.env[key];
 Object.assign(process.env, {
   HOME: path.join(root, "home"),
   TMPDIR: path.join(root, "tmp"),
-  PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
+  PATH: shellPath,
   PI_CODING_AGENT_DIR: agentDir,
   PI_OFFLINE: "1",
 });
@@ -35,11 +36,10 @@ const host = await import(pathToFileURL(path.join(hostPath, "index.js")));
 const ai = await import(pathToFileURL(path.join(nodeModules, "@earendil-works/pi-ai/dist/index.js")));
 const loaded = await host.discoverAndLoadExtensions([], cwd, agentDir);
 assert.deepEqual(loaded.errors, []);
-const extension = loaded.extensions.find(candidate => candidate.tools.has("context_freehand"));
-assert.ok(extension, "the FreeHand extension must be discovered");
-const tool = extension.tools.get("context_freehand");
-assert.ok(tool, "context_freehand must be registered");
-
+const extension = loaded.extensions.find(candidate => candidate.path.endsWith("envy-freehand.ts"));
+assert.ok(extension);
+assert.equal(extension.tools.has("context_freehand"), false);
+const hook = name => extension.handlers.get(name)[0];
 const manager = host.SessionManager.inMemory(cwd);
 const statuses = [];
 loaded.runtime.getSettings = () => ({});
@@ -57,52 +57,12 @@ const context = {
   },
 };
 
-const applyBoundary = (boundary) => {
-  for (const draft of boundary?.entries ?? []) {
-    switch (draft.type) {
-      case "context_edit":
-        manager.appendContextEdit(draft.targetId, draft.replacement);
-        break;
-      case "custom_message":
-        manager.appendCustomMessageEntry(draft.customType, draft.content, draft.display, draft.details);
-        break;
-      case "compaction":
-        manager.appendCompaction(draft.summary, draft.firstKeptEntryId, 1200, draft.details, true, draft.usage);
-        break;
-      default:
-        throw new Error("Unexpected boundary draft " + draft.type);
-    }
-  }
-};
+after(() => fs.rmSync(root, { recursive: true, force: true }));
 
-const runTool = (params) => tool.definition.execute("test-call", params, undefined, undefined, context);
-const finishTurn = async () => {
-  const handlers = extension.handlers.get("turn_end") ?? [];
-  assert.equal(handlers.length, 1);
-  const prior = { type: "custom", customType: "other-extension" };
-  const boundary = await handlers[0]({
-    type: "turn_end",
-    outcome: "completed",
-    entries: [prior],
-    context: { canContinue: true },
-  }, context);
-  assert.equal(boundary.entries[0], prior, "preserve earlier extensions' drafts");
-  assert.equal(boundary.continue, undefined, "leave continuation to Pi");
-  applyBoundary({ entries: boundary.entries.slice(1) });
-};
-
-const firstId = manager.appendMessage({ role: "user", content: "A long historical request that can be recalled.", timestamp: Date.now() });
-const secondId = manager.appendMessage({ role: "user", content: "The active task needs a concise replacement.", timestamp: Date.now() + 1 });
-
-const cleanup = async () => {
-  fs.rmSync(root, { recursive: true, force: true });
-};
-after(cleanup);
-
-test("status and inspect expose bounded native session state", async () => {
-  const status = await runTool({ operation: "status" });
-  assert.match(status.content[0].text, /ctx 12% 1\.2k\/10k/);
-  assert.match(status.content[0].text, new RegExp(firstId));
+test("RPC reports aggregate usage without disclosing messages", async () => {
+  manager.appendMessage({ role: "user", content: "historical request", timestamp: Date.now() });
+  await hook("session_start")({}, context);
+  assert.match(statuses.at(-1).text, /ctx 12% 1\.2k\/10k/);
   assert.ok(statuses.some(statusUpdate => statusUpdate.key === "envy-freehand"));
 
   const widget = rpcWidgets.at(-1);
@@ -115,9 +75,6 @@ test("status and inspect expose bounded native session state", async () => {
   assert.equal(Object.values(snapshot.parts).reduce((sum, n) => sum + n, 0), 1200);
   assert.doesNotMatch(widget.lines[0], /historical request/);
 
-  const inspect = await runTool({ operation: "inspect", entryId: firstId });
-  assert.match(inspect.content[0].text, new RegExp(firstId));
-  assert.match(inspect.content[0].text, /historical request/);
 });
 
 test("context widget defaults narrow and expands on click", async () => {
@@ -188,36 +145,6 @@ test("context widget defaults narrow and expands on click", async () => {
   assert.match(widget.render(120).join("\n"), /click to expand/);
 });
 
-test("discard, recall, and shorten use append-only context edits", async () => {
-  await runTool({ operation: "discard", entryId: firstId });
-  await finishTurn();
-  assert.equal(manager.buildSessionProjection().messages.some(message => JSON.stringify(message).includes("historical request")), false);
-  assert.ok(manager.getEntry(firstId), "discard must preserve the original entry");
-
-  await runTool({ operation: "recall", entryId: firstId });
-  await finishTurn();
-  assert.equal(manager.buildSessionProjection().messages.filter(message => JSON.stringify(message).includes("historical request")).length, 1);
-
-  await runTool({ operation: "shorten", entryId: secondId, content: "Concise active task summary." });
-  await finishTurn();
-  const projection = manager.buildSessionProjection();
-  assert.match(JSON.stringify(projection.messages), /Concise active task summary/);
-  assert.doesNotMatch(JSON.stringify(projection.messages), /active task needs a concise replacement/);
-});
-
-test("checkpoint and recall preserve native compaction semantics", async () => {
-  await runTool({ operation: "checkpoint", content: "Checkpoint for the next turn." });
-  await finishTurn();
-  const compaction = manager.getBranch().findLast(entry => entry.type === "compaction");
-  assert.ok(compaction);
-  assert.equal(compaction.summary, "Checkpoint for the next turn.");
-  assert.ok(manager.getEntry(firstId), "checkpoint must preserve raw historical entries");
-
-  await runTool({ operation: "recall", entryId: firstId });
-  await finishTurn();
-  assert.match(JSON.stringify(manager.buildSessionProjection().messages), /historical request/);
-});
-
 async function offlineSession(t, respond, compaction = { enabled: false }) {
   const realCwd = fs.mkdtempSync(path.join(root, "session-project-"));
   const loader = new host.DefaultResourceLoader({
@@ -230,14 +157,15 @@ async function offlineSession(t, respond, compaction = { enabled: false }) {
         apiKey: "offline-test-only",
         api: "envy-offline-api",
         streamSimple: (model, request) => {
-          const { content, input = 1 } = respond(request.messages);
+          const { content, input = 1, errorMessage } = respond(request.messages);
           const message = {
             role: "assistant",
             api: model.api,
             provider: model.provider,
             model: model.id,
             timestamp: Date.now(),
-            stopReason: content[0].type === "toolCall" ? "toolUse" : "stop",
+            stopReason: errorMessage ? "error" : content[0].type === "toolCall" ? "toolUse" : "stop",
+            ...(errorMessage ? { errorMessage } : {}),
             usage: {
               input,
               output: 1,
@@ -250,7 +178,8 @@ async function offlineSession(t, respond, compaction = { enabled: false }) {
           };
           const output = ai.createAssistantMessageEventStream();
           output.push({ type: "start", partial: message });
-          output.push({ type: "done", reason: message.stopReason, message });
+          if (errorMessage) output.push({ type: "error", reason: "error", error: message });
+          else output.push({ type: "done", reason: message.stopReason, message });
           output.end();
           return output;
         },
@@ -280,7 +209,7 @@ async function offlineSession(t, respond, compaction = { enabled: false }) {
     settingsManager: host.SettingsManager.inMemory({
       defaultTools: ["+codemode"], codemode: { mode: "only" }, retry: { enabled: false }, compaction,
     }),
-    sessionManager: host.SessionManager.inMemory(realCwd),
+    sessionManager: host.SessionManager.create(realCwd, root),
   });
   t.after(async () => {
     await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
@@ -294,34 +223,177 @@ async function offlineSession(t, respond, compaction = { enabled: false }) {
 }
 
 const reply = text => ({ content: [{ type: "text", text }] });
-const callFreehand = params => ({
-  content: [{ type: "toolCall", id: "freehand-call", name: "codemode",
-    arguments: { code: "return await tools.context_freehand(" + JSON.stringify(params) + ");" } }],
+const callScript = (code, id = "edit-call") => ({
+  content: [{ type: "toolCall", id, name: "codemode", arguments: { code } }],
 });
+const transcriptPath = prompt => JSON.parse(prompt.match(/editable context is ("[^"\n]+transcript\.json")/)[1]);
+const readItems = file => JSON.parse(fs.readFileSync(file, "utf8")).items;
+const writeItems = (file, items) => callScript("return await tools.write({path:" + JSON.stringify(file)
+  + ", content:" + JSON.stringify(JSON.stringify({ items })) + "})");
 
-test("codemode edits reach the very next request with one transient usage line", { timeout: 60000 }, async t => {
+test("one codemode call edits the next request and preserves the live tail and raw history", async t => {
   const requests = [];
+  let file;
+  let before;
   const session = await offlineSession(t, messages => {
-    requests.push(JSON.stringify(messages));
+    requests.push(messages);
     if (requests.length > 1) return reply("Offline FreeHand reply");
-    const entry = session.sessionManager.getBranch().findLast(e => e.type === "message" && e.message.role === "user");
-    return callFreehand({ operation: "discard", entryId: entry.id });
+    file = transcriptPath(ai.getCurrentSystemPrompt(messages));
+    before = session.sessionManager.getLeafId();
+    return callScript([
+      "const path=" + JSON.stringify(file),
+      "const {items}=JSON.parse(await tools.read({path}))",
+      "items.pop()",
+      'items.push({role:"user",content:"new summary"},{role:"user",content:"first item"})',
+      "items.reverse()",
+      "await tools.write({path,content:JSON.stringify({items})})",
+      'return "kept result"',
+    ].join(";"));
   });
   await session.prompt("Discard this prompt from the next context.");
   assert.equal(requests.length, 2);
-  assert.match(requests[0], /Discard this prompt/);
-  assert.doesNotMatch(requests[1], /Discard this prompt/);
-  for (const [index, request] of requests.entries()) {
+  assert.match(JSON.stringify(requests[0]), /Discard this prompt/);
+  assert.doesNotMatch(JSON.stringify(requests[1]), /Discard this prompt/);
+  const next = requests[1].filter(message => message.role !== "system");
+  assert.deepEqual(next.slice(0, 2).map(m => m.content), ["first item", "new summary"]);
+  assert.equal(next[2].content[0].id, "edit-call");
+  assert.equal(next[3].toolCallId, "edit-call");
+  assert.match(JSON.stringify(next[3]), /kept result/);
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  assert.equal(fs.statSync(path.dirname(file)).mode & 0o777, 0o700);
+  assert.deepEqual(readItems(file).map(m => m.role), ["user", "user", "assistant", "toolResult"]);
+  for (const [index, messages] of requests.entries()) {
+    const request = JSON.stringify(messages);
     assert.equal(request.split("[FreeHand]").length, 2);
     assert.ok(request.includes("[FreeHand] turn " + (index + 1) + " | context "));
     assert.match(request, /[0-9.]+k?\/200k \(\d+%\) \| free [0-9.]+k?/);
+    assert.equal(transcriptPath(ai.getCurrentSystemPrompt(messages)), file);
+    assert.ok(ai.getCurrentTools(messages).some(tool => tool.name === "codemode"));
   }
-  const branch = session.sessionManager.getBranch();
-  const edit = branch.findLast(e => e.type === "context_edit");
-  assert.ok(edit);
-  assert.equal(edit.replacement, null);
-  assert.equal(session.sessionManager.getEntry(edit.targetId).message.role, "user");
-  assert.doesNotMatch(JSON.stringify(branch), /\[FreeHand\]/);
+  const manager = session.sessionManager;
+  assert.match(JSON.stringify(manager.getBranch()), /Discard this prompt/);
+  assert.doesNotMatch(JSON.stringify(manager.getBranch()), /\[FreeHand\]/);
+  const resumed = host.SessionManager.open(manager.getSessionFile(), root);
+  assert.deepEqual(resumed.buildSessionProjection().messages, JSON.parse(JSON.stringify(manager.buildSessionProjection().messages)));
+  assert.match(JSON.stringify(host.buildSessionProjection(resumed.getEntries(), before).messages), /Discard this prompt/);
+  const kept = resumed.buildSessionProjection().entries.find(entry => entry.messages[0]?.content === "new summary");
+  resumed.appendCompaction("Condensed", kept.sourceEntry.id, 1000);
+  const compacted = resumed.buildSessionProjection().messages;
+  assert.equal(compacted[0].role, "system");
+  assert.equal(compacted[1].role, "compactionSummary");
+  assert.equal(compacted[2].content, "new summary");
+  assert.ok(!compacted.some(message => message.content === "first item"));
+});
+
+test("a shell script edits a large transcript without returning it to the model", async t => {
+  const requests = [];
+  const session = await offlineSession(t, messages => {
+    requests.push(messages);
+    if (requests.length > 1) return reply("done");
+    const file = transcriptPath(ai.getCurrentSystemPrompt(messages));
+    const command = [
+      JSON.stringify(process.execPath) + " - " + JSON.stringify(file) + " <<'JS'",
+      'const fs = require("node:fs"), file = process.argv[2]',
+      'const doc = JSON.parse(fs.readFileSync(file, "utf8"))',
+      'doc.items[0].content = "condensed"',
+      'fs.writeFileSync(file, JSON.stringify(doc))',
+      'console.log("finished work")',
+      'JS',
+    ].join("\n");
+    return callScript('const result = await tools.bash({command:' + JSON.stringify(command)
+      + '}); if (result.exit_code !== 0) throw Error(result.output); return result.output');
+  });
+  await session.prompt("Long material ".repeat(9000));
+  assert.equal(requests.length, 2);
+  assert.ok(requests[1].some(message => message.content === "condensed"));
+  const result = requests[1].find(message => message.role === "toolResult");
+  assert.match(JSON.stringify(result.content), /finished work/);
+  assert.doesNotMatch(JSON.stringify(requests[1]), /Long material/);
+});
+
+test("invalid JSON and unpaired calls retain the previous context with one notice", async t => {
+  const requests = [];
+  let file;
+  const session = await offlineSession(t, messages => {
+    requests.push(messages);
+    if (requests.length === 1) {
+      file = transcriptPath(ai.getCurrentSystemPrompt(messages));
+      return callScript('return await tools.write({path:' + JSON.stringify(file) + ',content:"{"})');
+    }
+    if (requests.length === 2) return writeItems(file, readItems(file).slice(0, -1));
+    return reply("done");
+  });
+  await session.prompt("Preserve this original task");
+  assert.equal(requests.length, 3);
+  assert.match(JSON.stringify(requests[1]), /edit ignored: invalid JSON/);
+  assert.match(JSON.stringify(requests[2]), /edit ignored: missing tool result/);
+  assert.match(JSON.stringify(requests[2]), /Preserve this original task/);
+  assert.equal(readItems(file).length, 5);
+  assert.ok(!session.sessionManager.getBranch().some(entry => entry.customType === "envy-freehand-transcript-v1"));
+});
+
+test("provider input rejection restores the prefix without losing the editing turn", async t => {
+  const requests = [];
+  const session = await offlineSession(t, messages => {
+    requests.push(messages);
+    if (requests.length === 1) return writeItems(transcriptPath(ai.getCurrentSystemPrompt(messages)), [{ role: "user", content: "bad edit" }]);
+    if (requests.length === 2) return { content: [], errorMessage: "400 invalid_request_error" };
+    return reply("done");
+  });
+  await session.prompt("Original content");
+  assert.equal(requests.length, 2);
+  assert.ok(requests[1].some(m => m.content === "bad edit"));
+  await session.prompt("Continue");
+  assert.match(JSON.stringify(requests[2].filter(m => m.role === "user")), /Original content/);
+  assert.ok(!requests[2].some(m => m.content === "bad edit" || m.stopReason === "error"));
+  assert.ok(requests[2].some(m => m.toolCallId === "edit-call"));
+  assert.match(JSON.stringify(requests[2]), /previous context restored/);
+});
+
+test("successive edits see current messages and stay on their own branch", async t => {
+  const requests = [];
+  let file;
+  const session = await offlineSession(t, messages => {
+    requests.push(messages);
+    if (requests.length === 1) {
+      file = transcriptPath(ai.getCurrentSystemPrompt(messages));
+      return writeItems(file, [{ role: "user", content: "First revision" }]);
+    }
+    if (requests.length === 2) {
+      const items = readItems(file);
+      items[0].content += " and second";
+      items[2].content = "short result";
+      return { content: [{ ...writeItems(file, items).content[0], id: "second-call" }] };
+    }
+    return reply("done");
+  });
+  await session.prompt("Original request");
+  assert.equal(requests.length, 3);
+  const current = readItems(file);
+  assert.equal(current[0].content, "First revision and second");
+  assert.deepEqual(current[2].content, [{ type: "text", text: "short result" }]);
+  assert.deepEqual(current.filter(m => m.role === "toolResult").map(m => m.toolCallId), ["edit-call", "second-call"]);
+  const manager = session.sessionManager;
+  const leaf = manager.getLeafId();
+  manager.branch(manager.getBranch().find(e => e.customType === "envy-freehand-transcript-v1").id);
+  manager.appendMessage({ role: "user", content: "Other branch", timestamp: Date.now() });
+  assert.ok(manager.buildSessionProjection().messages.some(m => m.content === "First revision"));
+  manager.branch(leaf);
+  assert.ok(!manager.buildSessionProjection().messages.some(m => m.content === "Other branch"));
+});
+
+test("editing invalidates stale usage before threshold compaction", async t => {
+  const requests = [];
+  const session = await offlineSession(t, messages => {
+    requests.push(messages);
+    if (requests.length === 1) return { ...writeItems(transcriptPath(ai.getCurrentSystemPrompt(messages)), []), input: 175000 };
+    return reply("done");
+  }, { enabled: true, reserveTokens: 40960, keepRecentTokens: 1 });
+  await session.prompt("Large input to drop");
+  assert.equal(requests.length, 2);
+  assert.doesNotMatch(JSON.stringify(requests[1]), /Large input to drop/);
+  assert.match(JSON.stringify(requests[1]), /edited 1 -> 0/);
+  assert.ok(!session.sessionManager.getBranch().some(entry => entry.type === "compaction"));
 });
 
 test("Pi compacts at its native threshold and continues the tool loop", { timeout: 60000 }, async t => {
@@ -329,13 +401,13 @@ test("Pi compacts at its native threshold and continues the tool loop", { timeou
   const session = await offlineSession(t, messages => {
     if (!ai.getCurrentTools(messages).length) return reply("Offline compaction summary");
     requests.push(JSON.stringify(messages));
-    if (requests.length === 2) return { ...callFreehand({ operation: "status" }), input: 175000 };
+    if (requests.length === 2) return { ...callScript("return 1"), input: 175000 };
     return reply("Offline normal reply");
   }, { enabled: true, reserveTokens: 40960, keepRecentTokens: 1 });
   const ends = [];
   session.subscribe(event => { if (event.type === "compaction_end") ends.push(event); });
   await session.prompt("First task with older history.");
-  await session.prompt("Check status and continue.");
+  await session.prompt("Use a tool and continue.");
   assert.equal(ends.length, 1);
   assert.equal(ends[0].reason, "threshold");
   assert.equal(ends[0].aborted, false);
@@ -343,22 +415,6 @@ test("Pi compacts at its native threshold and continues the tool loop", { timeou
   assert.equal(requests.length, 3);
   assert.match(requests[2], /Offline compaction summary/);
   assert.match(requests[2], /\[FreeHand\].*context \?\/200k .*free \?/);
-});
-
-test("recall across a checkpoint keeps text without replaying native tool calls", async () => {
-  const text = { type: "text", text: "A finding from an earlier turn." };
-  const call = { type: "toolCall", id: "old-call", name: "read", arguments: { path: "example" } };
-  const append = content => manager.appendMessage({ role: "assistant", content, timestamp: Date.now() });
-  const mixed = append([text, call]);
-  const onlyCall = append([call]);
-  await runTool({ operation: "checkpoint", content: "Progress so far." });
-  await finishTurn();
-  await runTool({ operation: "recall", entryId: mixed });
-  await finishTurn();
-  const recalled = manager.getBranch().at(-1);
-  assert.equal(recalled.type, "custom_message");
-  assert.deepEqual(recalled.content, [text]);
-  await assert.rejects(runTool({ operation: "recall", entryId: onlyCall }), /no text or images/);
 });
 
 test("legacy session entries remain readable after resume", async () => {
@@ -377,20 +433,20 @@ test("legacy session entries remain readable after resume", async () => {
 
   const legacyManager = host.SessionManager.open(legacyFile, root, cwd);
   const legacyContext = { ...context, sessionManager: legacyManager };
-  const legacyEntry = legacyManager.getBranch()[0];
-  assert.ok(legacyEntry);
-  const status = await tool.definition.execute("legacy-status", { operation: "status" }, undefined, undefined, legacyContext);
-  assert.match(status.content[0].text, /Active projection messages: 1/);
-  assert.match(status.content[0].text, new RegExp(legacyEntry.id));
-  const inspect = await tool.definition.execute("legacy-inspect", { operation: "inspect", entryId: legacyEntry.id }, undefined, undefined, legacyContext);
-  assert.match(inspect.content[0].text, /Legacy session request/);
+  const options = { sections: {} };
+  await hook("before_agent_start")({ systemPromptOptions: options }, legacyContext);
+  await hook("context_with_system")({ messages: [] }, legacyContext);
+  const file = transcriptPath(options.sections.freehand);
+  assert.match(fs.readFileSync(file, "utf8"), /Legacy session request/);
+  await hook("session_shutdown")({}, legacyContext);
+  assert.equal(fs.existsSync(path.dirname(file)), false);
 });
 
 test("FreeHand reports Pi's compaction settings without intercepting compaction", async () => {
   assert.equal(extension.flags.has("freehand-auto-compact"), false);
   assert.equal(extension.handlers.has("session_before_compact"), false);
   loaded.runtime.getSettings = () => ({ compaction: { enabled: false } });
-  const status = await runTool({ operation: "status" });
-  assert.match(status.content[0].text, /auto-threshold=off/);
+  await hook("session_start")({}, context);
+  assert.match(statuses.at(-1).text, /auto-threshold=off/);
   assert.equal(JSON.parse(rpcWidgets.at(-1).lines[0]).autoCompact, false);
 });

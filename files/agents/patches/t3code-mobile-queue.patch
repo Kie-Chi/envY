@@ -50,7 +50,7 @@ new file mode 100644
 +                  isAndroid ? { paddingBottom: Math.max(bottomInset, 18) + 18 } : undefined
 +                }
 +              >
-+                <View className="gap-6 px-5 py-4">{props.children}</View>
++                <View className="px-5 py-2">{props.children}</View>
 +              </ScrollView>
 +            </ScreenContent>
 +            <AppBar
@@ -73,7 +73,8 @@ diff --git a/apps/mobile/src/features/threads/PiQueue.tsx b/apps/mobile/src/feat
 new file mode 100644
 --- /dev/null
 +++ b/apps/mobile/src/features/threads/PiQueue.tsx
-@@ -0,0 +1,405 @@
+@@ -0,0 +1,529 @@
++import { MenuView } from "@react-native-menu/menu";
 +import type { OrchestrationV2QueueMessages, ProviderQueueControl } from "@t3tools/contracts";
 +import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 +import {
@@ -81,12 +82,13 @@ new file mode 100644
 +  squashAtomCommandFailure,
 +} from "@t3tools/client-runtime/state/runtime";
 +import { useEffect, useEffectEvent, useRef, useState } from "react";
-+import { Keyboard, Pressable, View } from "react-native";
++import { Keyboard, Platform, Pressable, View } from "react-native";
 +import { AppText as Text, AppTextInput } from "../../components/ui/AppText";
 +import { IconButton } from "../../components/ui/IconButton";
 +import { SymbolView } from "../../components/ui/AppSymbol";
 +import { Button } from "../../components/ui/Button";
 +import * as Dialog from "../../components/ui/Dialog";
++import { Menu } from "../../components/ui/Menu";
 +import { uuidv4 } from "../../lib/uuid";
 +import { threadEnvironment } from "../../state/threads";
 +import { useAtomCommand } from "../../state/use-atom-command";
@@ -98,10 +100,30 @@ new file mode 100644
 +
 +const QUEUE_STATUS_META = {
 +  next: { label: "Next", icon: "play", tint: "accent-primary-text", text: "text-primary-text" },
-+  held: { label: "Held", icon: "pause", tint: "accent-warning-foreground", text: "text-warning-foreground" },
-+  pending: { label: "Pending", icon: "circle.dashed", tint: "accent-icon-muted", text: "text-foreground-secondary" },
-+  running: { label: "Running", icon: "terminal", tint: "accent-adaptive-emerald-600-400", text: "text-adaptive-emerald-700-300" },
-+  failed: { label: "Failed", icon: "exclamationmark.circle", tint: "accent-danger-foreground", text: "text-danger-foreground" },
++  held: {
++    label: "Held",
++    icon: "pause",
++    tint: "accent-warning-foreground",
++    text: "text-warning-foreground",
++  },
++  pending: {
++    label: "Pending",
++    icon: "circle.dashed",
++    tint: "accent-icon-muted",
++    text: "text-foreground-secondary",
++  },
++  running: {
++    label: "Running",
++    icon: "terminal",
++    tint: "accent-adaptive-sky-600-400",
++    text: "text-adaptive-sky-700-300",
++  },
++  failed: {
++    label: "Failed",
++    icon: "exclamationmark.circle",
++    tint: "accent-danger-foreground",
++    text: "text-danger-foreground",
++  },
 +} as const;
 +
 +function queueItemStatus(item: Queue["items"][number], queue: Queue): QueueStatus {
@@ -111,30 +133,6 @@ new file mode 100644
 +  if (item.dispatchHead) return "next";
 +  return "pending";
 +}
-+
-+function queueStatusCounts(queue: Queue) {
-+  const counts: Record<QueueStatus, number> = {
-+    next: 0,
-+    held: 0,
-+    pending: Math.max(0, queue.total - queue.items.length),
-+    running: 0,
-+    failed: 0,
-+  };
-+  for (const item of queue.items) counts[queueItemStatus(item, queue)] += 1;
-+  return counts;
-+}
-+
-+function QueueStatusMetric({ status, count }: { readonly status: QueueStatus; readonly count: number }) {
-+  if (count === 0) return null;
-+  const meta = QUEUE_STATUS_META[status];
-+  return (
-+    <View className="flex-row items-center gap-2">
-+      <SymbolView name={meta.icon} size={19} tintColorClassName={meta.tint} />
-+      <Text className={"text-base tabular-nums " + meta.text}>{count}</Text>
-+    </View>
-+  );
-+}
-+
 +
 +export function usePiQueue(
 +  thread: EnvironmentThreadShell,
@@ -274,162 +272,271 @@ new file mode 100644
 +
 +export function PiQueue({ model }: { model: ReturnType<typeof usePiQueue> }) {
 +  const { queue, locked, mine, perform, readOnly, busy } = model;
-+  const [showDetails, setShowDetails] = useState(true);
 +  const [expanded, setExpanded] = useState<string | null>(null);
++  const [expandedQueue, setExpandedQueue] = useState(true);
++  const showDetails = expandedQueue || !!mine;
++  // Android's portal menu is outside the native form sheet. Anchor a native popup here.
++  const android = Platform.OS === "android";
++  const QueueMenu = android ? MenuView : Menu;
 +  if (!queue?.total) return null;
-+  const counts = queueStatusCounts(queue);
++  const clearQueue = () =>
++    Dialog.confirm({
++      title: "Clear all queued messages?",
++      confirmText: "Clear",
++      destructive: true,
++      onConfirm: () => void perform({ action: "clear" }),
++    });
 +  return (
-+    <View className="gap-4">
-+      <View className="overflow-hidden rounded-2xl border border-border-subtle bg-secondary">
-+        <View className="flex-row items-center gap-3 border-b border-border-subtle px-4 py-3">
-+          <SymbolView name="line.3.horizontal" size={22} tintColorClassName="accent-icon-muted" />
-+          <Text className="flex-1 text-lg font-t3-bold text-foreground">Queue</Text>
-+          <Text className="text-xl tabular-nums text-foreground">{queue.total}</Text>
-+          <IconButton
-+            accessibilityLabel={queue.paused ? "Resume queue" : "Pause queue"}
-+            icon={queue.paused ? "play" : "pause"}
-+            disabled={locked}
-+            variant="tonal"
-+            onPress={() => void perform({ action: "pause", paused: !queue.paused })}
-+          />
-+        </View>
++    <View className="border-b border-border-subtle py-2">
++      <View className="min-h-11 flex-row items-center gap-2">
 +        <Pressable
 +          accessibilityRole="button"
-+          accessibilityLabel={showDetails ? "Hide queue details" : "Show queue details"}
-+          accessibilityState={{ expanded: showDetails }}
-+          onPress={() => setShowDetails((value) => !value)}
-+          className="min-h-14 flex-row items-center gap-6 px-4 active:bg-foreground/5"
++          accessibilityLabel={
++            "Queue, " + queue.total + " messages, " + (queue.paused ? "paused" : "active")
++          }
++          accessibilityState={{ expanded: showDetails, disabled: !!mine }}
++          disabled={!!mine}
++          onPress={() => setExpandedQueue((value) => !value)}
++          className="min-h-11 min-w-0 flex-1 flex-row items-center gap-2 active:opacity-60"
 +        >
-+          <QueueStatusMetric status="next" count={counts.next} />
-+          <QueueStatusMetric status="held" count={counts.held} />
-+          <QueueStatusMetric status="running" count={counts.running} />
-+          <QueueStatusMetric status="failed" count={counts.failed} />
-+          <QueueStatusMetric status="pending" count={counts.pending} />
 +          <SymbolView
-+            name={showDetails ? "chevron.up" : "chevron.down"}
-+            size={16}
++            name="list.number"
++            size={18}
++            tintColorClassName={queue.paused ? "accent-warning-foreground" : "accent-primary-text"}
++          />
++          <Text className="shrink text-sm font-t3-medium text-foreground">Queue</Text>
++          {queue.paused ? (
++            <SymbolView name="pause" size={15} tintColorClassName="accent-warning-foreground" />
++          ) : null}
++          <Text className="text-sm tabular-nums text-foreground-muted">{queue.total}</Text>
++          <View className="flex-1" />
++          <SymbolView
++            name={showDetails ? "chevron.down" : "chevron.right"}
++            size={14}
 +            tintColorClassName="accent-icon-muted"
 +          />
 +        </Pressable>
-+        {queue.plan?.errorHold ? (
-+          <View className="flex-row items-center gap-2 border-t border-border-subtle px-4 py-2">
-+            <SymbolView name="exclamationmark.circle" size={15} tintColorClassName="accent-danger-foreground" />
-+            <Text className="text-xs text-danger-foreground">Paused after a failed run</Text>
-+          </View>
-+        ) : null}
++        <IconButton
++          accessibilityLabel={queue.paused ? "Resume queue" : "Pause queue"}
++          icon={queue.paused ? "play" : "pause"}
++          disabled={locked}
++          tintColorClassName={queue.paused ? "accent-primary-text" : "accent-icon-muted"}
++          onPress={() => void perform({ action: "pause", paused: !queue.paused })}
++        />
++        <QueueMenu
++          title="Queue actions"
++          actions={[
++            {
++              id: "clear",
++              title: "Clear all messages",
++              image: android ? "ic_menu_delete" : "trash",
++              attributes: { disabled: locked, destructive: true },
++            },
++          ]}
++          onPressAction={({ nativeEvent }) => {
++            if (!locked && nativeEvent.event === "clear") clearQueue();
++          }}
++        >
++          <IconButton accessibilityLabel="Queue actions" icon="ellipsis" disabled={locked} />
++        </QueueMenu>
 +      </View>
++      {queue.plan?.errorHold ? (
++        <View className="flex-row items-center gap-2 pt-1">
++          <SymbolView
++            name="exclamationmark.circle"
++            size={15}
++            tintColorClassName="accent-danger-foreground"
++          />
++          <Text className="text-xs text-danger-foreground">Paused after failed run</Text>
++        </View>
++      ) : null}
 +      {showDetails ? (
-+        <View className="overflow-hidden rounded-2xl border border-border-subtle bg-secondary">
-+          <View className="flex-row items-center gap-3 border-b border-border-subtle px-4 py-3">
-+            <SymbolView name="list.number" size={19} tintColorClassName="accent-icon-muted" />
-+            <Text className="flex-1 text-base font-t3-bold text-foreground">Queue details</Text>
-+            <Text className="text-sm tabular-nums text-foreground-muted">{queue.total}</Text>
-+          </View>
-+          {mine ? (
-+            <View className="border-b border-border-subtle p-3">
-+              <Editor key={mine.owner} editor={mine} disabled={readOnly || busy} perform={perform} />
-+            </View>
-+          ) : queue.plan?.editor ? (
-+            <View className="border-b border-border-subtle px-4 py-3">
-+              <Text className="text-sm text-foreground-muted">Editing in another view</Text>
++        <View className="gap-1">
++          {queue.plan?.editor && !mine ? (
++            <View className="flex-row items-center gap-2 py-1">
++              <SymbolView
++                name="square.and.pencil"
++                size={15}
++                tintColorClassName="accent-icon-muted"
++              />
++              <Text className="text-xs text-foreground-muted">Editing in another view</Text>
 +            </View>
 +          ) : null}
-+          {queue.items.map((item, index) => {
-+            const status = queueItemStatus(item, queue);
-+            const meta = QUEUE_STATUS_META[status];
-+            const isExpanded = expanded === item.id;
-+            return (
-+              <View key={item.id} className="border-b border-border-subtle last:border-b-0">
-+                <Pressable
-+                  accessibilityRole="button"
-+                  accessibilityLabel={meta.label + ": " + (item.text || (item.imageCount ? "Image only message" : "No text"))}
-+                  accessibilityState={{ expanded: isExpanded }}
-+                  onPress={() => setExpanded(isExpanded ? null : item.id)}
-+                  className="min-h-14 flex-row items-center gap-3 px-4 active:bg-foreground/5"
-+                >
-+                  <SymbolView name={meta.icon} size={20} tintColorClassName={meta.tint} />
-+                  <Text className={"flex-1 text-sm " + meta.text} numberOfLines={isExpanded ? undefined : 1}>
-+                    {item.text || (item.imageCount ? "Image only message" : "No text")}
-+                  </Text>
-+                  <SymbolView
-+                    name={isExpanded ? "chevron.up" : "chevron.down"}
-+                    size={15}
-+                    tintColorClassName="accent-icon-muted"
-+                  />
-+                </Pressable>
-+                {isExpanded ? (
-+                  <View className="gap-3 px-4 pb-4">
-+                    <View className="flex-row flex-wrap items-center gap-x-4 gap-y-1">
-+                      <Text className={"text-xs " + meta.text}>{meta.label}</Text>
-+                      {item.imageCount ? (
-+                        <View className="flex-row items-center gap-1">
-+                          <SymbolView name="photo" size={14} tintColorClassName="accent-icon-muted" />
-+                          <Text className="text-xs text-foreground-muted">{item.imageCount} image{item.imageCount === 1 ? "" : "s"}</Text>
++          <View>
++            {queue.items.map((item, index) => {
++              const meta = QUEUE_STATUS_META[queueItemStatus(item, queue)];
++              const isExpanded = expanded === item.id;
++              const preview = item.text || (item.imageCount ? "Image only message" : "No text");
++              const images = item.imageCount + (item.imageCount === 1 ? " image" : " images");
++              return (
++                <View key={item.id} className={index ? "border-t border-border-subtle" : undefined}>
++                  {mine?.id === item.id ? (
++                    <Editor
++                      key={mine.owner}
++                      editor={mine}
++                      position={index + 1}
++                      disabled={readOnly || busy}
++                      perform={perform}
++                    />
++                  ) : (
++                    <View className="flex-row items-start gap-1 py-1">
++                      <Pressable
++                        accessibilityRole="button"
++                        accessibilityLabel={[
++                          index + 1,
++                          meta.label,
++                          preview,
++                          item.imageCount ? images : null,
++                          item.truncated ? "Truncated" : null,
++                        ]
++                          .filter(Boolean)
++                          .join(", ")}
++                        accessibilityState={{ expanded: isExpanded }}
++                        onPress={() => setExpanded(isExpanded ? null : item.id)}
++                        className="min-h-11 min-w-0 flex-1 flex-row items-start gap-2 py-1 active:opacity-60"
++                      >
++                        <View className="pt-1">
++                          <SymbolView
++                            name={isExpanded ? "chevron.down" : "chevron.right"}
++                            size={13}
++                            tintColorClassName="accent-icon-muted"
++                          />
 +                        </View>
-+                      ) : null}
-+                      {item.truncated ? (
-+                        <View className="flex-row items-center gap-1">
-+                          <SymbolView name="exclamationmark.circle" size={14} tintColorClassName="accent-warning-foreground" />
-+                          <Text className="text-xs text-warning-foreground">Preview truncated</Text>
++                        <View className="min-w-0 flex-1 gap-1">
++                          <Text
++                            className="text-sm text-foreground"
++                            numberOfLines={isExpanded ? undefined : 1}
++                          >
++                            {preview}
++                          </Text>
++                          <View className="flex-row flex-wrap items-center gap-x-2 gap-y-1">
++                            <Text className="text-xs tabular-nums text-foreground-muted">
++                              {String(index + 1).padStart(2, "0")}
++                            </Text>
++                            <View className="flex-row items-center gap-1">
++                              <SymbolView
++                                name={meta.icon}
++                                size={14}
++                                tintColorClassName={meta.tint}
++                              />
++                              <Text className={"text-xs " + meta.text}>{meta.label}</Text>
++                            </View>
++                            {item.imageCount > 0 && (
++                              <View className="flex-row items-center gap-1">
++                                <SymbolView
++                                  name="photo"
++                                  size={14}
++                                  tintColorClassName="accent-adaptive-violet-600-400"
++                                />
++                                <Text className="text-xs tabular-nums text-foreground-secondary">
++                                  {images}
++                                </Text>
++                              </View>
++                            )}
++                            {item.truncated && (
++                              <View className="flex-row items-center gap-1">
++                                <SymbolView
++                                  name="exclamationmark.circle"
++                                  size={14}
++                                  tintColorClassName="accent-warning-foreground"
++                                />
++                                <Text className="text-xs text-warning-foreground">Truncated</Text>
++                              </View>
++                            )}
++                          </View>
 +                        </View>
++                      </Pressable>
++                      {!readOnly ? (
++                        <QueueMenu
++                          title={"Actions for queued message " + (index + 1)}
++                          actions={[
++                            {
++                              id: "edit",
++                              title: "Edit message",
++                              image: android ? "ic_menu_edit" : "square.and.pencil",
++                              attributes: { disabled: locked },
++                            },
++                            {
++                              id: "pause",
++                              title: item.paused ? "Resume message" : "Hold message",
++                              image: android
++                                ? item.paused
++                                  ? "ic_media_play"
++                                  : "ic_media_pause"
++                                : item.paused
++                                  ? "play"
++                                  : "pause",
++                              attributes: { disabled: locked },
++                            },
++                            {
++                              id: "up",
++                              title: "Move up",
++                              image: android ? "arrow_up_float" : "arrow.up",
++                              attributes: { disabled: locked || index === 0 },
++                            },
++                            {
++                              id: "down",
++                              title: "Move down",
++                              image: android ? "arrow_down_float" : "arrow.down",
++                              attributes: { disabled: locked || index + 1 >= queue.items.length },
++                            },
++                            {
++                              id: "remove",
++                              title: "Remove message",
++                              image: android ? "ic_menu_delete" : "trash",
++                              attributes: { disabled: locked, destructive: true },
++                            },
++                          ]}
++                          onPressAction={({ nativeEvent }) => {
++                            if (locked) return;
++                            switch (nativeEvent.event) {
++                              case "edit":
++                                void model.edit(item.id);
++                                break;
++                              case "pause":
++                                void perform({
++                                  action: "row-pause",
++                                  id: item.id,
++                                  paused: !item.paused,
++                                });
++                                break;
++                              case "up":
++                                void perform({ action: "move", id: item.id, direction: -1 });
++                                break;
++                              case "down":
++                                void perform({ action: "move", id: item.id, direction: 1 });
++                                break;
++                              case "remove":
++                                Dialog.confirm({
++                                  title: "Remove this message?",
++                                  confirmText: "Remove",
++                                  destructive: true,
++                                  onConfirm: () => void perform({ action: "remove", id: item.id }),
++                                });
++                                break;
++                            }
++                          }}
++                        >
++                          <IconButton
++                            accessibilityLabel={"Actions for queued message " + (index + 1)}
++                            icon="ellipsis"
++                            disabled={locked}
++                          />
++                        </QueueMenu>
 +                      ) : null}
 +                    </View>
-+                    {item.text ? (
-+                      <Text className="rounded-xl bg-subtle-strong p-3 text-sm leading-5 text-foreground">
-+                        {item.text}
-+                      </Text>
-+                    ) : null}
-+                    {!readOnly ? (
-+                      <View className="flex-row flex-wrap items-center gap-1">
-+                        <IconButton
-+                          accessibilityLabel="Edit queued message"
-+                          icon="square.and.pencil"
-+                          disabled={locked}
-+                          onPress={() => void model.edit(item.id)}
-+                        />
-+                        <IconButton
-+                          accessibilityLabel={item.paused ? "Resume queued message" : "Hold queued message"}
-+                          icon={item.paused ? "play" : "pause"}
-+                          disabled={locked}
-+                          onPress={() => void perform({ action: "row-pause", id: item.id, paused: !item.paused })}
-+                        />
-+                        <IconButton
-+                          accessibilityLabel="Move queued message up"
-+                          icon="arrow.up"
-+                          disabled={locked || index === 0}
-+                          onPress={() => void perform({ action: "move", id: item.id, direction: -1 })}
-+                        />
-+                        <IconButton
-+                          accessibilityLabel="Move queued message down"
-+                          icon="arrow.down"
-+                          disabled={locked || index + 1 >= queue.items.length}
-+                          onPress={() => void perform({ action: "move", id: item.id, direction: 1 })}
-+                        />
-+                        <IconButton
-+                          accessibilityLabel="Remove queued message"
-+                          icon="trash"
-+                          variant="danger"
-+                          disabled={locked}
-+                          onPress={() =>
-+                            Dialog.confirm({
-+                              title: "Remove this message?",
-+                              confirmText: "Remove",
-+                              destructive: true,
-+                              onConfirm: () => void perform({ action: "remove", id: item.id }),
-+                            })
-+                          }
-+                        />
-+                      </View>
-+                    ) : null}
-+                  </View>
-+                ) : null}
-+              </View>
-+            );
-+          })}
++                  )}
++                </View>
++              );
++            })}
++          </View>
 +          {queue.total > queue.items.length ? (
-+            <Text className="px-4 py-3 text-xs text-foreground-muted">
-+              {queue.total - queue.items.length} more messages outside this preview
-+            </Text>
++            <View className="flex-row items-center gap-2 pt-1">
++              <SymbolView name="chevron.right" size={14} tintColorClassName="accent-icon-muted" />
++              <Text className="text-xs text-foreground-muted">
++                {queue.total - queue.items.length} more
++              </Text>
++            </View>
 +          ) : null}
 +        </View>
 +      ) : null}
@@ -437,43 +544,60 @@ new file mode 100644
 +  );
 +}
 +
++const EDITOR_MIN_HEIGHT = 48;
++const EDITOR_MAX_HEIGHT = 128;
++
 +function Editor({
 +  editor,
++  position,
 +  disabled,
 +  perform,
 +}: {
 +  editor: { id: string; owner: string; text: string };
++  position: number;
 +  disabled: boolean;
 +  perform: (action: Action) => Promise<boolean>;
 +}) {
 +  const [text, setText] = useState(editor.text);
++  const [contentHeight, setContentHeight] = useState(EDITOR_MIN_HEIGHT);
 +  const { id, owner } = editor;
++  const height = Math.min(EDITOR_MAX_HEIGHT, Math.max(EDITOR_MIN_HEIGHT, contentHeight));
++  const scrollEnabled = contentHeight > EDITOR_MAX_HEIGHT;
 +  return (
-+    <View className="gap-3 rounded-xl bg-subtle-strong p-3">
++    <View className="gap-2 py-2">
 +      <View className="flex-row items-center gap-2">
-+        <SymbolView name="square.and.pencil" size={17} tintColorClassName="accent-primary-text" />
-+        <Text className="text-sm font-t3-medium text-foreground">Edit queued message</Text>
++        <SymbolView name="square.and.pencil" size={16} tintColorClassName="accent-primary-text" />
++        <Text className="text-sm font-t3-medium text-foreground">Edit message</Text>
++        <Text className="ml-auto text-xs tabular-nums text-foreground-muted">
++          {String(position).padStart(2, "0")}
++        </Text>
 +      </View>
 +      <AppTextInput
 +        multiline
 +        accessibilityLabel="Queued message"
-+        className="min-h-24 rounded-xl border border-border-subtle bg-secondary p-3 text-foreground"
++        className="min-h-12 rounded-xl px-3 py-2 text-sm"
 +        value={text}
 +        onChangeText={setText}
++        onContentSizeChange={({ nativeEvent }) => setContentHeight(nativeEvent.contentSize.height)}
 +        editable={!disabled}
 +        maxLength={65536}
++        scrollEnabled={scrollEnabled}
++        style={{ height }}
++        textAlignVertical="top"
 +      />
-+      <View className="flex-row gap-2">
++      <View className="flex-row flex-wrap items-center justify-end gap-2">
++        <Button
++          label="Cancel"
++          icon="xmark"
++          disabled={disabled}
++          onPress={() => void perform({ action: "cancel-edit", id, owner })}
++        />
 +        <Button
 +          label="Save"
++          icon="checkmark"
 +          tone="primary"
 +          disabled={disabled}
 +          onPress={() => void perform({ action: "save-edit", id, owner, text })}
-+        />
-+        <Button
-+          label="Cancel"
-+          disabled={disabled}
-+          onPress={() => void perform({ action: "cancel-edit", id, owner })}
 +        />
 +      </View>
 +    </View>

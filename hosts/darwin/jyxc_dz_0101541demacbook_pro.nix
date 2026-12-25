@@ -134,6 +134,11 @@
   envy.agentProfiles.mpo.endpoint = "stepfun-openai";
   envy.agentProfiles.mpo.maxTokens = 128000;
   envy.agentProfiles.mpo.model = "<redacted>";
+  envy.agentProfiles.mpg.api = "google-generative-ai";
+  envy.agentProfiles.mpg.contextWindow = 272000;
+  envy.agentProfiles.mpg.endpoint = "stepfun-gemini";
+  envy.agentProfiles.mpg.maxTokens = 128000;
+  envy.agentProfiles.mpg.model = "<redacted>";
   envy.agentProfiles.stepfun-anthropic.api = "anthropic-messages";
   envy.agentProfiles.stepfun-anthropic.credential = "mp-new";
   envy.agentProfiles.stepfun-anthropic.endpoint = "stepfun-anthropic";
@@ -179,7 +184,7 @@
   envy.agents.pi.endpoint = "stepfun-openai";
   envy.agents.pi.maxTokens = 128000;
   envy.agents.pi.model = "gpt-6.1-sol-working";
-  envy.agents.pi.models = [ { "profile" = "mpo"; "credential" = "mp-go"; "model" = "stepcode-gpt-6.1-sol-eastus2"; } { "profile" = "mpo"; "credential" = "mp-go"; "model" = "gpt-6-astra"; } { "profile" = "mpa"; "credential" = "mp-go"; "model" = "claude-opus-5.5"; } { "profile" = "stepfun-openai-new"; "model" = "gpt-6.1-sol-working"; } { "profile" = "stepfun-openai-new"; "model" = "gpt-6.2-sol-working"; } { "profile" = "stepfun-anthropic"; "model" = "claude-opus-5-5-working"; } { "profile" = "stepfun-openai-ds"; } { "profile" = "xikai-magpie"; } { "profile" = "xikai-magpie"; "model" = "gpt-6.2-astra"; } { "profile" = "xikai-magpie"; "model" = "gpt-6.2-sol"; } { "profile" = "xikai-magpie"; "model" = "gpt-6.3-astra"; } { "profile" = "stepfun-gemini"; "model" = "gemini-4-neon-working"; } ];
+  envy.agents.pi.models = [ { "profile" = "mpg"; "credential" = "mp-go"; "model" = "gemini-4-neon"; } { "profile" = "mpo"; "credential" = "mp-go"; "model" = "stepcode-gpt-6.1-sol-eastus2"; } { "profile" = "mpo"; "credential" = "mp-go"; "model" = "gpt-6-astra"; } { "profile" = "mpa"; "credential" = "mp-go"; "model" = "claude-opus-5.5"; } { "profile" = "stepfun-openai-new"; "model" = "gpt-6.1-sol-working"; } { "profile" = "stepfun-openai-new"; "model" = "gpt-6.2-sol-working"; } { "profile" = "stepfun-anthropic"; "model" = "claude-opus-5-5-working"; } { "profile" = "stepfun-openai-ds"; } { "profile" = "xikai-magpie"; } { "profile" = "xikai-magpie"; "model" = "gpt-6.2-astra"; } { "profile" = "xikai-magpie"; "model" = "gpt-6.2-sol"; } { "profile" = "xikai-magpie"; "model" = "gpt-6.3-astra"; } { "profile" = "stepfun-gemini"; "model" = "gemini-4-neon-working"; } ];
   envy.agents.pi.moreThinking = true;
   envy.agents.pi.profile = "stepfun-openai-new";
   # END ENVY MANAGED AGENTS

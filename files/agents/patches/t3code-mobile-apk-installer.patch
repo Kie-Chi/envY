@@ -16,7 +16,7 @@ diff --git a/apps/mobile/app.config.ts b/apps/mobile/app.config.ts
      package: variant.androidPackage,
 -    ...(APP_VARIANT === "production" ? { versionCode: 4 } : {}),
 +    ...(APP_VARIANT === "production" ? {
-+      versionCode: Number(process.env.ENVY_ANDROID_BUILD ?? "9"),
++      versionCode: Number(process.env.ENVY_ANDROID_BUILD ?? "10"),
 +      permissions: ["android.permission.REQUEST_INSTALL_PACKAGES"],
 +    } : {}),
      ...(repoEnv.T3CODE_ANDROID_GOOGLE_SERVICES_FILE

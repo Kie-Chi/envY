@@ -2,7 +2,7 @@
 
 ## 默认构建策略
 
-当前 Production APK 的基线是 versionCode 9，也就是 Production v9。
+当前 Production APK 的基线是 versionCode 10，也就是 Production v10。
 
 普通 Android 构建命令默认使用 Production，不需要传入 --variant production。
 
@@ -29,13 +29,13 @@ nix run path:.#t3code-ota -- publish
 提升版本号必须显式声明新的版本号和原生变更确认。
 
 ```sh
-NIXPKGS_ACCEPT_ANDROID_SDK_LICENSE=1 nix run path:.#t3code-android -- --build-number 10 --allow-native-version-bump
+NIXPKGS_ACCEPT_ANDROID_SDK_LICENSE=1 nix run path:.#t3code-android -- --build-number 11 --allow-native-version-bump
 ```
 
 发布 APK 时附带发布说明。
 
 ```sh
-NIXPKGS_ACCEPT_ANDROID_SDK_LICENSE=1 nix run path:.#t3code-android -- --build-number 10 --allow-native-version-bump --publish-apk "新增 Android 原生能力"
+NIXPKGS_ACCEPT_ANDROID_SDK_LICENSE=1 nix run path:.#t3code-android -- --build-number 11 --allow-native-version-bump --publish-apk "新增 Android 原生能力"
 ```
 
 --allow-native-version-bump 是人工确认开关。它不会自动判断补丁是否修改了原生代码，使用前应确认改动确实需要新的 APK。

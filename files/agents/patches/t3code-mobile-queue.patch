@@ -788,7 +788,7 @@ diff --git a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx b/apps/mobi
  import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
  import { useOpenThreadInspector } from "./thread-inspector-navigation";
  import { useSidebarWorkspaceTabs } from "../layout/workspace/useSystemWorkspaceTabBar";
-@@ -779,20 +783,73 @@
+@@ -779,20 +783,75 @@
      props.selectedThread.pendingBackgroundTasks,
      messages,
    );
@@ -843,6 +843,7 @@ diff --git a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx b/apps/mobi
 +  const pi = usePiQueue(props.selectedThread, queue, props.canOperateThread);
 +  const currentTask = goalTasks?.tasks.find((task) => task.id === goalTasks.currentTaskId);
 +  const summary = [
++    props.extensionStatuses?.find((status) => status.key === "envy-freehand-edit")?.text,
 +    queue?.total ? (queue.paused ? "Paused " : "Queue ") + queue.total : null,
 +    context?.tokens != null && context.contextWindow
 +      ? Math.round((100 * context.tokens) / context.contextWindow) + "%"
@@ -855,6 +856,7 @@ diff --git a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx b/apps/mobi
 +    .join(" · ");
 +  const statuses = props.extensionStatuses?.filter(
 +    (status) =>
++      status.key === "envy-freehand-edit" ||
 +      status.key === "goal" ||
 +      status.piContext !== undefined ||
 +      (status.queueMessages?.total ?? 0) !== 0,

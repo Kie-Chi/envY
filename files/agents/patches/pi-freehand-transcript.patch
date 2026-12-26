@@ -88,3 +88,16 @@
  				latestInvalidatingEntryIndex = i;
  				break;
  			}
+--- a/packages/coding-agent/src/modes/rpc/rpc-mode.ts
++++ b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
+@@ -27,2 +27,3 @@
+ } from "../../core/output-guard.ts";
++import { isTranscriptEdit } from "../../core/session-manager.ts";
+ import { killTrackedDetachedChildren } from "../../utils/shell.ts";
+@@ -330,1 +331,5 @@
+-			output(toJsonEvent(event));
++			// Keep the private transcript out of live activity events. Preserve the
++			// entry ID for consumers tracking the session branch.
++			if (event.type === "entry_appended" && isTranscriptEdit(event.entry))
++				event = { ...event, entry: { ...event.entry, data: undefined } };
++			output(toJsonEvent(event));

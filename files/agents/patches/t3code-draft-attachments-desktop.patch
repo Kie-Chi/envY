@@ -564,27 +564,10 @@
    Layer.provideMerge(ServerSecretStore.layer),
    Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-attachment-upload-" })),
    Layer.provideMerge(
-@@ -62,6 +67,67 @@
+@@ -62,6 +67,50 @@
  );
 
  describe("AttachmentUpload", () => {
-+  it.effect("only removes expired partial uploads before draft references are available", () =>
-+    Effect.gen(function* () {
-+      const config = yield* ServerConfig.ServerConfig;
-+      const partial = NodePath.join(config.attachmentsDir, "abandoned.part");
-+      const pending = NodePath.join(config.attachmentsDir, "pending-00000000-0000-4000-8000-000000000002.png");
-+      for (const path of [partial, pending, pending + ".txt"]) {
-+        NodeFS.writeFileSync(path, "upload");
-+        NodeFS.utimesSync(path, 0, 0);
-+      }
-+      yield* TestClock.adjust("25 hours");
-+      yield* ServerConfig.ensureServerDirectories(config);
-+      expect(NodeFS.existsSync(partial)).toBe(false);
-+      expect(NodeFS.existsSync(pending)).toBe(true);
-+      expect(NodeFS.existsSync(pending + ".txt")).toBe(true);
-+    }).pipe(Effect.provide(layerTest)),
-+  );
-+
 +  it.effect("keeps referenced uploads until the last version releases them", () =>
 +    Effect.gen(function* () {
 +      const { attachmentsDir } = yield* ServerConfig.ServerConfig;
@@ -704,20 +687,23 @@
 +});
 --- a/apps/server/src/attachmentStore.ts
 +++ b/apps/server/src/attachmentStore.ts
-@@ -261,6 +261,8 @@
+@@ -261,7 +261,9 @@
  }
 
  export function sweepStalePendingAttachments(input: {
-+  readonly partialsOnly?: boolean;
 +  readonly retainedIds?: ReadonlySet<string>;
    readonly attachmentsDir: string;
++  readonly partialOnly?: boolean;
    readonly nowMs: number;
  }): { readonly deleted: number } {
-@@ -275,11 +277,13 @@
+   let entries: string[];
+@@ -275,11 +277,15 @@
    for (const entry of entries) {
      const isPartial = entry.endsWith(".part");
      if (!isPartial) {
-+      if (input.partialsOnly) continue;
++      if (input.partialOnly) {
++        continue;
++      }
        const attachmentId = parseAttachmentIdFromRelativePath(
          entry.endsWith(".txt") && entry.slice(0, -4).includes(".") ? entry.slice(0, -4) : entry,
        );
@@ -727,17 +713,37 @@
          parseThreadSegmentFromAttachmentId(attachmentId) !== PENDING_ATTACHMENT_THREAD_SEGMENT
        ) {
          continue;
+--- a/apps/server/src/cli/pair.test.ts
++++ b/apps/server/src/cli/pair.test.ts
+@@ -1010,6 +1010,9 @@
+       NodeFS.writeFileSync(abandoned, "");
+       const jan2020Seconds = 1_577_836_800;
+       NodeFS.utimesSync(abandoned, jan2020Seconds, jan2020Seconds);
++      const pending = NodePath.join(attachmentsDir, "pending-00000000-0000-4000-8000-000000000002.png");
++      NodeFS.writeFileSync(pending, "pixels");
++      NodeFS.utimesSync(pending, jan2020Seconds, jan2020Seconds);
+       // The sweep reads Clock, so a week past the upload's mtime makes it expired.
+       yield* TestClock.setTime((jan2020Seconds + 7 * 24 * 60 * 60) * 1000);
+
+@@ -1021,6 +1024,7 @@
+       );
+
+       assert.isFalse(NodeFS.existsSync(abandoned));
++      assert.isTrue(NodeFS.existsSync(pending));
+       assert.lengthOf(lines, 1);
+       const output = String(lines[0]);
+       if (command.includes("--json")) {
 --- a/apps/server/src/config.ts
 +++ b/apps/server/src/config.ts
-@@ -217,6 +217,8 @@
+@@ -216,6 +216,8 @@
+
    const swept = sweepStalePendingAttachments({
-+    // Complete uploads may belong to drafts until the database can be checked.
-+    partialsOnly: true,
      attachmentsDir: derivedPaths.attachmentsDir,
++    // Completed uploads may belong to drafts. Check them only after opening the database.
++    partialOnly: true,
      nowMs: yield* Clock.currentTimeMillis,
    });
    if (swept.deleted > 0) {
-     yield* Effect.logInfo("Removed expired attachment uploads.", { deleted: swept.deleted });
 --- a/apps/server/src/environment/ServerEnvironment.ts
 +++ b/apps/server/src/environment/ServerEnvironment.ts
 @@ -313,6 +313,7 @@

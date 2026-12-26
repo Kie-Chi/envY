@@ -387,3 +387,140 @@ diff --git a/packages/provider-pi/src/server/adapter.ts b/packages/provider-pi/s
            return;
          }
          if (method === "setWidget" && recordString(event, "widgetKey") === "queue-messages") {
+diff --git a/apps/mobile/src/lib/threadActivity.test.ts b/apps/mobile/src/lib/threadActivity.test.ts
+--- a/apps/mobile/src/lib/threadActivity.test.ts
++++ b/apps/mobile/src/lib/threadActivity.test.ts
+@@ -34,6 +34,29 @@
+ const threadId = ThreadId.make("thread-1");
+ const sourceThreadId = ThreadId.make("thread-source");
+ const runId = RunId.make("run-1");
++
++it.each([
++  ["FreeHand · Edited · transcript ≈220k → 13k tokens (−206k, −93.9%)", "FreeHand · 220k → 13k"],
++  ["FreeHand · Previous context restored · transcript ≈9.1k → 1.2m tokens (+1.2m, +13087.0%)", "FreeHand · Restored · 9.1k → 1.2m"],
++  ["FreeHand · Edited · transcript ≈42 → 42 tokens (0)", "FreeHand · 42 → 42"],
++  ["FreeHand · 220k → 13k", "FreeHand · 220k → 13k"],
++  ["FreeHand · Edit rejected · invalid JSON", "FreeHand · Edit rejected · invalid JSON"],
++])("displays %s in both FreeHand row states", (message, label) => {
++  const item = {
++    ...base("notice", "2026-08-29T00:00:00.000Z", 1),
++    type: "system_notice" as const,
++    title: message,
++    message,
++  };
++  const [row] = buildThreadFeed([projected(item, 0)]).flatMap((entry) =>
++    entry.type === "activity-group" ? entry.activities : [],
++  );
++  if (!row) throw new Error("Expected a FreeHand notice");
++  expect(row.summary).toBe(label);
++  expect(workEntryRowLabel(row.workEntry)).toBe(label);
++  expect(workEntryRowLabel(row.workEntry, true)).toBe(label);
++  expect(item.message).toBe(message);
++});
+
+ it.each(["info", "warning", "error", undefined] as const)(
+   "renders %s system notice severity",
+diff --git a/apps/mobile/src/lib/threadActivity.ts b/apps/mobile/src/lib/threadActivity.ts
+--- a/apps/mobile/src/lib/threadActivity.ts
++++ b/apps/mobile/src/lib/threadActivity.ts
+@@ -19,6 +19,7 @@
+ } from "@t3tools/client-runtime/state/subagentRuntime";
+ import { extractToolActivityPresentation } from "@t3tools/client-runtime/work-log/tool-presentation";
+ import {
++  compactFreeHandNotice,
+   turnItemDetailRevision,
+   turnItemHasDetail,
+   turnItemNeedsDetailFetch,
+@@ -931,10 +932,11 @@
+ }
+
+ function toFeedActivity(
+-  row: OrchestrationV2ProjectedTurnItem,
++  source: OrchestrationV2ProjectedTurnItem,
+   attemptId: RunAttemptId | null,
+   resolve: MessageResolver,
+ ): ThreadFeedActivity {
++  const row = compactFreeHandNotice(source);
+   const item = row.item;
+   const toolPresentation = itemToolPresentation(item, resolve);
+   const summary = itemSummary(item, toolPresentation, resolve);
+diff --git a/apps/web/src/session-logic.test.ts b/apps/web/src/session-logic.test.ts
+--- a/apps/web/src/session-logic.test.ts
++++ b/apps/web/src/session-logic.test.ts
+@@ -123,6 +123,21 @@
+     expect(deriveCanInterruptRunningThread(true, runtimeWithStatus("waiting"))).toBe(true);
+
+     expect(deriveCanInterruptRunningThread(true, null)).toBe(false);
++  });
++
++  it("shortens historical FreeHand notices without modifying the stored message", () => {
++    const first = makeStreamingTimelineFixture().visibleTurnItems[0]!;
++    if (first.item.type !== "user_message") throw new Error("Expected a user message fixture");
++    const message = "FreeHand · Edited · transcript ≈220k → 13k tokens (−206k, −93.9%)";
++    const item = { ...first.item, type: "system_notice" as const, title: message, message };
++    const [work] = deriveTimelineEntriesFromVisibleTurnItems({
++      visibleTurnItems: [{ ...first, item }],
++      optimisticMessages: [],
++    });
++    if (work?.kind !== "work") throw new Error("Expected a FreeHand notice");
++    expect(work.entry.label).toBe("FreeHand · 220k → 13k");
++    expect(work.entry.projectedItem?.item).toMatchObject({ message: work.entry.label });
++    expect(item.message).toBe(message);
+   });
+
+   it("labels provider retry progress, delay, recovery, and exhaustion", () => {
+diff --git a/apps/web/src/session-logic.ts b/apps/web/src/session-logic.ts
+--- a/apps/web/src/session-logic.ts
++++ b/apps/web/src/session-logic.ts
+@@ -21,7 +21,7 @@
+ import { classifyToolActivity, collectToolFilePaths } from "@t3tools/shared/toolActivity";
+ import { formatReadToolLabel, formatSearchToolLabel } from "@t3tools/shared/toolActivityCopy";
+ import type { HtmlRenderReference } from "@t3tools/shared/htmlRender";
+-import { turnItemDetailRevision } from "@t3tools/client-runtime/work-log/item-detail";
++import { compactFreeHandNotice, turnItemDetailRevision } from "@t3tools/client-runtime/work-log/item-detail";
+ import type { McpAppReference } from "@t3tools/shared/mcpApp";
+ import {
+   htmlRenderFromToolItem,
+@@ -403,9 +403,10 @@
+ }
+
+ function projectedWorkEntry(
+-  row: OrchestrationV2ProjectedTurnItem,
++  source: OrchestrationV2ProjectedTurnItem,
+   resolve: MessageResolver,
+ ): WorkLogEntry {
++  const row = compactFreeHandNotice(source);
+   const { item } = row;
+   const title = item.title?.trim() || null;
+   const common = {
+diff --git a/packages/client-runtime/src/work-log/itemDetail.ts b/packages/client-runtime/src/work-log/itemDetail.ts
+--- a/packages/client-runtime/src/work-log/itemDetail.ts
++++ b/packages/client-runtime/src/work-log/itemDetail.ts
+@@ -1,6 +1,7 @@
+ import type {
+   AssetResource,
+   OrchestrationV2FileSearchResult,
++  OrchestrationV2ProjectedTurnItem,
+   OrchestrationV2TurnItem,
+ } from "@t3tools/contracts";
+ import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+@@ -21,6 +22,19 @@
+ import * as DateTime from "effect/DateTime";
+
+ const MAX_TEXT_BLOCK_DEPTH = 4;
++
++// Older Pi sessions stored the verbose FreeHand notice in both title and message.
++export function compactFreeHandNotice(
++  row: OrchestrationV2ProjectedTurnItem,
++): OrchestrationV2ProjectedTurnItem {
++  const { item } = row;
++  if (item.type !== "system_notice") return row;
++  const match = /^FreeHand · (Edited|Previous context restored) · transcript ≈(\d+(?:\.\d+)?[km]? → \d+(?:\.\d+)?[km]?) tokens \([+−-]?\d+(?:\.\d+)?[km]?(?:, [+−-]?\d+(?:\.\d+)?%)?\)$/.exec(item.message);
++  if (!match) return row;
++  const message = (match[1] === "Edited" ? "FreeHand · " : "FreeHand · Restored · ") + match[2];
++  const title = item.title === item.message ? message : item.title;
++  return { ...row, item: { ...item, title, message } };
++}
+
+ export function threadReadTarget(
+   item: OrchestrationV2TurnItem | undefined,

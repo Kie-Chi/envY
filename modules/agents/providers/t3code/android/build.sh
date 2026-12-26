@@ -7,7 +7,7 @@ diagnostics=false
 buildNumber=
 buildNumberRequested=false
 allowNativeVersionBump=false
-currentProductionCode=9
+currentProductionCode=10
 releaseNotes=
 upload=false
 while (( $# )); do
@@ -21,7 +21,7 @@ while (( $# )); do
     --publish-apk) upload=true; releaseNotes=${2:?Expected release notes}; shift 2 ;;
     -h|--help)
       echo 'Usage: nix run path:.#t3code-android -- [--variant preview|production] [--output DIR] [--check] [--diagnostics] [--build-number N --allow-native-version-bump] [--publish-apk NOTES]'
-      echo 'Production v9 is the default. Select Preview explicitly with --variant preview.'
+      echo 'Production v10 is the default. Select Preview explicitly with --variant preview.'
       echo '--publish-apk builds, verifies, signs and publishes a new Production build on the NAS.'
       echo '--diagnostics adds local runtime logs and uses a separate native runtime (Production v4).'
       echo '--build-number with --allow-native-version-bump is only for new native Android functionality.'
@@ -113,7 +113,7 @@ if [[ $variant == production && $check == false && $publish == false ]]; then
 fi
 mkdir -p "$cache"
 cache=$(realpath "$cache")
-# Keep the verified OTA baseline for installed Production v9 clients intact.
+# Keep the verified OTA baseline for installed Production v10 clients intact.
 reference="$cache/reference"
 if "$diagnostics"; then
   reference="$reference/diagnostics"

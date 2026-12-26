@@ -8,6 +8,7 @@ export type Glyph =
   | "draft"
   | "sync"
   | "file"
+  | "image"
   | "diff"
   | "quote"
   | "open"
@@ -70,6 +71,7 @@ export type CatchUpProps = {
   children: ReactNode;
 };
 export type ResultProps = {
+  waiting: boolean;
   title: string;
   text?: string | undefined;
   onPress: () => void;

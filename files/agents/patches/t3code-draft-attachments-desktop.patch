@@ -687,15 +687,25 @@
 +});
 --- a/apps/server/src/attachmentStore.ts
 +++ b/apps/server/src/attachmentStore.ts
-@@ -261,6 +261,7 @@
+@@ -261,7 +261,9 @@
  }
 
  export function sweepStalePendingAttachments(input: {
 +  readonly retainedIds?: ReadonlySet<string>;
    readonly attachmentsDir: string;
++  readonly partialOnly?: boolean;
    readonly nowMs: number;
  }): { readonly deleted: number } {
-@@ -280,6 +281,7 @@
+   let entries: string[];
+@@ -275,11 +277,15 @@
+   for (const entry of entries) {
+     const isPartial = entry.endsWith(".part");
+     if (!isPartial) {
++      if (input.partialOnly) {
++        continue;
++      }
+       const attachmentId = parseAttachmentIdFromRelativePath(
+         entry.endsWith(".txt") && entry.slice(0, -4).includes(".") ? entry.slice(0, -4) : entry,
        );
        if (
          !attachmentId ||
@@ -703,37 +713,37 @@
          parseThreadSegmentFromAttachmentId(attachmentId) !== PENDING_ATTACHMENT_THREAD_SEGMENT
        ) {
          continue;
+--- a/apps/server/src/cli/pair.test.ts
++++ b/apps/server/src/cli/pair.test.ts
+@@ -1010,6 +1010,9 @@
+       NodeFS.writeFileSync(abandoned, "");
+       const jan2020Seconds = 1_577_836_800;
+       NodeFS.utimesSync(abandoned, jan2020Seconds, jan2020Seconds);
++      const pending = NodePath.join(attachmentsDir, "pending-00000000-0000-4000-8000-000000000002.png");
++      NodeFS.writeFileSync(pending, "pixels");
++      NodeFS.utimesSync(pending, jan2020Seconds, jan2020Seconds);
+       // The sweep reads Clock, so a week past the upload's mtime makes it expired.
+       yield* TestClock.setTime((jan2020Seconds + 7 * 24 * 60 * 60) * 1000);
+
+@@ -1021,6 +1024,7 @@
+       );
+
+       assert.isFalse(NodeFS.existsSync(abandoned));
++      assert.isTrue(NodeFS.existsSync(pending));
+       assert.lengthOf(lines, 1);
+       const output = String(lines[0]);
+       if (command.includes("--json")) {
 --- a/apps/server/src/config.ts
 +++ b/apps/server/src/config.ts
-@@ -1,5 +1,4 @@
- import * as Context from "effect/Context";
--import * as Clock from "effect/Clock";
- import * as Effect from "effect/Effect";
- import * as FileSystem from "effect/FileSystem";
- import * as Layer from "effect/Layer";
-@@ -9,7 +8,6 @@
- import * as Schema from "effect/Schema";
+@@ -216,6 +216,8 @@
 
- import type { OtlpEndpointSource } from "@t3tools/contracts";
--import { sweepStalePendingAttachments } from "./attachmentStore.ts";
- import { markNoCopyOnWrite } from "./noCopyOnWrite.ts";
- import {
-   DEFAULT_SIGNAL_EXPORT,
-@@ -213,14 +211,6 @@
-         Effect.logWarning("Could not restrict state directory permissions.", { cause }),
-       ),
-     );
--
--  const swept = sweepStalePendingAttachments({
--    attachmentsDir: derivedPaths.attachmentsDir,
--    nowMs: yield* Clock.currentTimeMillis,
--  });
--  if (swept.deleted > 0) {
--    yield* Effect.logInfo("Removed expired attachment uploads.", { deleted: swept.deleted });
--  }
- });
-
- const makeTest = Effect.fn("ServerConfig.makeTest")(function* (
+   const swept = sweepStalePendingAttachments({
+     attachmentsDir: derivedPaths.attachmentsDir,
++    // Completed uploads may belong to drafts. Check them only after opening the database.
++    partialOnly: true,
+     nowMs: yield* Clock.currentTimeMillis,
+   });
+   if (swept.deleted > 0) {
 --- a/apps/server/src/environment/ServerEnvironment.ts
 +++ b/apps/server/src/environment/ServerEnvironment.ts
 @@ -313,6 +313,7 @@

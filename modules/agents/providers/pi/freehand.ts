@@ -1,11 +1,11 @@
-import { lstatSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdtempSync, readFileSync, renameSync, rmSync, watch, writeFileSync, type FSWatcher } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isContextOverflow, type Message, type ToolCall } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
-import { buildSessionProjection, convertToLlm, estimateTokens } from "@earendil-works/pi-coding-agent";
+import { buildSessionProjection, convertToLlm, DEFAULT_COMPACTION_SETTINGS, estimateTokens } from "@earendil-works/pi-coding-agent";
 import type { Component, TUI, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
-import { truncateToWidth } from "@earendil-works/pi-tui";
+import { Text, truncateToWidth } from "@earendil-works/pi-tui";
 
 const CONTEXT_WIDGET_KEY = "envy-freehand-context";
 
@@ -227,13 +227,20 @@ function renderContextWidget(tui: TUI, theme: Theme, state: ContextWidgetState):
   };
 }
 
-function usageLine(ctx: ExtensionContext, turn: number): string {
+function usageLine(ctx: ExtensionContext, pi: ExtensionAPI, turn: number, items: Item[]): string {
   const usage = ctx.getContextUsage();
   const tokens = usage?.tokens ?? null;
-  const capacity = usage?.contextWindow ?? ctx.model?.contextWindow ?? null;
-  const free = tokens == null || !capacity ? null : Math.max(0, capacity - tokens);
+  const model = ctx.model;
+  const capacity = usage?.contextWindow ?? model?.contextWindow ?? null;
+  const settings = pi.getSettings().compaction;
+  const auto = settings?.enabled ?? DEFAULT_COMPACTION_SETTINGS.enabled;
+  const override = model && settings?.modelOverrides?.[model.provider + "/" + model.id];
+  const reserve = override?.reserveTokens ?? settings?.reserveTokens ?? DEFAULT_COMPACTION_SETTINGS.reserveTokens;
+  const remaining = tokens == null || !capacity ? null : Math.max(0, capacity - tokens - (auto ? reserve : 0));
+  const results = items.reduce((sum, item) => item.role === "toolResult" ? sum + estimateMessageTokens(item) : sum, 0);
   return "[FreeHand] turn " + turn + " | context " + formatTokens(tokens) + "/" + formatTokens(capacity)
-    + " (" + contextPercent(tokens, capacity) + ") | free " + formatTokens(free);
+    + " (" + contextPercent(tokens, capacity) + ") | " + (auto ? "until auto-compact " : "free ") + formatTokens(remaining)
+    + (results ? " | tool results ~" + formatTokens(results) : "");
 }
 
 function statusText(ctx: ExtensionContext, autoCompact: boolean): string {
@@ -324,7 +331,32 @@ function parseItem(value: unknown, ctx: ExtensionContext): Item {
   throw new Error("expected user, assistant or toolResult");
 }
 
-function parseTranscript(raw: string, original: Item[], ctx: ExtensionContext): Item[] {
+// Old context edits could hide a result while retaining its call. Repair only
+// the exported baseline. New edits must still pass the strict pairing checks.
+function editableItems(items: Item[]): Item[] {
+  const result: Item[] = [];
+  for (let i = 0; i < items.length; i++) {
+    const message = items[i];
+    if (message.role !== "assistant" || !message.content.some(part => part.type === "toolCall")) {
+      result.push(message);
+      continue;
+    }
+    const paired = new Map<string, string>();
+    for (let j = i + 1; j < items.length; j++) {
+      const next = items[j];
+      if (next.role !== "toolResult") break;
+      paired.set(next.toolCallId, next.toolName);
+    }
+    const content = message.content.filter(part => part.type !== "toolCall" || paired.get(part.id) === part.name);
+    if (content.length === message.content.length) result.push(message);
+    else if (content.some(part => part.type !== "thinking")) {
+      result.push({ ...message, content, stopReason: content.some(part => part.type === "toolCall") ? "toolUse" : "stop" });
+    }
+  }
+  return result;
+}
+
+function parseTranscript(raw: string, original: Item[], ctx: ExtensionContext): Item[] | undefined {
   let file: unknown;
   try { file = JSON.parse(raw); } catch { throw new Error("invalid JSON"); }
   if (!object(file) || !Array.isArray(file.items)) throw new Error("expected an items array");
@@ -356,6 +388,7 @@ function parseTranscript(raw: string, original: Item[], ctx: ExtensionContext): 
     }
   });
   if (pending.size) throw new Error("missing tool result");
+  if (items.length === original.length && items.every((item, i) => item === original[i])) return;
   return items;
 }
 
@@ -373,12 +406,64 @@ function writeSnapshot(path: string, raw: string) {
   }
 }
 
+type EditSummary = { before: number; after: number; restored?: boolean };
+
+function editLabel({ before, after, restored }: EditSummary) {
+  const title = restored ? "FreeHand · Restored" : "FreeHand";
+  return title + " · " + formatTokens(before) + " → " + formatTokens(after);
+}
+
+function itemTokens(items: Item[]) {
+  return items.reduce((total, message) => total + estimateMessageTokens(message), 0);
+}
+
 export default function (pi: ExtensionAPI) {
   const widgetState: ContextWidgetState = { expanded: false };
   let directory: string | undefined;
-  let snapshot: { throughId: string; items: Item[]; raw: string } | undefined;
+  let snapshot: { throughId: string; items: Item[]; raw: string; baseline: Item[] } | undefined;
   let notice = "";
   let turn = 1;
+  let watcher: FSWatcher | undefined;
+  let editing = false;
+
+  pi.registerEntryRenderer<{ summary?: EditSummary }>(transcriptType, (entry, _options, theme) => {
+    const summary = entry.data?.summary;
+    if (!summary) return;
+    return new Text(theme.fg(summary.restored ? "warning" : "accent", editLabel(summary)), 0, 0);
+  });
+
+  function showEditing(ctx: ExtensionContext, active: boolean) {
+    editing = active;
+    const text = active ? "FreeHand · Editing context…" : undefined;
+    if (ctx.mode === "tui") ctx.ui.setWidget("envy-freehand-edit", text ? [text] : undefined);
+    else ctx.ui.setStatus("envy-freehand-edit", text);
+  }
+
+  function stopWatching(ctx: ExtensionContext) {
+    watcher?.close();
+    watcher = undefined;
+    if (editing) showEditing(ctx, false);
+  }
+
+  function watchEdits(ctx: ExtensionContext) {
+    if (!directory || !ctx.hasUI || (ctx.mode !== "rpc" && ctx.mode !== "tui")) return;
+    // Watch the directory so an atomic rename is visible too. The final read
+    // at turn_end is authoritative even if the platform cannot watch files.
+    try {
+      const current = watch(directory, { persistent: false }, (_, name) => {
+        if (current !== watcher || editing || name !== "transcript.json") return;
+        showEditing(ctx, true);
+      });
+      watcher = current;
+      current.on("error", () => { if (watcher === current) stopWatching(ctx); });
+    } catch { /* File watching is optional. */ }
+  }
+
+  function report(ctx: ExtensionContext, before: number, items: Item[], restored = false): EditSummary {
+    const summary = { before, after: itemTokens(items), restored };
+    if (ctx.mode === "rpc") ctx.ui.notify(editLabel(summary), restored ? "warning" : "info");
+    return summary;
+  }
 
   function path() {
     directory ??= mkdtempSync(join(tmpdir(), "pi-freehand-"));
@@ -396,19 +481,22 @@ export default function (pi: ExtensionAPI) {
 
   // Mirror the canonical branch, excluding transient request-only extension messages.
   pi.on("context_with_system", (event, ctx) => {
+    stopWatching(ctx);
     snapshot = undefined;
     const throughId = ctx.sessionManager.getLeafId();
     if (throughId) {
-      const items = conversation(ctx.sessionManager.buildSessionProjection().messages);
+      const baseline = conversation(ctx.sessionManager.buildSessionProjection().messages);
+      const items = editableItems(baseline);
       const raw = JSON.stringify({ items: items.map(visibleItem) }) + "\n";
       try {
         writeSnapshot(path(), raw);
-        snapshot = { throughId, items, raw };
+        snapshot = { throughId, items, raw, baseline };
+        watchEdits(ctx);
       } catch {
         notice = "transcript unavailable this turn";
       }
     }
-    const content = usageLine(ctx, turn) + (notice ? " | " + notice : "");
+    const content = usageLine(ctx, pi, turn, snapshot?.items ?? []) + (notice ? " | " + notice : "");
     notice = "";
     return { messages: [...event.messages, {
       role: "custom", customType: "envy-freehand-usage", content, display: false, timestamp: Date.now(),
@@ -417,6 +505,7 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("turn_end", (event, ctx) => {
     refreshStatus(ctx, pi, widgetState);
+    stopWatching(ctx);
     const before = snapshot;
     snapshot = undefined;
     if (!before) return;
@@ -432,8 +521,10 @@ export default function (pi: ExtensionAPI) {
         const throughId = latest.data.throughId;
         const items = conversation(buildSessionProjection(branch, throughId).messages);
         notice = "provider rejected edit, previous context restored";
+        const edited = Array.isArray(latest.data.items) ? latest.data.items : before.baseline;
+        const summary = report(ctx, itemTokens(edited), items, true);
         return { entries: [...event.entries,
-          { type: "custom", customType: transcriptType, data: { throughId, items } },
+          { type: "custom", customType: transcriptType, data: { throughId, items, summary } },
           { type: "context_edit", targetId: event.messageEntryId, replacement: null },
         ] };
       }
@@ -445,19 +536,23 @@ export default function (pi: ExtensionAPI) {
       const raw = readFileSync(file, "utf8");
       if (raw === before.raw) return;
       const items = parseTranscript(raw, before.items, ctx);
-      if (items.length === before.items.length && items.every((item, i) => item === before.items[i])) return;
-      notice = "edited " + before.items.length + " -> " + items.length + " items";
+      if (!items) return;
+      const summary = report(ctx, itemTokens(before.baseline), items);
+      notice = "edited " + before.items.length + " -> " + items.length + " items (~"
+        + formatTokens(summary.before) + " -> " + formatTokens(summary.after) + " tokens)";
       return { entries: [...event.entries, {
-        type: "custom", customType: transcriptType, data: { throughId: before.throughId, items },
+        type: "custom", customType: transcriptType, data: { throughId: before.throughId, items, summary },
       }] };
     } catch (error) {
       const reason = error instanceof Error && !("code" in error) ? error.message : "file unavailable";
       notice = "edit ignored: " + reason;
-      writeSnapshot(file, before.raw);
+      if (ctx.hasUI) ctx.ui.notify("FreeHand · Edit rejected · " + reason, "warning");
+      try { writeSnapshot(file, before.raw); } catch { /* The next request retries from the active branch. */ }
     }
   });
 
-  pi.on("session_shutdown", () => {
+  pi.on("session_shutdown", (_event, ctx) => {
+    if (watcher || editing) stopWatching(ctx);
     snapshot = undefined;
     notice = "";
     if (directory) rmSync(directory, { recursive: true, force: true });

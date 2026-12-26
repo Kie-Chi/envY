@@ -309,6 +309,7 @@ test("a shell script edits a large transcript without returning it to the model"
   const result = requests[1].find(message => message.role === "toolResult");
   assert.match(JSON.stringify(result.content), /finished work/);
   assert.doesNotMatch(JSON.stringify(requests[1]), /Long material/);
+  assert.match(JSON.stringify(requests[1]), /edited 1 -> 1 items \(~32k -> 3 tokens\)/);
 });
 
 test("invalid JSON and unpaired calls retain the previous context with one notice", async t => {
@@ -348,6 +349,10 @@ test("provider input rejection restores the prefix without losing the editing tu
   assert.ok(!requests[2].some(m => m.content === "bad edit" || m.stopReason === "error"));
   assert.ok(requests[2].some(m => m.toolCallId === "edit-call"));
   assert.match(JSON.stringify(requests[2]), /previous context restored/);
+  const restored = session.sessionManager.getBranch().findLast(entry => entry.customType === "envy-freehand-transcript-v1");
+  assert.equal(restored.data.summary.restored, true);
+  assert.match(extension.entryRenderers.get(restored.customType)(restored, {}, { fg: (_, text) => text })
+    .render(120).join("").trim(), /^FreeHand · Restored · [\d.km]+ → [\d.km]+$/);
 });
 
 test("successive edits see current messages and stay on their own branch", async t => {
@@ -414,7 +419,86 @@ test("Pi compacts at its native threshold and continues the tool loop", { timeou
   assert.ok(ends[0].result);
   assert.equal(requests.length, 3);
   assert.match(requests[2], /Offline compaction summary/);
-  assert.match(requests[2], /\[FreeHand\].*context \?\/200k .*free \?/);
+  assert.match(requests[2], /\[FreeHand\].*context \?\/200k .*until auto-compact \?/);
+});
+
+test("live RPC status and the native renderer describe a same-size edit without leaking content", async t => {
+  const events = [];
+  const sessionManager = host.SessionManager.inMemory(cwd);
+  sessionManager.appendMessage({ role: "user", content: "private input ".repeat(500), timestamp: Date.now() });
+  const ctx = { ...context, sessionManager, ui: {
+    ...context.ui,
+    setStatus: (key, text) => { if (key === "envy-freehand-edit") events.push({ key, text }); },
+    notify: (text, level) => events.push({ text, level }),
+  } };
+  t.after(() => hook("session_shutdown")({}, ctx));
+  const options = { sections: {} };
+  await hook("before_agent_start")({ systemPromptOptions: options }, ctx);
+  const file = transcriptPath(options.sections.freehand);
+  const start = () => hook("context_with_system")({ messages: [] }, ctx);
+  const finish = () => hook("turn_end")({ outcome: "completed", entries: [] }, ctx);
+  await start();
+  readItems(file);
+  assert.equal(await finish(), undefined);
+  assert.deepEqual(events, []);
+  await start();
+  fs.appendFileSync(file, " ");
+  assert.equal(await finish(), undefined);
+  assert.ok(!events.some(event => event.level));
+  events.length = 0;
+  await start();
+  fs.writeFileSync(file + ".new", JSON.stringify({ items: [{ role: "user", content: "private summary" }] }));
+  fs.renameSync(file + ".new", file);
+  for (let i = 0; i < 100 && !events.length; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.deepEqual(events, [{ key: "envy-freehand-edit", text: "FreeHand · Editing context…" }]);
+  const { entries: [entry] } = await finish();
+  assert.equal(events.length, 3);
+  assert.deepEqual(events[1], { key: "envy-freehand-edit", text: undefined });
+  assert.equal(events[2].level, "info");
+  assert.match(events[2].text, /^FreeHand · [\d.km]+ → [\d.km]+$/);
+  assert.doesNotMatch(JSON.stringify(events), /private|transcript\.json/);
+  const renderer = extension.entryRenderers.get(entry.customType);
+  const component = renderer(entry, {}, { fg: (_, text) => text });
+  assert.equal(component.render(120).join("").trim(), events[2].text);
+  const sample = { data: { summary: { before: 220000, after: 13420 } } };
+  assert.equal(renderer(sample, {}, { fg: (_, text) => text }).render(120).join("").trim(), "FreeHand · 220k → 13k");
+  assert.equal(renderer({ data: {} }, {}, {}), undefined);
+  await start();
+  fs.writeFileSync(file, "{private invalid");
+  assert.equal(await finish(), undefined);
+  assert.deepEqual(events.at(-1), { level: "warning", text: "FreeHand · Edit rejected · invalid JSON" });
+  assert.match(readItems(file)[0].content, /private input/);
+});
+
+test("legacy missing results do not block edits or weaken new tool pairing checks", async t => {
+  const sessionManager = host.SessionManager.inMemory(cwd);
+  const call = id => ({ type: "toolCall", id, name: "bash", arguments: { command: "true" } });
+  sessionManager.appendMessage({ role: "assistant", content: [call("old")], timestamp: Date.now() });
+  sessionManager.appendMessage({ role: "assistant", content: [{ type: "text", text: "keep" }, call("missing"), call("valid")], timestamp: Date.now() });
+  sessionManager.appendMessage({ role: "toolResult", toolCallId: "valid", toolName: "bash", isError: false,
+    content: [{ type: "text", text: "out" }], timestamp: Date.now() });
+  sessionManager.appendMessage({ role: "user", content: "new request", timestamp: Date.now() });
+  const warnings = [];
+  const ctx = { ...context, mode: "tui", sessionManager, ui: { ...context.ui, notify: text => warnings.push(text) } };
+  t.after(() => hook("session_shutdown")({}, ctx));
+  const options = { sections: {} };
+  await hook("before_agent_start")({ systemPromptOptions: options }, ctx);
+  const file = transcriptPath(options.sections.freehand);
+  for (const valid of [true, false]) {
+    await hook("context_with_system")({ messages: [] }, ctx);
+    const items = readItems(file);
+    assert.equal(items.length, 3);
+    assert.deepEqual(items[0].content, [{ type: "text", text: "keep" }, call("valid")]);
+    if (valid) items[2].content = "revised";
+    else items.splice(1, 1);
+    fs.writeFileSync(file, JSON.stringify({ items }));
+    const result = await hook("turn_end")({ outcome: "completed", entries: [] }, ctx);
+    if (valid) assert.equal(result.entries[0].data.items[2].content, "revised");
+    else assert.equal(result, undefined);
+  }
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /missing tool result/);
+  assert.deepEqual(sessionManager.getBranch()[0].message.content, [call("old")]);
 });
 
 test("legacy session entries remain readable after resume", async () => {
@@ -440,6 +524,35 @@ test("legacy session entries remain readable after resume", async () => {
   assert.match(fs.readFileSync(file, "utf8"), /Legacy session request/);
   await hook("session_shutdown")({}, legacyContext);
   assert.equal(fs.existsSync(path.dirname(file)), false);
+});
+
+test("model feedback follows Pi's compaction budget and reports only aggregate tool usage", async t => {
+  const sessionManager = host.SessionManager.inMemory(cwd);
+  sessionManager.appendMessage({ role: "toolResult", toolCallId: "read", toolName: "read", isError: false,
+    content: [{ type: "text", text: "private ".repeat(1000) }], timestamp: Date.now() });
+  const ctx = { ...context, hasUI: false, sessionManager,
+    model: { provider: "test", id: "large", contextWindow: 272000 },
+    getContextUsage: () => ({ tokens: 242000, contextWindow: 272000 }),
+  };
+  const original = loaded.runtime.getSettings;
+  t.after(async () => {
+    loaded.runtime.getSettings = original;
+    await hook("session_shutdown")({}, ctx);
+  });
+  const feedback = async compaction => {
+    loaded.runtime.getSettings = () => ({ compaction });
+    const result = await hook("context_with_system")({ messages: [] }, ctx);
+    return result.messages.at(-1).content;
+  };
+  const ordinary = { reserveTokens: 27200 };
+  const line = await feedback(ordinary);
+  assert.match(line, /until auto-compact 2\.8k \| tool results ~2\.0k/);
+  assert.doesNotMatch(line, /private|free 30k/);
+  const modelOverrides = { "test/large": { reserveTokens: 25000 } };
+  assert.match(await feedback({ ...ordinary, modelOverrides }), /until auto-compact 5\.0k/);
+  assert.match(await feedback({ reserveTokens: 32000 }), /until auto-compact 0 /);
+  assert.match(await feedback(undefined), /until auto-compact 14k/);
+  assert.match(await feedback({ ...ordinary, enabled: false }), /free 30k/);
 });
 
 test("FreeHand reports Pi's compaction settings without intercepting compaction", async () => {

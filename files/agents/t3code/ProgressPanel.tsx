@@ -24,17 +24,20 @@ import {
   type ProgressTransfer,
   type RunId,
   type ScopedThreadRef,
+  type ThreadId,
 } from "@t3tools/contracts";
 import { toServerClock } from "@t3tools/client-runtime/clock";
 import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import {
   catchUpPage,
+  needsInput,
   catchUpSummary,
   duration,
   elapsed,
   report,
   reportRuns,
   receiveTransfer,
+  appendHandoff,
   createDraftSync,
   type DraftSource,
   type DraftStatus,
@@ -58,7 +61,7 @@ import type { ChangeProps, Status } from "./ProgressTypes";
 import { useServerConfigs } from "./state/entities";
 import { serverEnvironment } from "./state/server";
 import { useEnvironmentScope } from "./state/session";
-import { turnItemDetailRevision } from "@t3tools/client-runtime/work-log/item-detail";
+import { turnItemOutputText, turnItemDetailRevision } from "@t3tools/client-runtime/work-log/item-detail";
 import { orchestrationEnvironment } from "./state/orchestration";
 import { useEnvironmentQuery } from "./state/query";
 import { RegistryContext } from "@effect/atom-react";
@@ -74,6 +77,7 @@ import {
   Output,
   Metric,
   ChangeRow,
+  CommandDetail,
   Options,
   Toggle,
   Shelf,
@@ -99,6 +103,7 @@ function useAccess(environmentId: EnvironmentId | null) {
     settings: supported && write,
     shared: config?.environment.capabilities.sharedDrafts === true,
     attachments: config?.environment.capabilities.draftAttachments === true,
+    handoffFiles: config?.environment.capabilities.handoffAttachments === true,
     auto:
       config?.environment.capabilities.sharedDrafts === true &&
       config.settings.autoSyncDraft === true,
@@ -140,6 +145,7 @@ type ProgressProps = {
 };
 
 type DraftContextValue = {
+  editor: DraftSource;
   status: DraftStatus;
   resolve: (choice: DraftChoice) => void;
 };
@@ -215,12 +221,14 @@ export function DraftSyncProvider(props: {
     if (snapshot && (includeAttachments || !snapshot.attachments?.length)) controller.current?.receive(snapshot);
   }, [snapshot, live, environmentId, threadId, includeAttachments]);
   const unavailable = stream.error || (stream.isSuccess && !snapshot);
-  const value: DraftContextValue | null = enabled
-    ? {
-        status: !props.connected || unavailable ? { state: "offline" } : status,
-        resolve: (choice) => controller.current?.resolve(choice, status),
-      }
-    : null;
+  const value: DraftContextValue = {
+    editor: {
+      ...source,
+      read: () => current.current.paused ? null : current.current.source.read(),
+    },
+    status: !props.connected || unavailable ? { state: "offline" } : status,
+    resolve: (choice) => controller.current?.resolve(choice, status),
+  };
   return <SharedComposer value={value}>{props.children}</SharedComposer>;
 }
 
@@ -230,7 +238,7 @@ function Handoff(props: ProgressProps & { viewing: boolean }) {
   const { environmentId, id: threadId } = thread;
   const exchange = useAtomCommand(serverEnvironment.progressExchange, { reportFailure: false });
   const [inbox, setInbox] = useState<ProgressResponse | null>(null);
-  const { shared, auto } = useAccess(environmentId);
+  const { shared, auto, handoffFiles } = useAccess(environmentId);
   const sync = useContext(SharedComposer);
   const status = sync?.status;
   const conflict = auto && status?.state === "conflict" && props.connected ? status : null;
@@ -242,6 +250,9 @@ function Handoff(props: ProgressProps & { viewing: boolean }) {
   const queue = useRef(Promise.resolve());
   const [expanded, setExpanded] = useState(false);
   const [opening, setOpening] = useState(false);
+  const download = useRef<AbortController | null>(null);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- discard staged bytes when the receiving thread is no longer active
+  useLayoutEffect(() => () => download.current?.abort(), [environmentId, threadId, props.connected, props.viewing, auto]);
   const latest = useRef<(typeof props & { auto: boolean }) | null>(null);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- queued exchanges must read the latest composer and view, and stop at unmount
   useLayoutEffect(() => {
@@ -253,7 +264,7 @@ function Handoff(props: ProgressProps & { viewing: boolean }) {
   const request = (action: ProgressRequest["action"]) => {
     const run = async () => {
       if (!latest.current?.connected || !latest.current.viewing) return null;
-      const result = await exchange({ environmentId, input: { threadId, device, action } });
+      const result = await exchange({ environmentId, input: { threadId, device, action, ...(handoffFiles ? {includeAttachments: true} : {}) } });
       if (!latest.current?.connected || !latest.current.viewing) return null;
       if (result._tag === "Failure" || !result.value.accepted) {
         setInbox(null);
@@ -290,11 +301,17 @@ function Handoff(props: ProgressProps & { viewing: boolean }) {
     return () => clearInterval(interval);
   }, [props.viewing, props.connected]);
   const send = async (transfer: ProgressTransfer) => {
-    if (await request({ _tag: "send", transfer, automatic: false })) setNote(gt`Sent`);
+    if (await request({ _tag: "send", transfer, automatic: false })) {
+      setNote(transfer._tag === "draft" && transfer.attachments?.length ? gt`Sent · Requires updated app` : gt`Sent`);
+    }
   };
   const sendDraft = () => {
-    const text = thread.hasPendingApprovals || thread.hasPendingUserInput ? null : getDraft();
-    if (!text?.trim()) {
+    const local = sync?.editor.read();
+    if (local === null) return setNote(gt`Check uploads or pending requests`);
+    const text = thread.hasPendingApprovals || thread.hasPendingUserInput ? null : (local?.text ?? getDraft());
+    const files = local?.attachments;
+    if (files?.length && !handoffFiles) return setNote(gt`Update server for attachments`);
+    if (text == null || (!text.trim() && !files?.length)) {
       setNote(gt`No editable draft`);
       return;
     }
@@ -302,7 +319,7 @@ function Handoff(props: ProgressProps & { viewing: boolean }) {
       setNote(gt`Draft exceeds 32,768 characters`);
       return;
     }
-    void send({ _tag: "draft", text });
+    void send({ _tag: "draft", text, ...(files?.length ? { attachments: files } : {}) });
   };
   const shown = props.connected && props.viewing ? inbox : null;
   const remote = shown?.messageId;
@@ -444,6 +461,26 @@ function Handoff(props: ProgressProps & { viewing: boolean }) {
             !current.thread.hasPendingApprovals
               ? current.getDraft()
               : null;
+          if (incoming?._tag === "draft" && incoming.attachments?.length) {
+            if (local === null || !sync || !handoffFiles) return setNote(gt`Draft unavailable`);
+            const controller = new AbortController();
+            download.current = controller;
+            setOpening(true);
+            const status = await appendHandoff(sync.editor, incoming, controller);
+            download.current = null;
+            if (!latest.current) return;
+            setOpening(false);
+            const messages = {
+              busy: gt`Draft changed. Retry`,
+              duplicate: gt`Already in the composer`,
+              tooLong: gt`Combined draft exceeds 32,768 characters`,
+              invalid: gt`Check attachment limits`,
+              expired: gt`Attachment unavailable`,
+              added: gt`Added to composer`,
+            };
+            setNote(messages[status]);
+            return;
+          }
           const result = receiveTransfer(local, incoming);
           if (result.error !== undefined) {
             const errors = {
@@ -497,15 +534,18 @@ function Handoff(props: ProgressProps & { viewing: boolean }) {
               >
                 {transfer._tag === "location" ? gt`Open` : gt`Append to composer`}
               </Action>
-              <Action iconOnly icon="dismiss" onPress={dismiss}>
+              <Action iconOnly icon="dismiss" disabled={opening} onPress={dismiss}>
                 {gt`Dismiss`}
               </Action>
             </Line>
-            <Output>
+            {(transfer._tag === "location" || transfer.text) && <Output>
               {transfer._tag === "location"
                 ? transfer.location.path
-                : transfer.text.slice(0, 280) + (transfer.text.length > 280 ? "…" : "")}
-            </Output>
+                : replaceComposerContextReferences(transfer.text, ({ label }) => label).slice(0, 280) + (transfer.text.length > 280 ? "…" : "")}
+            </Output>}
+            {transfer._tag === "draft" && transfer.attachments?.map((file) => (
+              <Metric key={file.id} icon={file.type === "image" ? "image" : "file"} label={file.name} />
+            ))}
           </Block>
         );
       })}
@@ -515,14 +555,18 @@ function Handoff(props: ProgressProps & { viewing: boolean }) {
 
 function Preferences({
   environmentId,
+  threadId,
   preferences,
 }: {
   environmentId: EnvironmentId;
+  threadId: ThreadId;
   preferences: ProgressPreferences;
 }) {
   const gt = useGT();
-  const mobileCompletion =
-    useServerConfigs().get(environmentId)?.environment.capabilities.mobileCompletion;
+  const capabilities = useServerConfigs().get(environmentId)?.environment.capabilities;
+  const mobileCompletion = capabilities?.mobileCompletion;
+  const limited = preferences.attentionOnlyThreads ?? [];
+  const attentionOnly = limited.includes(threadId);
   const save = useAtomCommand(serverEnvironment.updateSettings, { reportFailure: false });
   const [open, setOpen] = useState(false);
   const change = async (patch: Partial<ProgressPreferences>) => {
@@ -539,6 +583,14 @@ function Preferences({
       </Action>
       {open && (
         <>
+          {capabilities?.threadAlerts && (
+            <Toggle
+              icon="alerts"
+              selected={attentionOnly}
+              onPress={() => void change({ attentionOnlyThreads: attentionOnly
+                ? limited.filter((id) => id !== threadId) : [...limited, threadId] })}
+            >{gt`This chat · Needs attention only`}</Toggle>
+          )}
           <Options
             label={gt`No output`}
             values={[0, 2, 5, 10, 15, 30] as const}
@@ -616,9 +668,9 @@ function CommandLog({
   const fetched = detail.data?.item;
   const output = command.outputOmitted
     ? fetched?.type === "command_execution"
-      ? fetched.output
+      ? turnItemOutputText(fetched)
       : null
-    : command.output;
+    : turnItemOutputText(command);
   const status =
     command.exitCode != null
       ? command.exitCode === 0
@@ -640,18 +692,16 @@ function CommandLog({
         expanded={open}
         onPress={() => toggle(!open)}
       >
-        {open ? command.input : command.input.slice(0, 180)}
+        {command.input.slice(0, 180)}
       </Action>
       {open && (
-        <Output>
-          {detail.isPending
+        <CommandDetail
+          command={command.input}
+          text={output ?? ""}
+          fallback={command.outputOmitted && detail.isPending
             ? gt`Loading output…`
-            : detail.error
-              ? gt`Could not load output`
-              : output
-                ? (output.length > 4000 ? "…\n" : "") + output.slice(-4000)
-                : gt`No output available`}
-        </Output>
+            : detail.error ? gt`Could not load output` : gt`No output available`}
+        />
       )}
     </Block>
   );
@@ -1019,7 +1069,7 @@ function Report(
         </Block>
       )}
       {props.settings && (
-        <Preferences preferences={preferences} environmentId={thread.environmentId} />
+        <Preferences preferences={preferences} threadId={thread.id} environmentId={thread.environmentId} />
       )}
     </Menu>
   );
@@ -1057,15 +1107,30 @@ function previewKey(row: EnvironmentThreadShell) {
 export function useCatchUp(threads: readonly EnvironmentThreadShell[]) {
   const [expanded, setExpanded] = useState(false);
   const [limit, setLimit] = useState(5);
-  const page = catchUpPage(threads, limit);
-  const rows = expanded ? page.groups.flatMap((group) => group.rows) : [];
-  const keys = new Set(rows.map(previewKey));
+  // Freeze positions while the shelf is open. Keep fresh shells and append new arrivals.
+  const [order, setOrder] = useState<readonly string[]>([]);
+  const page = catchUpPage(threads, limit, new Map(order.map((key, index) => [key, index])));
+  const eligible = expanded ? page.groups.flatMap((group) => group.rows) : [];
+  const pending = new Map(eligible.map((row) => [previewKey(row), row]));
+  const rows: EnvironmentThreadShell[] = [];
+  for (const key of order) {
+    const row = pending.get(key);
+    if (row) rows.push(row);
+    pending.delete(key);
+  }
+  rows.push(...pending.values());
+  const next = rows.map(previewKey);
+  if (next.length !== order.length || next.some((key, i) => key !== order[i])) setOrder(next);
+  const keys = new Set(next);
   return {
     ...page,
     rows,
     keys,
     expanded,
-    onToggle: () => setExpanded(!expanded),
+    onToggle: () => {
+      if (expanded) setLimit(5);
+      setExpanded(!expanded);
+    },
     showMore: () => setLimit(limit + 5),
   };
 }
@@ -1079,11 +1144,14 @@ function Preview({
   open: () => void;
   onRead: (() => void) | undefined;
 }) {
+  const gt = useGT();
+  const waiting = needsInput(thread);
   const configs = useServerConfigs();
   const get = useAtomCommand(serverEnvironment.progressPreview, { reportFailure: false });
   const [answer, setAnswer] = useState<{ text: string; messageId: MessageId | null } | null>(null);
   const enabled =
     thread.connectionPhase === "connected" &&
+    (!waiting || thread.hasPendingUserInput) &&
     configs.get(thread.environmentId)?.environment.capabilities.progressExchange === true;
   const { environmentId, id: threadId } = thread;
   const runId = thread.latestRun?.runId ?? null;
@@ -1104,13 +1172,17 @@ function Preview({
     return () => controller.abort();
   }, [enabled, environmentId, threadId, runId]);
   const view = () => {
-    const messageId = answer?.messageId ?? thread.latestRun?.assistantMessageId;
+    const messageId = waiting ? null : answer?.messageId ?? thread.latestRun?.assistantMessageId;
     if (messageId) jump({ environmentId, threadId }, messageId);
     open();
   };
-  const text = answer && catchUpSummary(answer.text);
+  const fallback = thread.hasPendingApprovals || thread.pendingSubagentRequest === "approval"
+    ? gt`Approval required`
+    : thread.hasActionableProposedPlan ? gt`Review plan` : gt`Needs input`;
+  const text = (answer && (!waiting || !answer.messageId) && catchUpSummary(answer.text)) ||
+    (waiting ? fallback : undefined);
   return text || onRead ? (
-    <Result title={threadLabel(thread)} text={text || undefined} onPress={view} onRead={onRead} />
+    <Result title={threadLabel(thread)} text={text || undefined} waiting={waiting} onPress={view} onRead={onRead} />
   ) : null;
 }
 
@@ -1165,9 +1237,9 @@ export function CatchUp({
       {rows.map((row) =>
         renderRow(
           row,
-          (row.latestRun ?? row.nativeProgress)?.completedAt ? (
+          needsInput(row) || (row.latestRun ?? row.nativeProgress)?.completedAt ? (
             <Preview
-              key={row.latestRun?.runId ?? row.nativeProgress?.completedAt ?? row.id}
+              key={needsInput(row) ? "pending/" + (row.pendingUserInputAt ?? row.id) : row.latestRun?.runId ?? row.nativeProgress?.completedAt ?? row.id}
               thread={row}
               open={() => open(row)}
               onRead={!busy && resultVisit(row) ? () => void mark([row]) : undefined}

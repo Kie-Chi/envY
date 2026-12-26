@@ -5,73 +5,307 @@ diff --git a/apps/mobile/src/lib/markdownDocument.ts b/apps/mobile/src/lib/markd
  import { unified, type Processor } from "unified";
  import remarkParse from "remark-parse";
  import remarkGfm from "remark-gfm";
-+import { markdownMathRanges } from "@t3tools/shared/markdownMath";
++import { markdownMathRanges, parseMarkdownWithMath } from "@t3tools/shared/markdownMath";
  import { remarkKeepWindowsProsePaths } from "@t3tools/shared/markdownWindowsPaths";
  import {
    isBareLink,
-@@ -647,6 +648,24 @@
+@@ -278,7 +279,7 @@
+   return "";
+ }
+
+-export function markdownWithHtml(markdown: string): string {
++export function markdownWithHtml(markdown: string, math = false): string {
+   if (!/<(?:!--|\/?[a-z])/i.test(markdown)) return markdown;
+   const [, source] = splitLeadingBom(markdown);
+   const edits: Array<{ start: number; end: number; content: string }> = [];
+@@ -322,7 +323,10 @@
+       edits.push({ start, end, content });
+     }
+   };
+-  visit(parser.parse(markdown), false, false);
++  // A comparison such as x<y>z is TeX, even though <y> alone is an HTML tag.
++  const root =
++    math && /\\[[(]|\$/.test(markdown) ? parseMarkdownWithMath(markdown) : parser.parse(markdown);
++  visit(root, false, false);
    return applyMarkdownEdits(markdown, edits);
  }
 
-+// MD4C decides Setext headings, lists and quotes before it scans inline TeX.
-+// Four spaces continue the existing paragraph without starting a Markdown block.
+@@ -593,8 +597,8 @@
+ }
+
+ // HTML wrappers can expose Markdown that wasn't in the first AST, so normalize them first.
+-function normalizedMarkdown(markdown: string): string {
+-  return markdownWithWindowsPathDestinations(markdownWithHtml(markdown));
++function normalizedMarkdown(markdown: string, math = false): string {
++  return markdownWithWindowsPathDestinations(markdownWithHtml(markdown, math));
+ }
+
+ const autolinkParser = unified()
+@@ -647,16 +651,86 @@
+   return applyMarkdownEdits(markdown, edits);
+ }
+
+-export function markdownForNativeParsing(markdown: string): string {
+-  return markdownWithImageParagraphs(markdownWithNativeAutolinks(normalizedMarkdown(markdown)));
++// MD4C builds headings, lists and paragraphs before scanning TeX. Fold physical lines
++// as its inline parser does, retaining TeX row breaks (\\) and spaces inside commands.
++export function nativeDisplayMath(tex: string, open = "$$"): string {
++  const close = open === "$$" ? "$$" : "\\]";
++  const body = tex
++    .split(/[\r\n]+/)
++    .map((line) => line.trim())
++    .filter(Boolean)
++    .join(" ");
++  return open + " " + body + " " + close;
++}
++
++// Give the shared block parser a line break after an opener with attached TeX
++// or a closer with trailing prose. Only edit the ranges it confirms as math.
++function displayMathInput(source: string) {
++  const insertions: Array<{ at: number; length: number }> = [];
++  let extra = 0;
++  const input = source.replace(
++    /^([ \t>]*(?:(?:[-+*]|\d{1,9}[.)])[ \t]+)?)(?:\\\[(?![^\r\n]*\\\])(?=[ \t]*\S)|\$\$(?=[ \t]+\S|[（(]))|\\\](?=[ \t]*\S)|\$\$(?=[ \t]+\S|[.,;:!?，。；：！？、（(])/gm,
++    (match: string, prefix: string | undefined, index: number) => {
++      if (isEscaped(source, index)) return match;
++      // Keep the continuation inside its list item or blockquote.
++      const added = "\n" + (prefix?.replace(/[^>\s]/g, " ") ?? "");
++      insertions.push({ at: index + match.length + extra, length: added.length });
++      extra += added.length;
++      return match + added;
++    },
++  );
++  return { input, insertions };
++}
++
 +export function markdownWithNativeDisplayMath(markdown: string): string {
-+  if (!markdown.includes("$$") || !/^[ \t]*(?:[=>*+#-]|1[.)])/m.test(markdown)) return markdown;
++  if (!/[\r\n]/.test(markdown) || (!markdown.includes("$$") && !markdown.includes("\\["))) {
++    return markdown;
++  }
 +  const [, source] = splitLeadingBom(markdown);
++  const { input, insertions } = displayMathInput(source);
 +  const edits: MarkdownEdit[] = [];
-+  for (const range of markdownMathRanges(source)) {
-+    if (!range.display || !/^\$\$[ \t]*[\r\n]/.test(range.source) ||
-+        !/[\r\n] {0,3}\$\$[ \t]*$/.test(range.source)) continue;
-+    const content = range.source.replace(
-+      /^ {0,3}(?==+[ \t]*$|>|[-+*](?:[ \t]|$)|-{2,}[ \t]*$|#{1,6}[ \t]|1[.)][ \t])/gm,
-+      "    ",
-+    );
-+    if (content !== range.source) edits.push({ start: range.start, end: range.end, content });
++  let next = 0;
++  let added = 0;
++  // Ranges are disjoint and visited in document order. Leave punctuation outside the edit.
++  const sourceOffset = (offset: number) => {
++    while (next < insertions.length && insertions[next]!.at < offset) {
++      added += insertions[next++]!.length;
++    }
++    return offset - added;
++  };
++  for (const range of markdownMathRanges(input)) {
++    if (!range.display || range.inTable || !/[\r\n]/.test(range.source)) continue;
++    const open = range.source.slice(0, 2);
++    if (open !== "$$" && open !== "\\[") continue;
++    const endFence = range.source.trimEnd();
++    if (!endFence.endsWith(open === "$$" ? "$$" : "\\]")) continue;
++    const start = sourceOffset(range.start);
++    const end = sourceOffset(range.start + endFence.length);
++    const original = source.slice(start, end);
++    if (!/[\r\n]/.test(original) || !range.tex.trim() || /[\r\n] {4,}$/.test(range.tex)) continue;
++    // Broken or streaming input can pair an escaped closer or a later display
++    // with a dangling opener. Never collapse intervening Markdown into TeX.
++    if (isEscaped(source, end - 2) || /(?:^|[\r\n])[ \t]*\\\[/m.test(range.tex)) continue;
++    edits.push({ start, end, content: nativeDisplayMath(range.tex, open) });
 +  }
 +  return applyMarkdownEdits(markdown, edits);
 +}
 +
- export function markdownForNativeParsing(markdown: string): string {
-   return markdownWithImageParagraphs(markdownWithNativeAutolinks(normalizedMarkdown(markdown)));
++export function markdownForNativeParsing(markdown: string, math = false): string {
++  const source = math ? markdownWithNativeDisplayMath(markdown) : markdown;
++  return markdownWithImageParagraphs(markdownWithNativeAutolinks(normalizedMarkdown(source, math)));
  }
+
+ export function parseMarkdownDocument(markdown: string): Root {
+   return parser.parse(normalizedMarkdown(markdown));
+ }
+
+-export function markdownForNativeRendering(markdown: string, fileLink: RegExp): string {
+-  return transformNativeMarkdown(markdownForNativeParsing(markdown), fileLink, true);
++export function markdownForNativeRendering(
++  markdown: string,
++  fileLink: RegExp,
++  math = false,
++): string {
++  return transformNativeMarkdown(markdownForNativeParsing(markdown, math), fileLink, true);
+ }
+
+ /** Native media slots only cover standalone images; nested file embeds must become links. */
 diff --git a/apps/mobile/src/lib/markdownDocument.test.ts b/apps/mobile/src/lib/markdownDocument.test.ts
 --- a/apps/mobile/src/lib/markdownDocument.test.ts
 +++ b/apps/mobile/src/lib/markdownDocument.test.ts
-@@ -3,12 +3,34 @@
+@@ -3,6 +3,8 @@
  import { ENRICHED_INLINE_FILE_LINK_REGEX } from "./enrichedLinkPresentation";
  import {
    markdownForNativeRendering,
 +  markdownWithNativeDisplayMath,
++  nativeDisplayMath,
    markdownWithFileEmbeds,
    markdownWithTextDirection,
    parseMarkdownDocument,
- } from "./markdownDocument";
- import { parseEnrichedMarkdown } from "./parseEnrichedMarkdown.test-support";
+@@ -16,6 +18,161 @@
+   markdownWithFileEmbeds(markdown, (href) => (href.endsWith(".pdf") ? "report.pdf" : null))
+     .markdown;
 
-+it.each([
-+  "\\mathrm{ASR}\n=\n\\frac{1}{2}",
-+  "\\mathrm{Ratio}\r\n=\r\n\\frac{\\text{分子}}{\\text{分母}}",
-+  "a\n-\nb\n>\\epsilon",
-+  "\\begin{aligned}\na & = b \\\\\nc\n=\nd\n\\end{aligned}",
-+])("protects multiline display math from native block syntax: %s", async (tex) => {
-+  const source = "$$\n" + tex + "\n$$";
-+  const display = markdownWithNativeDisplayMath(render(source));
-+  const tree = await parseEnrichedMarkdown(display, { latexMath: true });
-+  expect(tree.children?.map((node) => node.type)).toEqual(["LatexMathDisplay"]);
-+  expect(display.replace(/\n    /g, "\n")).toBe(source);
-+});
++describe("native display math", () => {
++  const parse = (source: string) =>
++    parseEnrichedMarkdown(
++      markdownWithTextDirection(
++        markdownForNativeRendering(source, ENRICHED_INLINE_FILE_LINK_REGEX, true),
++      ),
++      {
++        latexMath: true,
++        preserveWindowsPaths: true,
++      },
++    );
 +
-+it("preserves headings, fenced and inline code, escaped dollars and unfinished formulas", () => {
-+  const formula = "$$\na\n=\nb\n$$";
-+  for (const source of ["Heading\n=", "~~~txt\n" + formula + "\n~~~", "\u0060" + formula + "\u0060",
-+    "\\" + formula, "$$\na\n=\nb", "    $$\n    a\n    =\n    b\n    $$", "$$\na\n=\nb\n    $$"]) {
++  it.each([
++    "N_{\\mathrm{history}}(a_t)\n=\n1-\\max_{j<t}\\cos(a_t,a_j)",
++    "\\boxed{\nN_{\\mathrm{ref}}(a_t)\n=\n1-\\max_{r\\in\\mathcal{R}_A}\\cos(a_t,r)\n}",
++    "a\n\n=\n \t\nb",
++    "a\n+ b\n- c\n* d\n1. e\n# f\n---\ng",
++    "\\mathrm{ASR}\n=\n\\frac{1}{2}",
++    "\\mathrm{Ratio}\r\n=\r\n\\frac{\\text{分子}}{\\text{分母}}",
++    "a\n-\nb\n>\\epsilon",
++    "\\begin{aligned}\na & = b \\\\\nc\n=\nd\n\\end{aligned}",
++  ])("keeps one display node with all TeX tokens for %s", async (tex) => {
++    for (const [open, close] of [
++      ["$$", "$$"],
++      ["\\[", "\\]"],
++    ]) {
++      const source = [open, tex, close].join("\n");
++      const tree = await parse(source);
++      expect(tree.children?.map((node) => node.type)).toEqual(["LatexMathDisplay"]);
++      const content = tree.children?.[0]?.children?.[0]?.content;
++      expect(content?.trim().replace(/\s+/g, " ")).toBe(tex.replace(/\s+/g, " "));
++      const display = markdownWithNativeDisplayMath(source);
++      expect(markdownWithNativeDisplayMath(display)).toBe(display);
++    }
++  });
++
++  it.each([
++    ["> $$\n> x\n> =\n> y\n> $$", "Blockquote"],
++    ["> $$ x\n> =\n> y $$", "Blockquote"],
++    ["- $$ x\n  =\n  y $$", "UnorderedList"],
++    ["- \\[\n  x\n  =\n  y\n  \\]", "UnorderedList"],
++    ["1. $$\n   x\n\n   =\n   y\n   $$", "OrderedList"],
++    ["> - \\[\n>   x\n>   =\n>   y\n>   \\]", "Blockquote"],
++  ])("retains the surrounding container in %j", async (source, type) => {
++    const tree = await parse(source);
++    expect(tree.children?.map((node) => node.type)).toEqual([type]);
++    let node = tree.children?.[0];
++    while (node?.children?.length === 1 && node.type !== "LatexMathDisplay")
++      node = node.children[0];
++    expect(node?.type).toBe("LatexMathDisplay");
++    expect(node?.children?.[0]?.content?.trim()).toBe("x = y");
++  });
++
++  it("keeps punctuation, links and headings between displays", async () => {
++    const source =
++      "\\[x\n=\ny\\]。\n\nTitle\n=\n\n$$\na\n=\nb\n$$，详见 [link](https://example.org)\n\n\\[\nc\n=\nd\n\\]";
++    const tree = await parse(source);
++    expect(tree.children?.map((node) => node.type)).toEqual([
++      "LatexMathDisplay",
++      "Paragraph",
++      "Heading",
++      "LatexMathDisplay",
++      "Paragraph",
++      "LatexMathDisplay",
++    ]);
++    expect(tree.children?.[1]?.children?.[0]?.content).toBe("。");
++    expect(tree.children?.[4]?.children?.[0]?.content).toBe("，详见 ");
++    expect(tree.children?.[4]?.children?.[1]?.type).toBe("Link");
++    expect(markdownWithNativeDisplayMath(BOM + source)).toBe(
++      BOM + markdownWithNativeDisplayMath(source),
++    );
++  });
++
++  it("keeps trailing prose and equation numbers out of neighboring formulas", async () => {
++    const source = "\\[\nx\n=\ny\n\\] and text\n\nTitle\n=\n\n$$\na\n=\nb\n$$ (2)";
++    expect(markdownWithNativeDisplayMath(source)).toBe(
++      "\\[ x = y \\] and text\n\nTitle\n=\n\n$$ a = b $$ (2)",
++    );
++    const tree = await parse(source);
++    expect(tree.children?.map((node) => node.type)).toEqual([
++      "LatexMathDisplay",
++      "Paragraph",
++      "Heading",
++      "LatexMathDisplay",
++      "Paragraph",
++    ]);
++  });
++
++  it("does not join a dangling opener to a later bracketed display", () => {
++    const source = "\\[\nx\n=\n1\n\nNext paragraph\n\n\\[\ny\n=\n2\n\\]";
 +    expect(markdownWithNativeDisplayMath(source)).toBe(source);
-+  }
++  });
++
++  it("keeps explicit TeX row breaks, spacing and escapes in math code blocks", async () => {
++    const tex = "a \\\\[4pt]\r\n\r\n b\n=\n\\text{two  words} + 5\\%";
++    const display = nativeDisplayMath(tex);
++    const tree = await parseEnrichedMarkdown(display, { latexMath: true });
++    expect(tree.children?.map((node) => node.type)).toEqual(["LatexMathDisplay"]);
++    expect(tree.children?.[0]?.children?.[0]?.content?.trim()).toBe(
++      "a \\\\[4pt] b = \\text{two  words} + 5\\%",
++    );
++  });
++
++  it("keeps comparisons in formulas while processing real HTML outside", async () => {
++    const source = "<b>Value</b>\n\n\\[\nx<y>z\n=\n0\n\\]\n\n$$a<b>c$$";
++    expect(render("<b>Value</b>")).toBe("Value");
++    expect(render("\\[\nx\n=\ny\n\\]")).toBe("\\[\nx\n=\ny\n\\]");
++    const tree = await parse(source);
++    expect(tree.children?.map((node) => node.type)).toEqual([
++      "Paragraph",
++      "LatexMathDisplay",
++      "LatexMathDisplay",
++    ]);
++    expect(tree.children?.[0]?.children?.[0]?.content).toBe("Value");
++    expect(tree.children?.[1]?.children?.[0]?.content?.trim()).toBe("x<y>z = 0");
++    expect(tree.children?.[2]?.children?.[0]?.content?.trim()).toBe("a<b>c");
++  });
++
++  it("waits for the closing delimiter while a reply streams", () => {
++    for (const source of ["$$\na\n=\nb\n$$", "\\[\na\n=\nb\n\\]", "\\[x\n=\ny\\]"]) {
++      for (let i = 0; i < source.length; i++) {
++        expect(markdownWithNativeDisplayMath(source.slice(0, i))).toBe(source.slice(0, i));
++      }
++      expect(markdownWithNativeDisplayMath(source)).not.toBe(source);
++    }
++  });
++
++  it("leaves prose, escapes, inline math, code and over-indented delimiters intact", () => {
++    const formula = "$$\na\n=\nb\n$$";
++    const bracket = "\\[\na\n=\nb\n\\]";
++    for (const source of [
++      "Heading\n=",
++      "\\[1\\] and \\[2, 3\\]。\nTitle\n=",
++      "~~~txt\n\\[x\n=\ny\\]。\n~~~",
++      "Single $$ x $$, then \\[y\\].\nNext line.",
++      "\\[x\n=\ny\\\\]",
++      "[a]\n=\n[b]",
++      "price $5 or $10\n=",
++      "$x$ and \\(y\\)\n=",
++      "[docs](https://example.org/\\[id\\])\n=",
++      "~~~txt\n" + formula + "\n~~~",
++      "~~~math\n" + bracket + "\n~~~",
++      "\u0060" + formula + "\u0060",
++      "\u0060" + bracket + "\u0060",
++      "\\" + formula,
++      "\\" + bracket,
++      "    $$\n    a\n    =\n    b\n    $$",
++      "$$\na\n=\nb\n    $$",
++      "\\[\na\n=\nb\n    \\]",
++    ]) {
++      expect(markdownWithNativeDisplayMath(source)).toBe(source);
++    }
++  });
 +});
 +
- const BOM = "\uFEFF";
- const render = (markdown: string) =>
-   markdownForNativeRendering(markdown, ENRICHED_INLINE_FILE_LINK_REGEX);
+ it.each([
+   ["LF", "\n"],
+   ["CRLF", "\r\n"],
 diff --git a/apps/mobile/src/native/EnrichedMarkdownText.tsx b/apps/mobile/src/native/EnrichedMarkdownText.tsx
 --- a/apps/mobile/src/native/EnrichedMarkdownText.tsx
 +++ b/apps/mobile/src/native/EnrichedMarkdownText.tsx
@@ -79,38 +313,37 @@ diff --git a/apps/mobile/src/native/EnrichedMarkdownText.tsx b/apps/mobile/src/n
  import { decodeComposerContextFragment } from "@t3tools/shared/composerContextClipboard";
  import {
    markdownForNativeRendering,
-+  markdownWithNativeDisplayMath,
++  nativeDisplayMath,
    markdownWithFileEmbeds,
    markdownForNativeParsing,
    markdownWithInlineFileLinks,
-@@ -201,7 +202,7 @@
+@@ -200,8 +201,7 @@
+   if (renderer.kind === "math") {
      return block.isComplete ? (
        <EnrichedMarkdownText
-         // A blank line would end the paragraph, and so the math, early.
+-        // A blank line would end the paragraph, and so the math, early.
 -        markdown={`$$\n${block.code.replace(/\n\s*\n/g, "\n").trim()}\n$$`}
-+        markdown={markdownWithNativeDisplayMath(`$$\n${block.code.replace(/\n\s*\n/g, "\n").trim()}\n$$`)}
++        markdown={nativeDisplayMath(block.code)}
          markdownStyle={markdownStyle}
          md4cFlags={{ latexMath: true }}
          containerStyle={{ flexShrink: 1, minWidth: 0 }}
-@@ -268,16 +269,19 @@
-     [gt],
-   );
-   const { markdown, fileHrefs } = useMemo(() => {
-+    const source = mathRenderingEnabled
-+      ? markdownWithNativeDisplayMath(props.markdown)
-+      : props.markdown;
+@@ -271,13 +271,17 @@
      if (!fileEmbedLabel) {
        return {
          markdown: markdownWithTextDirection(
 -          markdownForNativeRendering(props.markdown, ENRICHED_INLINE_FILE_LINK_REGEX),
-+          markdownForNativeRendering(source, ENRICHED_INLINE_FILE_LINK_REGEX),
++          markdownForNativeRendering(
++            props.markdown,
++            ENRICHED_INLINE_FILE_LINK_REGEX,
++            mathRenderingEnabled,
++          ),
          ),
          fileHrefs: new Set<string>(),
        };
      }
      const content = markdownWithInlineFileLinks(
 -      markdownForNativeParsing(props.markdown),
-+      markdownForNativeParsing(source),
++      markdownForNativeParsing(props.markdown, mathRenderingEnabled),
        ENRICHED_INLINE_FILE_LINK_REGEX,
      );
      const files = markdownWithFileEmbeds(content, fileEmbedLabel);

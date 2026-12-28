@@ -7,7 +7,7 @@ diagnostics=false
 buildNumber=
 buildNumberRequested=false
 allowNativeVersionBump=false
-currentProductionCode=10
+currentProductionCode=11
 releaseNotes=
 upload=false
 while (( $# )); do
@@ -21,7 +21,7 @@ while (( $# )); do
     --publish-apk) upload=true; releaseNotes=${2:?Expected release notes}; shift 2 ;;
     -h|--help)
       echo 'Usage: nix run path:.#t3code-android -- [--variant preview|production] [--output DIR] [--check] [--diagnostics] [--build-number N --allow-native-version-bump] [--publish-apk NOTES]'
-      echo 'Production v10 is the default. Select Preview explicitly with --variant preview.'
+      echo 'Production v11 is the default. Select Preview explicitly with --variant preview.'
       echo '--publish-apk builds, verifies, signs and publishes a new Production build on the NAS.'
       echo '--diagnostics adds local runtime logs and uses a separate native runtime (Production v4).'
       echo '--build-number with --allow-native-version-bump is only for new native Android functionality.'
@@ -113,7 +113,7 @@ if [[ $variant == production && $check == false && $publish == false ]]; then
 fi
 mkdir -p "$cache"
 cache=$(realpath "$cache")
-# Keep the verified OTA baseline for installed Production v10 clients intact.
+# Keep the verified OTA baseline for installed Production v11 clients intact.
 reference="$cache/reference"
 if "$diagnostics"; then
   reference="$reference/diagnostics"
@@ -160,6 +160,11 @@ cp "$mapleFont" apps/mobile/assets/fonts/
 cp .env.example .env
 pnpm install --frozen-lockfile --prefer-offline --ignore-scripts \
   --filter=@t3tools/monorepo --filter=@t3tools/mobile... --filter=@t3tools/scripts...
+# Keep the native sources for installed v10 and earlier OTA clients unchanged.
+if [[ $variant == preview ]] || (( productionCode >= 11 )); then
+  patch -d apps/mobile/node_modules/react-native-screens -p1 --batch --forward \
+    --fuzz=0 --no-backup-if-mismatch < "$sheetLifecyclePatch"
+fi
 # Use the locked Expo CLI's browser verifier without changing installed clients' native fingerprints.
 verifier=apps/mobile/src/features/updates/generated
 mkdir -p "$verifier"

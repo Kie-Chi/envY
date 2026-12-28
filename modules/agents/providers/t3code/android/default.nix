@@ -28,6 +28,7 @@ let
       mapleFont=${pkgs.maple-mono.NF-CN}/share/fonts/truetype/MapleMono-NF-CN-Regular.ttf
       diagnosticsPatch=${../../../../../files/agents/patches/t3code-mobile-diagnostics.patch}
       installerPatch=${../../../../../files/agents/patches/t3code-mobile-apk-installer.patch}
+      sheetLifecyclePatch=${../../../../../files/agents/patches/t3code-android-sheet-lifecycle.patch}
       productionHelper=${./production.py}
       progressUI=${../../../../../files/agents/t3code}
       src=${package.unwrapped.src}

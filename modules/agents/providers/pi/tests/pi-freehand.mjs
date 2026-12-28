@@ -77,6 +77,73 @@ test("RPC reports aggregate usage without disclosing messages", async () => {
 
 });
 
+test("RPC attributes only safe metadata and bounds scaled source rows and snapshots", async t => {
+  const sessionManager = host.SessionManager.inMemory(cwd);
+  const timestamp = Date.now();
+  const image = { type: "image", data: "private-image-data", mimeType: "image/png" };
+  const content = [{ type: "text", text: "private result ".repeat(12) }];
+  sessionManager.appendMessage({ role: "user", content: [...content, image], timestamp });
+  const call = (id, path) => ({ type: "toolCall", name: "read", id, arguments: { path } });
+  const calls = [call("ok", "C:\\private-dir\\example.ts"), call("bad", "/private-dir/.env"),
+    call("query", "https://private-host/filename?x=private"), call("key", "/private-dir/sk-private.key")];
+  sessionManager.appendMessage({ role: "assistant", content: calls, timestamp });
+  for (const { id } of calls) sessionManager.appendMessage({ role: "toolResult", toolName: "read",
+    toolCallId: id, content, timestamp, isError: false });
+  sessionManager.appendMessage({ role: "toolResult", toolName: "codemode", toolCallId: "nested", content,
+    nestedCalls: { complete: true, calls: [call("inner", "/private-dir/nested.ts")] }, timestamp, isError: false });
+  sessionManager.appendMessage({ role: "toolResult", toolName: "sk-private", toolCallId: "redact",
+    content, timestamp, isError: false });
+  const { getActiveTools, getAllTools } = loaded.runtime;
+  loaded.runtime.getActiveTools = () => ["read", "hidden", "bad/name"];
+  loaded.runtime.getAllTools = () => ["read", "hidden", "inactive", "bad/name"].map(name => ({
+    name, description: "private tool description", parameters: { example: "private argument" },
+  }));
+  let tokens = 1000;
+  const ctx = { ...context, sessionManager, getSystemPrompt: () => "private prompt ".repeat(100),
+    getContextUsage: () => ({ tokens, contextWindow: 10000 }) };
+  t.after(async () => {
+    Object.assign(loaded.runtime, { getActiveTools, getAllTools });
+    await hook("session_shutdown")({}, ctx);
+  });
+  await hook("session_start")({}, ctx);
+  const options = { sections: {}, hiddenTools: ["hidden"], selectedTools: ["read"],
+    contextFiles: [{ path: "/private-dir/AGENTS.md", content: "private instruction" }],
+    skills: [{ name: "example", description: "private skill", filePath: "/private-dir/example/SKILL.md" },
+      { name: "hidden", disableModelInvocation: true }],
+  };
+  await hook("before_agent_start")({ systemPromptOptions: options }, ctx);
+  await hook("agent_start")({}, ctx);
+  const current = () => JSON.parse(rpcWidgets.at(-1).lines[0]);
+  const usage = current();
+  const { sources } = usage;
+  assert.equal(usage.toolCount, 2);
+  assert.ok(sources.some(s => s.kind === "tools" && s.label === "read"));
+  assert.ok(sources.some(s => s.kind === "system" && s.file === "AGENTS.md"));
+  assert.ok(sources.some(s => s.kind === "system" && s.label.includes("example") && s.file === "SKILL.md"));
+  assert.ok(sources.some(s => s.kind === "history" && /User #1.*image/.test(s.label)));
+  assert.ok(sources.some(s => s.kind === "history" && /Assistant #2/.test(s.label)));
+  assert.ok(sources.some(s => s.kind === "results" && s.file === "example.ts" && /read #3/.test(s.label)));
+  assert.ok(sources.some(s => s.kind === "results" && s.file === "nested.ts"));
+  assert.doesNotMatch(JSON.stringify(usage), /private|hidden|inactive|bad\/name|\.env|filename/);
+  const count = rpcWidgets.length;
+  await hook("agent_settled")({}, ctx);
+  assert.equal(rpcWidgets.length, count);
+  for (let i = 0; i < 150; i++) sessionManager.appendMessage({ role: "user", content, timestamp });
+  for (tokens = 1201; tokens <= 1220; tokens++) await hook("turn_end")({ outcome: "completed" }, ctx);
+  const latest = current();
+  assert.deepEqual(latest.snapshots.map(s => s.tokens), Array.from({ length: 12 }, (_, i) => 1208 + i));
+  assert.ok(latest.snapshots.every(s => s.sources.length <= 6 && s.at >= timestamp && s.at <= Date.now()));
+  assert.ok(Buffer.byteLength(rpcWidgets.at(-1).lines[0]) <= 24 * 1024);
+  for (const data of [usage, latest]) {
+    assert.ok(data.sources.length <= 32);
+    for (const [kind, total] of Object.entries(data.parts)) {
+      assert.equal(data.sources.filter(s => s.kind === kind).reduce((n, s) => n + s.tokens, 0), total);
+    }
+  }
+  await hook("session_tree")({}, ctx);
+  assert.deepEqual(current().snapshots, []);
+});
+
 test("context widget defaults narrow and expands on click", async () => {
   const widgetManager = host.SessionManager.inMemory(cwd);
   widgetManager.appendMessage({ role: "user", content: "A request for the context widget.", timestamp: Date.now() });
@@ -145,7 +212,7 @@ test("context widget defaults narrow and expands on click", async () => {
   assert.match(widget.render(120).join("\n"), /click to expand/);
 });
 
-async function offlineSession(t, respond, compaction = { enabled: false }) {
+async function offlineSession(t, respond, compaction = { enabled: false }, widgets) {
   const realCwd = fs.mkdtempSync(path.join(root, "session-project-"));
   const loader = new host.DefaultResourceLoader({
     cwd: realCwd,
@@ -215,7 +282,15 @@ async function offlineSession(t, respond, compaction = { enabled: false }) {
     await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
     session.dispose();
   });
-  await session.bindExtensions({});
+  await session.bindExtensions(widgets ? {
+    mode: "rpc",
+    uiContext: {
+      setStatus() {}, notify() {},
+      setWidget(key, lines) {
+        if (key === "envy-freehand-context") widgets.push(JSON.parse(lines[0]));
+      },
+    },
+  } : {});
   const model = new host.ModelRegistry(runtime).find("envy-offline", "offline");
   assert.ok(model);
   await session.setModel(model);
@@ -335,13 +410,18 @@ test("invalid JSON and unpaired calls retain the previous context with one notic
 
 test("provider input rejection restores the prefix without losing the editing turn", async t => {
   const requests = [];
+  const widgets = [];
   const session = await offlineSession(t, messages => {
     requests.push(messages);
     if (requests.length === 1) return writeItems(transcriptPath(ai.getCurrentSystemPrompt(messages)), [{ role: "user", content: "bad edit" }]);
     if (requests.length === 2) return { content: [], errorMessage: "400 invalid_request_error" };
     return reply("done");
-  });
+  }, undefined, widgets);
   await session.prompt("Original content");
+  const recovered = widgets.at(-1);
+  assert.ok(recovered.snapshots.length >= 2);
+  assert.ok(recovered.parts.history > recovered.snapshots.at(-1).parts.history);
+  assert.doesNotMatch(JSON.stringify(widgets), /Original content|bad edit|invalid_request_error/);
   assert.equal(requests.length, 2);
   assert.ok(requests[1].some(m => m.content === "bad edit"));
   await session.prompt("Continue");
@@ -389,12 +469,22 @@ test("successive edits see current messages and stay on their own branch", async
 
 test("editing invalidates stale usage before threshold compaction", async t => {
   const requests = [];
+  const widgets = [];
   const session = await offlineSession(t, messages => {
     requests.push(messages);
     if (requests.length === 1) return { ...writeItems(transcriptPath(ai.getCurrentSystemPrompt(messages)), []), input: 175000 };
-    return reply("done");
-  }, { enabled: true, reserveTokens: 40960, keepRecentTokens: 1 });
+    return { ...reply("done"), input: 5000 };
+  }, { enabled: true, reserveTokens: 40960, keepRecentTokens: 1 }, widgets);
   await session.prompt("Large input to drop");
+  assert.equal(widgets.filter(usage => usage.tokens === 5001).length, 1);
+  const before = widgets.findIndex(usage => usage.tokens >= 175000);
+  assert.notEqual(before, -1);
+  const after = widgets[before + 1];
+  assert.ok(after.tokens > 2 && after.tokens < 175000);
+  assert.equal(after.snapshots.at(-1).tokens, widgets[before].tokens);
+  assert.deepEqual(after.snapshots.at(-1).parts, widgets[before].parts);
+  assert.ok(widgets.at(-1).snapshots.some(sample => sample.tokens === after.tokens));
+  assert.doesNotMatch(JSON.stringify(widgets), /Large input|transcript\.json|freehand-|edit-call/);
   assert.equal(requests.length, 2);
   assert.doesNotMatch(JSON.stringify(requests[1]), /Large input to drop/);
   assert.match(JSON.stringify(requests[1]), /edited 1 -> 0/);
@@ -403,16 +493,24 @@ test("editing invalidates stale usage before threshold compaction", async t => {
 
 test("Pi compacts at its native threshold and continues the tool loop", { timeout: 60000 }, async t => {
   const requests = [];
+  const widgets = [];
   const session = await offlineSession(t, messages => {
     if (!ai.getCurrentTools(messages).length) return reply("Offline compaction summary");
     requests.push(JSON.stringify(messages));
     if (requests.length === 2) return { ...callScript("return 1"), input: 175000 };
     return reply("Offline normal reply");
-  }, { enabled: true, reserveTokens: 40960, keepRecentTokens: 1 });
+  }, { enabled: true, reserveTokens: 40960, keepRecentTokens: 1 }, widgets);
   const ends = [];
   session.subscribe(event => { if (event.type === "compaction_end") ends.push(event); });
   await session.prompt("First task with older history.");
   await session.prompt("Use a tool and continue.");
+  const compacted = widgets.find(usage => usage.tokens === null && usage.parts.summaries > 0);
+  assert.ok(compacted);
+  assert.ok(compacted.snapshots.at(-1).tokens >= 175000);
+  assert.ok(compacted.sources.some(s => s.kind === "summaries" && s.label.startsWith("Compaction")));
+  const after = widgets.at(-1).snapshots.find(s => s.parts.summaries > 0);
+  assert.equal(after.tokens, Object.values(compacted.parts).reduce((sum, value) => sum + value, 0));
+  assert.doesNotMatch(JSON.stringify(widgets), /Offline compaction summary|older history/);
   assert.equal(ends.length, 1);
   assert.equal(ends[0].reason, "threshold");
   assert.equal(ends[0].aborted, false);
@@ -557,7 +655,7 @@ test("model feedback follows Pi's compaction budget and reports only aggregate t
 
 test("FreeHand reports Pi's compaction settings without intercepting compaction", async () => {
   assert.equal(extension.flags.has("freehand-auto-compact"), false);
-  assert.equal(extension.handlers.has("session_before_compact"), false);
+  assert.equal(await hook("session_before_compact")({ reason: "manual" }, context), undefined);
   loaded.runtime.getSettings = () => ({ compaction: { enabled: false } });
   await hook("session_start")({}, context);
   assert.match(statuses.at(-1).text, /auto-threshold=off/);

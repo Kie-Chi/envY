@@ -1,0 +1,137 @@
+--- a/apps/mobile/src/features/threads/PiContextInspector.tsx
++++ b/apps/mobile/src/features/threads/PiContextInspector.tsx
+@@ -319,6 +319,60 @@
+   });
+ }
+ 
++function ContextSources({ sources, narrow }: { sources: ContextPoint["sources"]; narrow: boolean }) {
++  const [expanded, setExpanded] = useState(false);
++  const gt = useGT();
++  const labels = contextLabels(useMessages());
++  const locale = useLocale();
++  const remaining = sources.length - 3;
++  const toggle = expanded ? gt`Show less` : gt`Show ${{ count: remaining }} more`;
++  return (
++    <View className="mt-2 gap-2">
++      <Text
++        accessibilityRole="header"
++        className="font-t3-medium text-sm text-foreground"
++      >{gt`Sources by size`}</Text>
++      {keyedSources(expanded ? sources : sources.slice(0, 3)).map(({ source, key }) => (
++        <View
++          key={key}
++          className="flex-row items-center gap-2 border-b border-border-subtle pb-2"
++        >
++          <SymbolView
++            name={icons[source.kind]}
++            size={16}
++            tintColorClassName={tint[source.kind]}
++          />
++          <View className="min-w-0 flex-1">
++            <Text className="text-sm text-foreground">{source.label}</Text>
++            {(!narrow || source.file) && (
++              <Text className="text-xs text-foreground-secondary">
++                {!narrow && labels[source.kind]}
++                {!narrow && source.file && " · "}
++                {source.file}
++              </Text>
++            )}
++          </View>
++          <Text className="text-xs tabular-nums text-foreground">
++            ≈{source.tokens.toLocaleString(locale)}
++          </Text>
++        </View>
++      ))}
++      {remaining > 0 && (
++        <Pressable
++          accessibilityRole="button"
++          accessibilityLabel={toggle}
++          accessibilityState={{ expanded }}
++          onPress={() => setExpanded((value) => !value)}
++          className="min-h-11 flex-row items-center justify-center gap-1 active:opacity-60"
++        >
++          <Text className="text-sm font-t3-medium text-primary-text">{toggle}</Text>
++          <SymbolView name={expanded ? "chevron.up" : "chevron.down"} size={14} tintColorClassName="accent-primary-text" />
++        </Pressable>
++      )}
++    </View>
++  );
++}
++
+ export function PiContextInspector({
+   usage,
+   history,
+@@ -639,37 +693,7 @@
+             <Text className="text-xs text-foreground-muted">{gt`No breakdown recorded`}</Text>
+           )}
+           {point.sources.length > 0 && (
+-            <View className="mt-2 gap-2">
+-              <Text
+-                accessibilityRole="header"
+-                className="font-t3-medium text-sm text-foreground"
+-              >{gt`Sources by size`}</Text>
+-              {keyedSources(point.sources).map(({ source, key }) => (
+-                <View
+-                  key={key}
+-                  className="flex-row items-center gap-2 border-b border-border-subtle pb-2"
+-                >
+-                  <SymbolView
+-                    name={icons[source.kind]}
+-                    size={16}
+-                    tintColorClassName={tint[source.kind]}
+-                  />
+-                  <View className="min-w-0 flex-1">
+-                    <Text className="text-sm text-foreground">{source.label}</Text>
+-                    {(!narrow || source.file) && (
+-                      <Text className="text-xs text-foreground-secondary">
+-                        {!narrow && labels[source.kind]}
+-                        {!narrow && source.file && " · "}
+-                        {source.file}
+-                      </Text>
+-                    )}
+-                  </View>
+-                  <Text className="text-xs tabular-nums text-foreground">
+-                    ≈{source.tokens.toLocaleString(locale)}
+-                  </Text>
+-                </View>
+-              ))}
+-            </View>
++            <ContextSources key={point.id} sources={point.sources} narrow={narrow} />
+           )}
+         </>
+       ) : (
+--- a/apps/mobile/src/features/threads/PiSheet.test.tsx
++++ b/apps/mobile/src/features/threads/PiSheet.test.tsx
+@@ -230,6 +230,32 @@
+   expect(button("Open context graph")).toBeNull();
+ });
+ 
++it("limits sources to the largest three and resets expansion on a different snapshot", async () => {
++  native.window = { width: 320, fontScale: 1.3 };
++  const parts = { system: 15, tools: 0, history: 0, results: 0, summaries: 0, other: 0 };
++  const sources = [1, 5, 2, 4, 3].map((tokens) => ({
++    kind: "system" as const, label: "Entry-" + tokens, tokens,
++  }));
++  await show(<PiContext usage={{ version: 1, tokens: 15, contextWindow: 32, parts,
++    active: 3, history: 5, toolCount: 0, autoCompact: false, sources,
++    snapshots: [{ at: 1700000000000, tokens: 14, contextWindow: 32, parts, sources: sources.slice(0, 3) }],
++  }} />);
++  await press("Context,");
++  expect(container.textContent).toMatch(/Entry-5.*Entry-4.*Entry-3/);
++  expect(container.textContent).not.toContain("Entry-2");
++  await press("Show 2 more");
++  expect(container.textContent).toContain("Entry-1");
++  await press("Show less");
++  expect(container.textContent).not.toContain("Entry-1");
++  await press("Show 2 more");
++  await press("Previous point");
++  expect(button("Show 2 more")).toBeNull();
++  expect(button("Show less")).toBeNull();
++  await press("Next point");
++  expect(button("Show 2 more")).not.toBeNull();
++  expect(container.textContent).not.toContain("Entry-1");
++});
++
+ it("opens the matching user message when a FreeHand record has a run", async () => {
+   const row = v2MessageRow("notice", 1);
+   const projection = { ...v2Projection,

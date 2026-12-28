@@ -37,12 +37,13 @@
    | { state: "conflict"; local: DraftContent; remote: SharedDraft; canCombine: boolean };
 --- a/packages/client-runtime/src/progress.test.ts
 +++ b/packages/client-runtime/src/progress.test.ts
-@@ -1,3 +1,4 @@
+@@ -1,3 +1,5 @@
++import { activityCommandLabel } from "./work-log/turnActivity.ts";
 +import { scopedThreadKey } from "./environment/scoped.ts";
  import { DateTime } from "effect";
  import { describe, expect, it, vi, onTestFinished } from "vite-plus/test";
  import {
-@@ -28,6 +29,7 @@
+@@ -28,6 +30,7 @@
    threadLabel,
    readingPosition,
    receiveTransfer,
@@ -50,7 +51,7 @@
    createDraftSync,
    draftBase,
    deliveredDraft,
-@@ -124,6 +126,26 @@
+@@ -124,6 +127,26 @@
      onTestFinished(() => { stop(); vi.clearAllTimers(); vi.useRealTimers(); });
      return { ...sync, local, write, prepare, stop, status: () => status };
    }
@@ -77,7 +78,30 @@
    it("publishes attachment-only edits, resolves conflicts by id and observes a peer clear", async () => {
      const device = withFiles();
      device.receive(snapshot(0, ""));
-@@ -649,7 +671,7 @@
+@@ -372,6 +395,22 @@
+     run,
+   );
+
++it("summarizes multiline and long commands without losing the final argument", () => {
++  expect(activityCommandLabel("pwd")).toBe("pwd");
++  expect(activityCommandLabel("echo start\r\n\r\nexit 3\r\n")).toBe("3 lines · echo start … exit 3");
++  const label = activityCommandLabel("rg " + "🔎".repeat(100) + " --fixed-strings");
++  expect(label).toMatch(/^rg .* … .* --fixed-strings$/);
++  expect(label).not.toMatch(/[\ud800-\udfff]/u);
++});
++
++it("keeps the latest revision per execution, preserving reruns of the same command", () => {
++  const start = { ...base, threadId: "t" };
++  const ended = { ...start, updatedAt: time(3000), status: "failed", exitCode: 7 };
++  const stats = data(start, ended, start, { ...base, id: "retry" });
++  expect(stats.commands).toBe("2");
++  expect(stats.log).toEqual([ended, { ...base, id: "retry" }]);
++});
++
+ describe("Turn report", () => {
+   const previous = {
+     ...run,
+@@ -649,7 +688,7 @@
    expect(sections.map((section) => section.rows.length)).toEqual([1, 1, 1]);
  });
  
@@ -86,7 +110,7 @@
    const row = (status: string, index: number) =>
      ({
        id: status + index,
-@@ -672,28 +694,26 @@
+@@ -672,28 +711,26 @@
      [5, 7],
      [5, 7],
    ]);
@@ -125,12 +149,29 @@
 --- a/packages/client-runtime/src/progress.ts
 +++ b/packages/client-runtime/src/progress.ts
 @@ -1,4 +1,5 @@
- import { formatActivityDuration as duration } from "./work-log/turnActivity.ts";
+-import { formatActivityDuration as duration } from "./work-log/turnActivity.ts";
++import { formatActivityDuration as duration, uniqueExecutions } from "./work-log/turnActivity.ts";
 +import { scopedThreadKey } from "./environment/scoped.ts";
  import { commandProgress } from "@t3tools/shared/toolOutput";
  import {
    isListedThreadLineage,
-@@ -241,7 +242,7 @@
+@@ -95,9 +96,12 @@
+ }
+
+ export function report(p: ThreadStructure, run: Run, history?: ReportHistory) {
+-  const entries = p.turnItems
+-    .filter((item) => item.runId === run.id && !item.toolNonExecutionKind)
+-    .sort((a, b) => a.ordinal - b.ordinal);
++  const entries = uniqueExecutions(
++    p.turnItems
++      .filter((item) => item.runId === run.id && !item.toolNonExecutionKind)
++      .sort((a, b) => a.ordinal - b.ordinal),
++    (item) => item.type === "command_execution" ? item : undefined,
++  );
+   const commands = entries.filter((item) => item.type === "command_execution");
+   const calls = entries.filter((item) => tools.has(item.type));
+   const pending = entries.some(
+@@ -241,7 +245,7 @@
    );
  }
  
@@ -139,7 +180,7 @@
    return (
      thread.hasPendingApprovals ||
      thread.hasPendingUserInput ||
-@@ -333,16 +334,24 @@
+@@ -333,16 +337,24 @@
    return sections;
  }
  
@@ -199,6 +240,26 @@
    threadId: ThreadId,
    device: Schema.Literals(["desktop", "mobile"]),
    action: Schema.Union([
+@@ -1188,13 +1189,17 @@
+     Schema.TaggedStruct("send", { transfer: ProgressTransfer, automatic: Schema.Boolean }),
+     Schema.TaggedStruct("dismiss", { id: TrimmedNonEmptyString }),
+     Schema.TaggedStruct("clearAuto", {}),
+-    Schema.TaggedStruct("read", {}),
++    Schema.TaggedStruct("read", { receivedId: Schema.optionalKey(TrimmedNonEmptyString) }),
+   ]),
+ });
+ export type ProgressRequest = typeof ProgressRequest.Type;
+ const ProgressResponse = Schema.Struct({
+   messageId: Schema.NullOr(MessageId),
+-  incoming: Schema.Array(Schema.Struct({ id: TrimmedNonEmptyString, transfer: ProgressTransfer, at: NonNegativeInt })),
++  incoming: Schema.Array(Schema.Struct({
++    id: TrimmedNonEmptyString, transfer: ProgressTransfer, at: NonNegativeInt,
++    received: Schema.optionalKey(Schema.Boolean),
++  })),
++  full: Schema.optionalKey(Schema.Boolean),
+   accepted: Schema.Boolean,
+ });
+ export type ProgressResponse = typeof ProgressResponse.Type;
 --- a/packages/contracts/src/settings.ts
 +++ b/packages/contracts/src/settings.ts
 @@ -1436,6 +1436,7 @@
@@ -209,3 +270,390 @@
    idleMinutes: Schema.Literals([0, 2, 5, 10, 15, 30]),
    delaySeconds: Schema.Literals([5, 15, 30, 60]),
    quietNights: Schema.Boolean,
+--- a/packages/client-runtime/src/work-log/turnActivity.ts
++++ b/packages/client-runtime/src/work-log/turnActivity.ts
+@@ -1,5 +1,6 @@
+ import * as DateTime from "effect/DateTime";
+-import type { OrchestrationV2ProjectedTurnItem, OrchestrationV2RunAttempt, RunId } from "@t3tools/contracts";
++import type { EnvironmentId, OrchestrationV2ProjectedTurnItem, OrchestrationV2RunAttempt, OrchestrationV2TurnItem, RunId } from "@t3tools/contracts";
++import { deadlineAfter, deadlineStore, toServerClock, type ClockStore } from "../clock.ts";
+ import { msg, type M } from "gt-i18n";
+ import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
+ import { collectToolFilePaths } from "@t3tools/shared/toolActivity";
+@@ -21,6 +22,83 @@
+   return work.projectedItem?.item ?? work.structuredPayload;
+ }
+
++type RetryItem = Extract<OrchestrationV2TurnItem, { type: "error" }>;
++
++export function providerRetryItem(work: ActivityWork) {
++  const item = source(work);
++  return item?.type === "error" && item.retry ? item : undefined;
++}
++
++// Some adapters only supply a message. Never echo arbitrary diagnostics or
++// infer an HTTP status from unrelated numbers in the error text.
++function retryReason({ code, message, class: kind }: RetryItem["failure"], resolve: M) {
++  const status = /^(?:api_error_|HTTP[ _])?([45]\d\d)$/i.exec(code ?? "")?.[1] ??
++    /^(?:HTTP(?: error)? |API error \(?)([45]\d\d)\b/i.exec(message)?.[1] ??
++    /^(?:Error: )?([45]\d\d)(?= (?:too many requests|rate limit|(?:still )?overloaded|service unavailable|bad gateway|gateway timeout|internal server error)\b)/i.exec(message)?.[1];
++  if (status === "429") return resolve(msg("Rate limited"));
++  if (status === "529" || code === "serverOverloaded" || code === "overloaded_error")
++    return resolve(msg("Overloaded"));
++  if (status) return `HTTP ${status}`;
++  if (kind === "usage_limit") return resolve(msg("Usage limit"));
++  if (kind === "permission_error") return resolve(msg("Permission denied"));
++  if (kind === "validation_error") return resolve(msg("Validation error"));
++  if (code === "ETIMEDOUT" || /^(?:request |connection )?timed? ?out\b/i.test(message))
++    return resolve(msg("Timeout"));
++  if (kind === "transport_error" || code === "responseStreamDisconnected")
++    return resolve(msg("Connection error"));
++  if (/^rate limit(?:ed| exceeded)?\b/i.test(message)) return resolve(msg("Rate limited"));
++  return null;
++}
++
++export function retryPresentation(item: RetryItem, live: boolean, resolve: M) {
++  if (!item.retry) return null;
++  const { attempt, maxAttempts, retryDelayMs } = item.retry;
++  const progress = maxAttempts !== null && maxAttempts >= attempt
++    ? String(attempt) + "/" + maxAttempts : String(attempt);
++  const running = live && item.status === "running" && !item.completedAt;
++  const label = running ? resolve(msg("Retrying"))
++    : item.status === "completed" ? resolve(msg("Recovered"))
++    : item.status === "failed" ? resolve(msg("Retry failed"))
++    : resolve(msg("Retry stopped"));
++  const reason = retryReason(item.failure, resolve);
++  // startedAt belongs to the whole retry chain. Each attempt updates this same item.
++  const deadline = running && retryDelayMs !== null && retryDelayMs > 0 && Number.isSafeInteger(retryDelayMs)
++    ? DateTime.toEpochMillis(item.updatedAt) + retryDelayMs : null;
++  return { label, reason, progress, running, deadline };
++}
++
++// Wake at the attempt's own second boundaries. No subscription remains after zero.
++export function retryCountdown(environmentId: EnvironmentId, deadline: number): ClockStore<number> {
++  const getSnapshot = () => {
++    const remaining = deadline - toServerClock(environmentId, deadlineAfter(0));
++    return Math.max(0, Math.ceil(remaining / 1000));
++  };
++  return {
++    getSnapshot,
++    subscribe(listener) {
++      let cancel: (() => void) | undefined;
++      function schedule() {
++        const seconds = getSnapshot();
++        if (seconds <= 0) return;
++        const next = deadline - toServerClock(environmentId, 0) - (seconds - 1) * 1000;
++        const boundary = deadlineStore(next);
++        cancel = boundary.subscribe(() => {
++          cancel?.();
++          schedule();
++          listener();
++        });
++        // A boundary crossed during subscription has no timer to notify us.
++        if (boundary.getSnapshot()) {
++          cancel();
++          schedule();
++        }
++      }
++      schedule();
++      return () => cancel?.();
++    },
++  };
++}
++
+ export interface TurnActivity {
+   live: boolean;
+   commands: number;
+@@ -220,8 +298,35 @@
+   return { recent, hidden };
+ }
+
++// A streamed execution can appear in both the recent and projected snapshots.
++// Equal commands with distinct item IDs are independent executions.
++export function uniqueExecutions<T>(rows: readonly T[], get: (row: T) => {
++  type: string; threadId: string; runId: string | null; id: string; updatedAt: DateTime.Utc;
++} | undefined) {
++  const seen = new Map<string, number>();
++  let result: T[] | undefined;
++  for (let i = 0; i < rows.length; i++) {
++    const row = rows[i]!;
++    const item = get(row);
++    if (item?.type === "command_execution" && item.id && item.runId && item.threadId) {
++      const key = JSON.stringify([item.threadId, item.runId, item.id]);
++      const index = seen.get(key);
++      if (index !== undefined) {
++        result ??= rows.slice(0, i);
++        const previous = get(result[index]!)!;
++        if (item.updatedAt.epochMilliseconds > previous.updatedAt.epochMilliseconds) result[index] = row;
++        continue;
++      }
++      seen.set(key, result?.length ?? i);
++    }
++    result?.push(row);
++  }
++  return result ?? rows;
++}
++
+ // A parent can finish successfully after one of its child tools failed.
+-export function activitySummary(entries: readonly ActivityWork[], live: boolean, options: PreviewOptions): TurnActivity {
++export function activitySummary(input: readonly ActivityWork[], live: boolean, options: PreviewOptions): TurnActivity {
++  const entries = uniqueExecutions(input, source);
+   const parents = new Set<string>();
+   for (const entry of entries) {
+     if (!isActivityTool(entry)) continue;
+@@ -246,7 +351,7 @@
+     for (let i = entries.length - 1; i >= 0; i--) {
+       const work = entries[i]!;
+       const item = source(work);
+-      if (i === entries.length - 1 && item?.type === "error" && item.retry && item.status === "running") {
++      if (item?.type === "error" && item.retry && item.status === "running" && !item.completedAt) {
+         result.retrying = true;
+       }
+       if (work.itemType === "reasoning" && work.toolLifecycleStatus === "inProgress") result.running++;
+@@ -418,9 +523,19 @@
+   return (hours ? hours + "h " : "") + (Math.floor(ms / 60000) % 60) + "m " + Math.floor((ms % 60000) / 1000) + "s";
+ }
+
+-// Only shorten known, single commands. Preserve shell expressions and full inspector input.
++// Summaries are display-only. Keep the inspector and clipboard on the original input.
+ export function activityCommandLabel(raw: string) {
+   const command = commandDisplayText(raw);
++  const lines = command.split(/\r\n?|\n/u);
++  const line = lines.length > 1
++    ? lines.length + " lines · " + lines[0]!.trim() + " … " + lines.at(-1)!.trim()
++    : simpleCommand(command);
++  if (line.length <= 64) return line;
++  const chars = Array.from(line);
++  return chars.length <= 64 ? line : chars.slice(0, 36).join("").trimEnd() + " … " + chars.slice(-24).join("").trimStart();
++}
++
++function simpleCommand(command: string) {
+   if (/[;&|\n\r<>$`]/.test(command)) return command;
+   const clean = command.replace(/^\/nix\/store\/[^/ ]+\/bin\//, "");
+   const test =
+--- a/packages/client-runtime/src/work-log/commandLabel.test.ts
++++ b/packages/client-runtime/src/work-log/commandLabel.test.ts
+@@ -1,6 +1,49 @@
+ import { describe, expect, it } from "vite-plus/test";
+
+-import { commandDisplayText, commandProgramName } from "./commandLabel.ts";
++import { TERMINAL_PALETTES, terminalOutputSpans } from "@t3tools/shared/terminalOutput";
++import { commandDisplayText, commandProgramName, findCommandOutput } from "./commandLabel.ts";
++
++describe("findCommandOutput", () => {
++  const spans = terminalOutputSpans(
++    "İ🚀E\u001b[31mrR\u001b[0mor [x] error",
++    TERMINAL_PALETTES.dark,
++  );
++
++  it("counts case-insensitive matches across colors without losing UTF-16 offsets or styling", () => {
++    const result = findCommandOutput(spans, "error", 0);
++    expect(result).toMatchObject({ label: "1/2", start: 3, next: 1, previous: 1 });
++    expect(result.parts.map((part) => [part.text, part.match])).toEqual([
++      ["İ🚀", undefined],
++      ["E", "active"],
++      ["rR", "active"],
++      ["or", "active"],
++      [" [x] ", undefined],
++      ["error", "other"],
++    ]);
++    expect(result.parts[2]?.style?.color).toBe(TERMINAL_PALETTES.dark[1]);
++    expect(findCommandOutput(spans, "error", 4)).toMatchObject({
++      label: "2/2",
++      start: 13,
++      next: 0,
++      previous: 0,
++    });
++  });
++
++  it("searches literals, skips control codes, and leaves empty and missing queries unmarked", () => {
++    expect(findCommandOutput(spans, "[x]", 0)).toMatchObject({ label: "1/1", start: 9 });
++    expect(findCommandOutput(spans, "31m", 0)).toMatchObject({ label: "0/0", parts: spans });
++    expect(findCommandOutput(spans, "", 0)).toMatchObject({ label: "", parts: spans });
++  });
++
++  it("keeps navigation exact and rendering bounded for dense matches", () => {
++    const dense = [{ text: "a".repeat(65_536), style: null }];
++    const result = findCommandOutput(dense, "aa", 25_000);
++    expect(result).toMatchObject({ label: "25001/32768", start: 50_000 });
++    expect(result.parts).toHaveLength(3);
++    expect(result.parts[1]).toMatchObject({ match: "active", text: "aa" });
++    expect(result.parts.map((part) => part.text).join("")).toBe(dense[0]!.text);
++  });
++});
+
+ describe("commandProgramName", () => {
+   it.each([
+--- a/packages/client-runtime/src/work-log/commandLabel.ts
++++ b/packages/client-runtime/src/work-log/commandLabel.ts
+@@ -1,3 +1,5 @@
++import type { TerminalSpan } from "@t3tools/shared/terminalOutput";
++
+ type CommandWrapper = "env" | "sudo";
+ type CommandProgramContext = "exec" | "shell";
+
+@@ -1939,6 +1941,77 @@
+   return cmdlet !== null && POWERSHELL_VERBS.has(cmdlet[1]!);
+ }
+
++type OutputSpan = TerminalSpan & { readonly match?: "active" | "other" };
++
++// Keep frequent single-character searches from creating thousands of DOM/native text nodes.
++const MAX_OUTPUT_HIGHLIGHTS = 200;
++
++export function findCommandOutput(
++  spans: readonly TerminalSpan[],
++  query: string,
++  requestedIndex: number,
++) {
++  const offsets: number[] = [];
++  if (query) {
++    const text = spans.map((span) => span.text).join("");
++    const literal = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"), "giu");
++    for (const match of text.matchAll(literal)) offsets.push(match.index);
++  }
++  const count = offsets.length;
++  const index = Math.max(0, Math.min(requestedIndex, count - 1));
++  const start = offsets[index];
++  const label = query ? `${count ? index + 1 : 0}/${count}` : "";
++  const parts: readonly OutputSpan[] =
++    start === undefined
++      ? spans
++      : markOutputSpans(
++          spans,
++          count > MAX_OUTPUT_HIGHLIGHTS ? [start] : offsets,
++          query.length,
++          start,
++        );
++  const next = index + 1 < count ? index + 1 : 0;
++  const previous = index > 0 ? index - 1 : Math.max(0, count - 1);
++  return { parts, count, start, label, next, previous };
++}
++
++// Match offsets refer to visible text. A single hit can cross several ANSI style boundaries.
++function markOutputSpans(
++  spans: readonly TerminalSpan[],
++  offsets: readonly number[],
++  length: number,
++  active: number,
++): OutputSpan[] {
++  const parts: OutputSpan[] = [];
++  let offset = 0;
++  let hit = 0;
++  for (const span of spans) {
++    const end = offset + span.text.length;
++    let cursor = offset;
++    while (cursor < end) {
++      const start = offsets[hit];
++      if (start === undefined || start >= end) {
++        parts.push(cursor === offset ? span : { ...span, text: span.text.slice(cursor - offset) });
++        break;
++      }
++      if (start > cursor) {
++        parts.push({ ...span, text: span.text.slice(cursor - offset, start - offset) });
++        cursor = start;
++      }
++      const stop = Math.min(end, start + length);
++      parts.push({
++        ...span,
++        text: span.text.slice(cursor - offset, stop - offset),
++        match: start === active ? "active" : "other",
++      });
++      if (stop === start + length) hit += 1;
++      cursor = stop;
++    }
++    offset = end;
++  }
++  return parts;
++}
++
+ export function commandHighlightLanguage(command: string): "powershell" | "shellscript" {
+   const program = /^(?:&\s*)?(?:"([^"]*)"|'([^']*)'|(\S+))/u.exec(command.trim());
+   const name = (program?.[1] ?? program?.[2] ?? program?.[3] ?? "")
+--- /dev/null
++++ b/packages/client-runtime/src/work-log/turnActivity.test.ts
+@@ -0,0 +1,84 @@
++import { EnvironmentId, ThreadId, TurnItemId, type OrchestrationV2TurnItem } from "@t3tools/contracts";
++import * as DateTime from "effect/DateTime";
++import { mFallback } from "gt-i18n";
++import { describe, expect, it, vi } from "vite-plus/test";
++import { recordServerClock } from "../clock.ts";
++import { retryCountdown, retryPresentation } from "./turnActivity.ts";
++
++const retry: Extract<OrchestrationV2TurnItem, { type: "error" }> = {
++  id: TurnItemId.make("retry"),
++  threadId: ThreadId.make("thread"),
++  runId: null,
++  nodeId: null,
++  providerThreadId: null,
++  providerTurnId: null,
++  nativeItemRef: null,
++  parentItemId: null,
++  ordinal: 1,
++  type: "error",
++  status: "running",
++  title: "Provider retry",
++  startedAt: DateTime.makeUnsafe(1_000),
++  updatedAt: DateTime.makeUnsafe(15_000),
++  completedAt: null,
++  failure: { class: "provider_error", code: null, message: "529 overloaded", retryable: true },
++  retry: { attempt: 2, maxAttempts: 5, retryDelayMs: 1_500 },
++};
++
++describe("provider retry presentation", () => {
++  it("uses the current attempt and stops the countdown when either the item or turn settles", () => {
++    expect(retryPresentation(retry, true, mFallback)).toMatchObject({
++      reason: "Overloaded", progress: "2/5", deadline: 16_500, running: true,
++    });
++    for (const status of ["completed", "failed", "interrupted", "cancelled"] as const) {
++      expect(retryPresentation({ ...retry, status }, true, mFallback)).toMatchObject({
++        deadline: null, running: false,
++      });
++    }
++    expect(retryPresentation(retry, false, mFallback)).toMatchObject({ deadline: null, running: false });
++  });
++
++  it("omits unknown totals, delay and unclassified diagnostics without guessing a cause", () => {
++    for (const retryDelayMs of [0, null]) {
++      expect(retryPresentation({
++        ...retry,
++        failure: { ...retry.failure, message: "request 429 failed after 503 ms" },
++        retry: { attempt: 3, maxAttempts: null, retryDelayMs },
++      }, true, mFallback)).toMatchObject({ reason: null, progress: "3", deadline: null });
++    }
++    expect(retryPresentation({
++      ...retry, failure: { ...retry.failure, message: "500 ms without a response" },
++    }, true, mFallback)?.reason).toBeNull();
++    expect(retryPresentation({
++      ...retry, failure: { ...retry.failure, code: "api_error_429", message: "Request failed" },
++    }, true, mFallback)?.reason).toBe("Rate limited");
++  });
++
++  it("uses the server clock, counts partial seconds, and releases all timers on pause and expiry", () => {
++    vi.useFakeTimers({ now: 10_000 });
++    const environment = EnvironmentId.make("retry-countdown");
++    recordServerClock(environment, { serverTimeMs: 15_000, requestedAtMs: 10_000, receivedAtMs: 10_000 });
++    try {
++      const clock = retryCountdown(environment, 16_500);
++      const update = vi.fn();
++      const off = clock.subscribe(update);
++      expect(clock.getSnapshot()).toBe(2);
++      vi.advanceTimersByTime(500);
++      expect(clock.getSnapshot()).toBe(1);
++      off();
++      expect(vi.getTimerCount()).toBe(0);
++      const resume = clock.subscribe(update);
++      vi.advanceTimersByTime(1_000);
++      expect(clock.getSnapshot()).toBe(0);
++      expect(update).toHaveBeenCalledTimes(2);
++      expect(vi.getTimerCount()).toBe(0);
++      resume();
++      const stale = clock.subscribe(update);
++      expect(vi.getTimerCount()).toBe(0);
++      stale();
++    } finally {
++      recordServerClock(environment, { serverTimeMs: undefined, requestedAtMs: 0, receivedAtMs: 0 });
++      vi.useRealTimers();
++    }
++  });
++});

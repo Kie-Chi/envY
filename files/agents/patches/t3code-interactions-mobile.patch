@@ -8,7 +8,7 @@
  
  const client = vi.hoisted(() => ({
    query: vi.fn(),
-@@ -18,6 +19,11 @@
+@@ -18,9 +19,16 @@
  }));
  vi.mock("./state/query", () => ({ useEnvironmentQuery: client.query }));
  vi.mock("./state/use-atom-command", () => ({ useAtomCommand: () => vi.fn() }));
@@ -20,7 +20,36 @@
  vi.mock("react-native", () => ({
    View: "div",
    ScrollView: "div",
-@@ -133,6 +139,17 @@
++  Modal: "section",
++  KeyboardAvoidingView: "div",
+   Image: () => null,
+   Pressable: ({
+     children,
+@@ -43,7 +51,11 @@
+ vi.mock("./components/ui/Sheet", () => ({
+   Sheet: ({ children }: { children: ReactNode }) => children,
+ }));
+-vi.mock("./components/ui/IconButton", () => ({ IconButton: () => null }));
++vi.mock("./components/ui/IconButton", () => ({
++  IconButton: (props: { onPress: () => void; accessibilityLabel: string }) => (
++    <button onClick={props.onPress}>{props.accessibilityLabel}</button>
++  ),
++}));
+ vi.mock("./components/ui/SegmentedControl", () => ({}));
+ vi.mock("./components/ui/ThemedSwitch", () => ({}));
+ vi.mock("./components/ui/Dialog", () => ({}));
+@@ -58,7 +70,9 @@
+ vi.mock("./lib/scopedEntities", () => ({}));
+ vi.mock("./lib/markdownFileIcons", () => ({ markdownFileIconSource: String }));
+ vi.mock("./lib/markdownLinks", () => ({ resolveMarkdownFileIcon: String }));
+-vi.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ bottom: 0 }) }));
++vi.mock("react-native-safe-area-context", () => ({
++  SafeAreaProvider: "div", SafeAreaView: "div", useSafeAreaInsets: () => ({ bottom: 0 }),
++}));
+ vi.mock("@react-navigation/native", () => ({ useIsFocused: () => true }));
+
+ const time = DateTime.makeUnsafe(1000);
+@@ -133,6 +147,39 @@
    vi.clearAllMocks();
  });
  
@@ -32,7 +61,29 @@
 +  expect(container.textContent).toContain(command);
 +  expect(container.textContent).toContain("exit 2");
 +  expect(container.textContent).toContain("last error");
-+  expect(container.querySelectorAll("button")).toHaveLength(2);
++  expect(container.textContent).toContain("Copy command");
++  expect(container.textContent).toContain("Copy output");
++  await press("Expand command");
++  expect(container.querySelector("section")?.textContent).toContain(command);
++  expect(container.querySelector("section")?.textContent).toContain("Copy command");
++  expect(container.querySelector("section")?.textContent).toContain("exit 2");
++  expect(container.querySelector("section")?.textContent).not.toContain("Copy output");
++  await press("Output");
++  expect(container.querySelector("section")?.textContent).toContain("last error");
++  expect(container.querySelector("section")?.textContent).toContain("Copy output");
++  expect(container.querySelector("section")?.textContent).not.toContain("Copy command");
++  await press("Back");
++  expect(container.querySelector("section")).toBeNull();
++});
++
++it("expands a long single command before output arrives", async () => {
++  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
++  root = createRoot(container);
++  const command = "printf " + "a".repeat(180) + " tail";
++  await act(() => root.render(<CommandDetail command={command} text="" themeAppearance="dark" />));
++  await press("Expand command");
++  expect(container.querySelector("section")?.textContent).toContain(command);
++  expect(container.textContent).not.toContain("Copy output");
 +});
 +
  it.each(["Changes", "main.ts"])("opens %s at the checkpoint's review ordinal", async (label) => {
@@ -74,16 +125,17 @@
        {value && (
          <AppText
            className={cn(
-@@ -328,7 +335,7 @@
+@@ -328,7 +335,8 @@
          }
        />
        <AppText
 -        numberOfLines={expanded ? undefined : 1}
 +        numberOfLines={expanded && !status ? undefined : 1}
++        ellipsizeMode={status ? "middle" : "tail"}
          className={cn(
            "shrink text-sm",
            status && "font-mono",
-@@ -410,17 +417,17 @@
+@@ -410,17 +418,17 @@
      </View>
    );
  }
@@ -105,7 +157,7 @@
              {text}
            </AppText>
          </Pressable>
-@@ -430,9 +437,10 @@
+@@ -430,9 +438,10 @@
            accessibilityRole="button"
            accessibilityLabel={gt`Mark read · ${{ title }}`}
            onPress={onRead}
@@ -120,26 +172,84 @@
      </View>
 --- a/apps/mobile/src/features/threads/CopyTextButton.tsx
 +++ b/apps/mobile/src/features/threads/CopyTextButton.tsx
-@@ -20,6 +20,7 @@
+@@ -1,3 +1,4 @@
++import { IconButton } from "../../components/ui/IconButton";
+ import * as Dialog from "../../components/ui/Dialog";
+ import { SymbolView } from "../../components/ui/AppSymbol";
+ import { useGT } from "gt-react-native";
+@@ -20,6 +21,8 @@
    readonly backgroundColor?: ColorValue;
    readonly borderColor?: ColorValue;
    readonly iconSize?: number;
 +  readonly icon?: "terminal";
++  readonly toolbar?: boolean;
    readonly buttonSize?: number;
  }) {
    const gt = useGT();
-@@ -65,7 +66,7 @@
+@@ -29,26 +32,37 @@
+   );
+   const copied = copiedAtMs !== null && !feedbackEnded;
+
++  const label = copied ? gt`Copied` : props.accessibilityLabel;
++  const copy = async () => {
++    try {
++      if (props.onCopy) await props.onCopy();
++      else if (!(await tryCopyTextWithHaptic(props.text))) {
++        Dialog.alert(gt`Could not copy`, gt`Try again.`);
++        return;
++      }
++      setCopiedAtMs(Date.now());
++    } catch {
++      Dialog.alert(gt`Could not copy`, gt`Try again.`);
++    }
++  };
++  if (props.toolbar) {
++    return (
++      <IconButton
++        accessibilityLabel={label}
++        icon={copied ? "checkmark" : (props.icon ?? "doc.on.doc")}
++        disabled={!props.text}
++        onPress={copy}
++      />
++    );
++  }
+   return (
+     <Pressable
+       accessibilityRole="button"
+-      accessibilityLabel={copied ? gt`Copied` : props.accessibilityLabel}
++      accessibilityLabel={label}
+       disabled={props.text.length === 0}
+       hitSlop={8}
+       onLongPress={props.onLongPress}
+-      onPress={async () => {
+-        try {
+-          if (props.onCopy) await props.onCopy();
+-          else if (!(await tryCopyTextWithHaptic(props.text))) {
+-            Dialog.alert(gt`Could not copy`, gt`Try again.`);
+-            return;
+-          }
+-        } catch {
+-          Dialog.alert(gt`Could not copy`, gt`Try again.`);
+-          return;
+-        }
+-        setCopiedAtMs(Date.now());
+-      }}
++      onPress={copy}
+       style={({ pressed }) => ({
+         width: props.buttonSize ?? 30,
+         height: props.buttonSize ?? 30,
+@@ -65,7 +79,7 @@
          name={
            copied
              ? { ios: "checkmark", android: "check" }
 -            : { ios: "doc.on.doc", android: "content_copy" }
-+            : props.icon ?? { ios: "doc.on.doc", android: "content_copy" }
++            : (props.icon ?? { ios: "doc.on.doc", android: "content_copy" })
          }
          size={props.iconSize ?? 13}
          tintColor={copied ? (props.copiedTintColor ?? props.tintColor) : props.tintColor}
 --- /dev/null
 +++ b/apps/mobile/src/features/threads/ChatOverview.tsx
-@@ -0,0 +1,682 @@
+@@ -0,0 +1,683 @@
 +import type { ScopedThreadRef } from "@t3tools/contracts";
 +import * as Haptics from "expo-haptics";
 +import { useGT } from "gt-react-native";
@@ -354,7 +464,7 @@
 +  const [size, setSize] = useState({ width: 0, height: 0 });
 +  const [deck, setDeck] = useState<Deck | null>(null);
 +  const active = useRef<Deck | null>(null);
-+  const [hasCompleted, setHasCompleted] = useState(false);
++  const [completedCount, setCompletedCount] = useState(0);
 +  const [resting, setResting] = useState<string | null>(null);
 +  const stride = size.width * SCALE + GAP;
 +  const position = useSharedValue(0);
@@ -396,7 +506,7 @@
 +    closing.set(false);
 +    dragging.set(false);
 +    setDeck(null);
-+    setHasCompleted(false);
++    setCompletedCount(0);
 +    setResting(null);
 +    progress.set(0);
 +    position.set(0);
@@ -466,7 +576,7 @@
 +    if (deferred.current) return;
 +    const center = Math.max(0, Math.min(snapshot.items.length - 1, Math.round(position.get())));
 +    const items = visits.pages(available);
-+    setHasCompleted(clearable().length > 0);
++    setCompletedCount(clearable().length);
 +    if (!items.length) return leave();
 +    if (
 +      items.length === snapshot.items.length &&
@@ -485,7 +595,8 @@
 +  });
 +  const clearCompleted = () => {
 +    if (!active.current || dragging.get() || dismissing.get() || closing.get()) return;
-+    removeFromRecents(clearable());
++    const eligible = clearable();
++    if (eligible.length === completedCount) removeFromRecents(eligible);
 +    refresh();
 +  };
 +  const flush = useStableCallback(() => {
@@ -797,14 +908,14 @@
 +                className="absolute self-center flex-row items-center gap-3"
 +                style={{ bottom: Math.max(6, height * 0.05 - 18) }}
 +              >
-+                {hasCompleted && (
++                {completedCount > 0 && (
 +                  <Pressable
 +                    accessibilityRole="button"
-+                    accessibilityLabel={gt`Clear read, completed chats from recents`}
++                    accessibilityLabel={gt`Clear read, completed chats from recents` + ` · ${completedCount}`}
 +                    onPress={clearCompleted}
-+                    className="size-11 items-center justify-center rounded-full bg-composer-surface active:opacity-60"
++                    className="min-h-11 shrink items-center justify-center rounded-full bg-composer-surface px-4 active:opacity-60"
 +                  >
-+                    <SymbolView name="xmark" size={20} tintColorClassName="accent-icon-muted" />
++                    <AppText textRole="label" className="text-foreground">{gt`Clear completed`} · {completedCount}</AppText>
 +                  </Pressable>
 +                )}
 +                <UndoButton />
@@ -845,7 +956,131 @@
    readonly onIsAtEndChange?: (isAtEnd: boolean) => void;
    readonly skills?: ReadonlyArray<SelectableMarkdownSkill>;
    readonly onUseArtifactTemplate?: (template: CodexArtifactTemplate) => void;
-@@ -2356,6 +2359,7 @@
+@@ -1988,18 +1991,21 @@
+   startedAt: string;
+   rowSizing: ReturnType<typeof deriveThreadWorkLogSizing>;
+ }) {
+-  const { label } = useWorkingTimer(props.environmentId, props.startedAt);
++  const { seconds, label } = useWorkingTimer(props.environmentId, props.startedAt);
+   return (
+     <View
+-      className="min-h-11 min-w-0 flex-1 flex-row items-center"
++      accessible
++      accessibilityLabel={label}
++      className="min-h-11 min-w-0 flex-1 flex-row items-center gap-1"
+       style={{ minHeight: Math.max(TURN_FOLD_HEIGHT - 3.5, props.rowSizing.estimatedRowHeight) }}
+     >
++      <SymbolView name="clock" size={14} tintColorClassName="accent-icon-muted" />
+       <Text
+         key={props.rowSizing.textSizeKey}
+         numberOfLines={1}
+         className="shrink font-t3-medium text-sm tabular-nums text-foreground-muted"
+       >
+-        {label}
++        {activityClock(seconds)}
+       </Text>
+     </View>
+   );
+@@ -2042,11 +2048,12 @@
+   const fullLabel = startedAt ? liveLabel : label;
+   const elapsed = startedAt ? seconds : activity.elapsedSeconds;
+   const compactLabel = elapsed === undefined ? fullLabel : activityClock(elapsed);
++  const duration = elapsed === undefined
++    ? fullLabel
++    : elapsed === 0 ? compactLabel : formatDuration(elapsed * 1000, messages);
+   // Measure a complete minute/second field in the actual typeface and locale.
+   const reserve = Math.floor(seconds / 3600) * 3600 + 3599;
+-  const fullSample = startedAt
+-    ? gt`Working for ${{ duration: formatDuration(reserve * 1000, messages) }}`
+-    : fullLabel;
++  const fullSample = startedAt ? formatDuration(reserve * 1000, messages) : duration;
+   const compactSample = startedAt ? activityClock(reserve) : compactLabel;
+   const [layout, setLayout] = useState<ActivityHeaderLayout>("full");
+   const [widths, setWidths] = useState({ available: -1, full: 0, compact: 0 });
+@@ -2085,22 +2092,24 @@
+             />
+           </View>
+           <View className={cn("min-w-0 flex-1", !stacked && "flex-row items-center gap-2")}>
+-            <View
+-              className={cn("min-h-11 min-w-0 justify-center overflow-hidden", !stacked && "flex-1")}
+-              onLayout={(event) => measure("available", event)}
+-            >
+-              <Text numberOfLines={1} className={labelClass}>
+-                {layout === "full" || (stacked && widths.available >= widths.full) ? fullLabel : compactLabel}
+-              </Text>
+-              <View
+-                pointerEvents="none"
+-                accessibilityElementsHidden
+-                importantForAccessibility="no-hide-descendants"
+-                className="absolute start-0 top-0 items-start opacity-0"
+-                style={{ width: 2048 }}
+-              >
+-                <Text className={labelClass} onLayout={(event) => measure("full", event)}>{fullSample}</Text>
+-                <Text className={labelClass} onLayout={(event) => measure("compact", event)}>{compactSample}</Text>
++            <View className={cn("min-h-11 flex-row items-center gap-1", !stacked && "flex-1")}>
++              {elapsed !== undefined && (
++                <SymbolView name={startedAt ? "clock" : activity.terminalFailure ? "exclamationmark.circle" : "checkmark.circle"} size={14} tintColor={iconColor} />
++              )}
++              <View className="min-w-0 flex-1 overflow-hidden" onLayout={(event) => measure("available", event)}>
++                <Text numberOfLines={1} className={labelClass}>
++                  {layout === "full" || (stacked && widths.available >= widths.full) ? duration : compactLabel}
++                </Text>
++                <View
++                  pointerEvents="none"
++                  accessibilityElementsHidden
++                  importantForAccessibility="no-hide-descendants"
++                  className="absolute start-0 top-0 items-start opacity-0"
++                  style={{ width: 2048 }}
++                >
++                  <Text className={labelClass} onLayout={(event) => measure("full", event)}>{fullSample}</Text>
++                  <Text className={labelClass} onLayout={(event) => measure("compact", event)}>{compactSample}</Text>
++                </View>
+               </View>
+             </View>
+             {counts.length > 0 ? (
+@@ -2143,21 +2152,31 @@
+       {!expanded && updates && (updates.earlier > 0 || imageCount > 0) ? (
+         <Pressable
+           accessibilityRole="button"
++          accessibilityLabel={updates.expanded
++            ? gt`Hide updates`
++            : [
++                updates.earlier > 0
++                  ? updates.earlier + " " + (updates.earlier === 1 ? gt`earlier update` : gt`earlier updates`)
++                  : null,
++                imageCount ? imageCount + " " + (imageCount === 1 ? gt`image` : gt`images`) : null,
++              ].filter(Boolean).join(" · ")}
+           accessibilityState={{ expanded: updates.expanded }}
+           onPress={onUpdates}
+           className="min-h-11 flex-row items-center gap-1 rounded-md active:bg-subtle"
+         >
+           <ThreadDisclosureChevron expanded={updates.expanded} collapsedDirection="right" size={14} tintColor={iconColor} />
+-          <Text className="text-xs text-foreground-muted">
+-            {updates.expanded
+-              ? gt`Hide updates`
+-              : [
+-                  updates.earlier > 0
+-                    ? updates.earlier + " " + (updates.earlier === 1 ? gt`earlier update` : gt`earlier updates`)
+-                    : null,
+-                  imageCount ? imageCount + " " + (imageCount === 1 ? gt`image` : gt`images`) : null,
+-                ].filter(Boolean).join(" · ")}
+-          </Text>
++          {updates.earlier > 0 && (
++            <View className="flex-row items-center gap-1 pr-1">
++              <SymbolView name="bubble.left" size={14} tintColor={iconColor} />
++              <Text className="text-xs tabular-nums text-foreground-muted">{updates.earlier}</Text>
++            </View>
++          )}
++          {imageCount > 0 && (
++            <View className="flex-row items-center gap-1">
++              <SymbolView name="photo" size={14} tintColor={iconColor} />
++              <Text className="text-xs tabular-nums text-foreground-muted">{imageCount}</Text>
++            </View>
++          )}
+         </Pressable>
+       ) : null}
+     </View>
+@@ -2356,6 +2375,7 @@
      readonly contentWidth: number;
      readonly threadTitle: string;
      readonly workflowOpening: WorkflowOpening | null;
@@ -853,7 +1088,7 @@
      readonly userMessageGrouping: GroupedThreadFeedRow["userMessageGrouping"];
      readonly m: ReturnType<typeof useMessages>;
    },
-@@ -2784,6 +2788,7 @@
+@@ -2784,6 +2804,7 @@
            visibleAttachments.length + pendingBubbleAttachments.length > 0);
        return (
          <Animated.View
@@ -861,7 +1096,7 @@
            // A prompt sits close to its own response; the answer's margin separates turns.
            className={cn("items-end", props.userMessageGrouping.groupedWithNext ? "mb-1" : "mb-2")}
            {...(enterAnimated ? { entering: FadeInDown.duration(220) } : {})}
-@@ -3092,7 +3097,7 @@
+@@ -3092,7 +3113,7 @@
            onPlaybackStart={props.onPlaybackStart}
          />
          {showAssistantMeta ? (
@@ -870,7 +1105,7 @@
              <CopyTextButton
                accessibilityLabel={m(msg("Copy message"))}
                text={renderedText}
-@@ -3419,6 +3424,7 @@
+@@ -3419,6 +3440,7 @@
  }
  
  function DisclosureRow(props: {
@@ -878,7 +1113,7 @@
    itemKey: string;
    index: number;
    layout: DisclosureLayout | null;
-@@ -3462,6 +3468,7 @@
+@@ -3462,6 +3484,7 @@
    const entering = !!layout && previous === undefined;
    return (
      <Animated.View
@@ -886,7 +1121,7 @@
        collapsable={false}
        style={
          layout
-@@ -4183,6 +4190,14 @@
+@@ -4183,6 +4206,14 @@
    // still leave it hundreds of points short of the end; isAtEnd stays true through that.
    const settling = props.feed.length > 0 && landedListKey !== feedThreadKey;
    const landingFallback = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -901,7 +1136,7 @@
    const reportMetrics = (ready: boolean) => {
      const state = listRef.current?.getState();
      if (!state) return;
-@@ -4291,7 +4306,7 @@
+@@ -4291,7 +4322,7 @@
        : feedEntryHistoryEndOrdinal(row),
    );
    const gapRowsKey = gapSeamsByRow.size === 0 ? "" : JSON.stringify([...gapSeamsByRow]);
@@ -910,7 +1145,7 @@
    const onLoadGap = props.historyControls?.onLoadGap;
    const gapControls = (rowId: string | null) =>
      onLoadGap
-@@ -4627,8 +4642,15 @@
+@@ -4627,8 +4658,15 @@
      }
    }, [textSizeKey, contentWidth, hasHtmlRenders, gapRowsKey, listRef, previousRowGeometry]);
  
@@ -926,7 +1161,7 @@
        key={info.item.id}
        itemKey={info.item.id}
        index={info.index}
-@@ -4641,7 +4663,7 @@
+@@ -4641,7 +4679,7 @@
          workspaceRoot={props.workspaceRoot}
        >
          <ThreadMediaVisibility rowId={info.item.id} setRetainedRowId={setRetainedMediaRowId}>
@@ -935,7 +1170,7 @@
              props.detailLive &&
              props.detailRef &&
              props.latestRun?.status === "completed" &&
-@@ -4676,6 +4698,7 @@
+@@ -4676,6 +4714,7 @@
              />
            ) : null}
            {renderFeedEntry(info, {
@@ -943,7 +1178,7 @@
              m,
              userMessageGrouping: info.item.userMessageGrouping,
              formatMessageTime,
-@@ -4774,6 +4797,22 @@
+@@ -4774,6 +4813,22 @@
            <KeyboardAwareLegendList
              ref={attachList}
              dataKey={feedThreadKey}
@@ -966,7 +1201,7 @@
              style={settling ? { flex: 1, opacity: 0 } : { flex: 1 }}
              // RN 0.81+ drops inset-area touches (facebook/react-native#54123), making blank post-send space unscrollable.
              applyWorkaroundForContentInsetHitTestBug
-@@ -4839,7 +4878,7 @@
+@@ -4839,7 +4894,7 @@
              scrollEventThrottle={16}
              ListHeaderComponent={
                <>
@@ -995,7 +1230,7 @@
  import * as Cause from "effect/Cause";
  import { AsyncResult } from "effect/reactivity";
  
-@@ -24,6 +34,65 @@
+@@ -24,11 +34,71 @@
    type ThreadGitControlsProps,
  } from "./ThreadGitControls";
  
@@ -1061,7 +1296,13 @@
  export function ThreadHeader(props: {
    readonly title: string;
    readonly subtitle: string;
-@@ -43,6 +112,22 @@
+   readonly gitControls: ThreadGitControlsProps;
+   readonly onReturnToThread?: () => void;
++  readonly onOpenConversation?: () => void;
+   readonly draft?: boolean;
+   readonly hasThreadCwd: boolean;
+   readonly cwd: string | null;
+@@ -43,6 +113,22 @@
    const gitMenu = useThreadGitMenuDefinition(props.gitControls);
    const terminalMenu = threadTerminalMenu(props.gitControls, m);
    const environmentId = EnvironmentId.make(String(props.gitControls.environmentId));
@@ -1084,7 +1325,22 @@
    const serverConfig = useAtomValue(serverEnvironment.configValueAtom(environmentId));
    const canOperate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
    const openInEditor = useAtomCommand(shellEnvironment.openInEditor, { reportFailure: false });
-@@ -85,6 +170,32 @@
+@@ -59,6 +145,14 @@
+         },
+       ]
+     : [];
++  if (enabled && props.onOpenConversation) {
++    actions.push({
++      accessibilityLabel: gt`Search conversation`,
++      icon: "list.number",
++      overflowOnly: true,
++      onPress: props.onOpenConversation,
++    });
++  }
+   if (props.cwd && serverConfig?.availableEditors.includes("devin")) {
+     actions.push({
+       accessibilityLabel: gt`Open in ${{ editor: "Devin" }}`,
+@@ -85,6 +179,32 @@
      <AppBar
        title={props.title}
        subtitle={props.subtitle}
@@ -1154,6 +1410,26 @@
  }
  
  function LiveThreadRouteController(props: ThreadRouteScreenProps) {
+@@ -702,6 +714,7 @@
+   const mergeBackTargetThreadId = resolveMergeBackTargetThreadId(selectedThreadDetail);
+   const mergeBackRun =
+     selectedThreadDetail === null ? null : resolveLatestMergeBackRun(selectedThreadDetail);
++  const openConversation = useRef<(() => void) | null>(null);
+   const mergeBackBusyRef = useRef(false);
+   const handleMergeBack = async () => {
+     if (
+@@ -1334,9 +1347,11 @@
+         onOpenPullRequest={openPullRequest}
+       />
+       <ThreadScreenBinding
++        conversationRef={openConversation}
+         header={
+           props.inspectorPresentation ? null : (
+             <ThreadHeader
++              onOpenConversation={() => openConversation.current?.()}
+               title={selectedThread.title}
+               subtitle={threadStatusLabel ?? headerSubtitle}
+               gitControls={threadGitControlProps}
 --- /dev/null
 +++ b/apps/mobile/src/features/threads/ThreadSwitcher.tsx
 @@ -0,0 +1,243 @@
@@ -1501,22 +1777,37 @@
 +}
 --- a/apps/mobile/src/features/threads/thread-command-output.tsx
 +++ b/apps/mobile/src/features/threads/thread-command-output.tsx
-@@ -3,7 +3,13 @@
+@@ -2,10 +2,26 @@
+ import type { EnvironmentId, ThreadId, TurnItemId } from "@t3tools/contracts";
  import { TERMINAL_PALETTES, terminalOutputSpans } from "@t3tools/shared/terminalOutput";
  import type React from "react";
- import { useMemo, useRef } from "react";
+-import { useMemo, useRef } from "react";
 -import { ScrollView, View } from "react-native";
-+import { ScrollView, Text as RNText, View } from "react-native";
++import { useLayoutEffect, useMemo, useRef, useState } from "react";
++import {
++  KeyboardAvoidingView,
++  Modal,
++  ScrollView,
++  Text as RNText,
++  View,
++  type TextLayoutEvent,
++} from "react-native";
++import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
++import { IconButton } from "../../components/ui/IconButton";
 +import { CopyTextButton } from "./CopyTextButton";
 +import { highlightCommand, type HighlightedLines, withTokenStarts } from "../../lib/highlights";
 +import {
 +  commandHighlightLanguage,
++  findCommandOutput,
 +  withVisibleControlCharacters,
 +} from "@t3tools/client-runtime/work-log/command-label";
  
- import { AppText as Text } from "../../components/ui/AppText";
+-import { AppText as Text } from "../../components/ui/AppText";
++import { AppText as Text, AppTextInput } from "../../components/ui/AppText";
  import { useServerConfigs } from "../../state/entities";
-@@ -19,12 +25,20 @@
+ import { orchestrationEnvironment } from "../../state/orchestration";
+ import { useEnvironmentQuery } from "../../state/query";
+@@ -19,12 +35,20 @@
  }
  
  /** Mount only while useCommandOutputStreaming holds; unmount to stop subscriptions for collapsed rows or other threads. */
@@ -1542,7 +1833,7 @@
    const gt = useGT();
    const { data, error } = useEnvironmentQuery(
      orchestrationEnvironment.v2.commandOutput({
-@@ -32,65 +46,169 @@
+@@ -32,65 +56,469 @@
        input: { threadId: props.threadId, itemId: props.itemId },
      }),
    );
@@ -1566,22 +1857,26 @@
 +function CommandCodeText({
 +  command,
 +  theme,
++  large,
 +}: {
++  readonly large?: boolean;
 +  readonly command: string;
 +  readonly theme: "light" | "dark";
 +}) {
-+  const code = withVisibleControlCharacters(command.trim());
++  const code = withVisibleControlCharacters(command);
 +  const lines = useMemo(
 +    () => highlightCommand(code, commandHighlightLanguage(code), theme),
 +    [code, theme],
 +  );
-+  return <HighlightedCodeText code={code} lines={lines} />;
++  return <HighlightedCodeText code={code} lines={lines} large={!!large} />;
 +}
 +
 +export function HighlightedCodeText({
 +  code,
 +  lines,
++  large,
 +}: {
++  readonly large?: boolean;
 +  readonly code: string;
 +  readonly lines: HighlightedLines | null;
 +}) {
@@ -1600,9 +1895,153 @@
 +    ];
 +  });
 +  return (
-+    <Text selectable className="font-mono text-2xs leading-normal text-foreground">
++    <Text
++      selectable
++      textBreakStrategy="simple"
++      className={
++        large
++          ? "font-mono text-xs leading-normal text-foreground"
++          : "font-mono text-2xs leading-normal text-foreground"
++      }
++    >
 +      {highlighted ?? code}
 +    </Text>
++  );
++}
++
++type OutputSearch = { query: string; index: number };
++
++type OutputLayout = {
++  lines: readonly Pick<TextLayoutEvent["nativeEvent"]["lines"][number], "text" | "y" | "height">[];
++  height: number;
++  top: number | null;
++  revealed: OutputSearch | null;
++};
++
++// Native lines include soft wraps. Wait for both viewport and banner geometry before scrolling.
++export function outputMatchScrollTop(
++  layout: OutputLayout,
++  search: OutputSearch | null,
++  start: number | undefined,
++) {
++  if (
++    !search ||
++    layout.revealed === search ||
++    start === undefined ||
++    !layout.height ||
++    layout.top === null
++  ) {
++    return undefined;
++  }
++  let end = 0;
++  for (const line of layout.lines) {
++    end += line.text.length;
++    if (start < end) return Math.max(0, layout.top + line.y - (layout.height - line.height) / 2);
++  }
++  return undefined;
++}
++
++function OutputText({
++  result,
++  search,
++  large,
++  multiline,
++  truncated,
++}: {
++  result: ReturnType<typeof findCommandOutput>;
++  search: OutputSearch | null;
++  large: boolean;
++  multiline: boolean;
++  truncated: boolean | undefined;
++}) {
+   const scrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
+   const followRef = useRef(true);
+-  const text = data?.output.text ?? "";
++  const layout = useRef<OutputLayout>({ lines: [], height: 0, top: null, revealed: null });
++  const reveal = () => {
++    const metrics = layout.current;
++    const y = outputMatchScrollTop(metrics, search, result.start);
++    if (result.start === undefined || y !== undefined) metrics.revealed = search;
++    if (y !== undefined) scrollRef.current?.scrollTo({ y, animated: false });
++  };
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reveal each user navigation once, even if the native text needs no new layout
++  useLayoutEffect(reveal, [reveal]);
++
++  return (
++    <ScrollView
++      ref={scrollRef}
++      nestedScrollEnabled
++      directionalLockEnabled
++      showsVerticalScrollIndicator
++      keyboardShouldPersistTaps="handled"
++      className={large ? "flex-1" : multiline ? "max-h-56" : "max-h-56 min-w-0 flex-1"}
++      scrollEventThrottle={16}
++      onLayout={(event) => {
++        const height = event.nativeEvent.layout.height;
++        if (height !== layout.current.height) layout.current.revealed = null;
++        layout.current.height = height;
++        reveal();
++      }}
++      onScroll={(event) => {
++        const { contentOffset, contentSize, layoutMeasurement } = event.nativeEvent;
++        followRef.current =
++          contentSize.height - contentOffset.y - layoutMeasurement.height <= FOLLOW_SLACK;
++      }}
++      onContentSizeChange={() => {
++        if (!search && followRef.current) scrollRef.current?.scrollToEnd({ animated: false });
++      }}
++    >
++      {truncated ? (
++        <Text className="pb-0.5 text-3xs text-foreground-muted">
++          <T>Earlier output not shown</T>
++        </Text>
++      ) : null}
++      <Text
++        selectable
++        textBreakStrategy="balanced"
++        className={
++          large
++            ? "font-mono text-xs leading-normal text-foreground"
++            : "font-mono text-2xs leading-normal text-foreground-muted"
++        }
++        onLayout={(event) => {
++          layout.current.top = event.nativeEvent.layout.y;
++          reveal();
++        }}
++        onTextLayout={
++          search
++            ? (event) => {
++                layout.current.lines = event.nativeEvent.lines;
++                reveal();
++              }
++            : undefined
++        }
++      >
++        {result.parts.map((span, index) =>
++          !span.match && span.style === null ? (
++            span.text
++          ) : (
++            // Spans never reorder and are rebuilt on each update.
++            // oxlint-disable-next-line react/no-array-index-key
++            <RNText key={index} style={span.style ?? undefined}>
++              {span.match ? (
++                <RNText
++                  className={
++                    span.match === "active"
++                      ? "bg-warning-foreground/40 underline"
++                      : "bg-warning-foreground/15"
++                  }
++                >
++                  {span.text}
++                </RNText>
++              ) : (
++                span.text
++              )}
++            </RNText>
++          ),
++        )}
++      </Text>
++    </ScrollView>
 +  );
 +}
 +
@@ -1615,11 +2054,11 @@
 +) {
 +  const gt = useGT();
 +  const { text, command, exitCode } = props;
-+  const compact = !!(props.repeatsLabel && text && command && !/[\r\n]/.test(command));
-+  const multiline = text.includes("\n");
-   const scrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
-   const followRef = useRef(true);
--  const text = data?.output.text ?? "";
++  const [page, setPage] = useState<"command" | "output" | null>(null);
++  const [search, setSearch] = useState<OutputSearch | null>(null);
++  const longCommand = !!command && (command.length > 72 || /[\r\n]/.test(command));
++  const compact = !!(props.repeatsLabel && text && command && !longCommand);
++  const multiline = text.length > 160 || text.includes("\n");
    const spans = useMemo(
      () => terminalOutputSpans(text, TERMINAL_PALETTES[props.themeAppearance]),
      [text, props.themeAppearance],
@@ -1638,6 +2077,171 @@
 -      </Text>
 -    );
 -  }
++  const plain = useMemo(() => findCommandOutput(spans, "", 0), [spans]);
++  const result = search ? findCommandOutput(spans, search.query, search.index) : plain;
++  const step = (index: number) => {
++    if (search && result.count) setSearch({ query: search.query, index });
++  };
++  const findLabel = gt`Find in output`;
++  const find = (
++    <IconButton
++      icon="magnifyingglass"
++      accessibilityLabel={findLabel}
++      onPress={() => {
++        setPage("output");
++        setSearch({ query: "", index: 0 });
++      }}
++    />
++  );
++  const copyCommand = command ? (
++    <CopyTextButton key="command" toolbar accessibilityLabel={gt`Copy command`} text={command} />
++  ) : null;
++  const copyOutput = (
++    <CopyTextButton key="output" toolbar accessibilityLabel={gt`Copy output`} text={text} />
++  );
++  const close = () => {
++    setSearch(null);
++    setPage(null);
++  };
++  const output = (
++    <OutputText
++      result={plain}
++      search={null}
++      large={false}
++      multiline={multiline}
++      truncated={props.truncated}
++    />
++  );
++  const exit = exitCode ? (
++    <Text
++      numberOfLines={1}
++      adjustsFontSizeToFit
++      className="font-mono text-2xs leading-normal text-danger-foreground"
++    >
++      exit {exitCode}
++    </Text>
++  ) : null;
++
++  const commandPage = page === "command" && !!command;
++  const expanded = page ? (
++    <Modal visible presentationStyle="fullScreen" animationType="slide" onRequestClose={close}>
++      <SafeAreaProvider style={{ flex: 1 }}>
++        <View className="flex-1 bg-screen">
++          <SafeAreaView style={{ flex: 1 }}>
++            <KeyboardAvoidingView behavior="padding" style={{ flex: 1 }}>
++              <View className="flex-row items-center border-b border-border-subtle bg-header px-1 py-1">
++                <IconButton icon="arrow.left" accessibilityLabel={gt`Back`} onPress={close} />
++                {command && text ? (
++                  <View className="min-w-0 flex-1 flex-row items-center justify-center gap-1">
++                    <IconButton
++                      icon="terminal"
++                      accessibilityLabel={gt`Command`}
++                      selected={commandPage}
++                      variant={commandPage ? "tonal" : "standard"}
++                      onPress={() => {
++                        setSearch(null);
++                        setPage("command");
++                      }}
++                    />
++                    <IconButton
++                      icon="text.alignleft"
++                      accessibilityLabel={gt`Output`}
++                      selected={!commandPage}
++                      variant={commandPage ? "standard" : "tonal"}
++                      onPress={() => setPage("output")}
++                    />
++                  </View>
++                ) : (
++                  <Text className="flex-1 px-2 font-t3-medium text-base" numberOfLines={1}>
++                    {commandPage ? gt`Command` : gt`Output`}
++                  </Text>
++                )}
++                {!!text && (
++                  <View className="min-w-12 items-center">
++                    {commandPage || search ? exit : find}
++                  </View>
++                )}
++                {commandPage ? copyCommand : copyOutput}
++              </View>
++              {search && (
++                <View className="flex-row items-center gap-1 border-b border-border-subtle pl-3">
++                  <AppTextInput
++                    autoFocus
++                    autoCapitalize="none"
++                    autoCorrect={false}
++                    accessibilityLabel={findLabel}
++                    placeholder={findLabel}
++                    className="min-h-11 min-w-0 flex-1 rounded-xl px-3 py-1.5"
++                    maxLength={200}
++                    returnKeyType="search"
++                    submitBehavior="submit"
++                    value={search.query}
++                    onChangeText={(query) => setSearch({ query, index: 0 })}
++                    onSubmitEditing={() => step(result.next)}
++                    onKeyPress={(event) => {
++                      if (event.nativeEvent.key === "Escape") setSearch(null);
++                    }}
++                  />
++                  <Text
++                    accessibilityLiveRegion="polite"
++                    numberOfLines={1}
++                    className={
++                      result.count
++                        ? "text-xs text-foreground-muted tabular-nums"
++                        : "text-xs text-danger-foreground tabular-nums"
++                    }
++                  >
++                    {result.label}
++                  </Text>
++                  <IconButton
++                    icon="chevron.up"
++                    accessibilityLabel={gt`Previous match`}
++                    disabled={!result.count}
++                    onPress={() => step(result.previous)}
++                  />
++                  <IconButton
++                    icon="chevron.down"
++                    accessibilityLabel={gt`Next match`}
++                    disabled={!result.count}
++                    onPress={() => step(result.next)}
++                  />
++                  <IconButton
++                    icon="xmark"
++                    accessibilityLabel={gt`Close search`}
++                    onPress={() => setSearch(null)}
++                  />
++                </View>
++              )}
++              {/* Keep both scroll positions when switching between the script and its output. */}
++              <View className="flex-1 px-3 py-2">
++                {command && (
++                  <ScrollView
++                    style={{ display: commandPage ? "flex" : "none" }}
++                    keyboardShouldPersistTaps="handled"
++                    showsVerticalScrollIndicator
++                  >
++                    <CommandCodeText command={command} theme={props.themeAppearance} large />
++                  </ScrollView>
++                )}
++                {!!text && (
++                  <View className={commandPage ? "hidden" : "flex-1"}>
++                    <OutputText
++                      result={result}
++                      search={search}
++                      large
++                      multiline={multiline}
++                      truncated={props.truncated}
++                    />
++                  </View>
++                )}
++              </View>
++            </KeyboardAvoidingView>
++          </SafeAreaView>
++        </View>
++      </SafeAreaProvider>
++    </Modal>
++  ) : null;
++
    return (
 -    <View className="pt-1.5">
 -      <ScrollView
@@ -1660,10 +2264,13 @@
 -        {data?.output.truncated ? (
 -          <Text className="pb-0.5 text-3xs text-foreground-muted">
 -            <T>Earlier output not shown</T>
-+    <View className="gap-1.5 py-1">
++    <View className="gap-1 py-1">
++      {/* Keep the row mounted so opening the modal preserves the feed layout. */}
++      {expanded}
 +      {command && !compact && (
-+        <View className="flex-row items-start gap-1.5">
++        <View className="flex-row items-center gap-1.5">
 +          <Text
++            style={{ alignSelf: longCommand ? "flex-start" : "center" }}
 +            className={
 +              exitCode
 +                ? "font-mono text-2xs leading-normal text-danger-foreground"
@@ -1682,6 +2289,9 @@
 -              // oxlint-disable-next-line react/no-array-index-key
 -              <Text key={index} style={span.style}>
 -                {span.text}
+-              </Text>
+-            ),
+-          )}
 +          <ScrollView
 +            nestedScrollEnabled
 +            directionalLockEnabled
@@ -1689,67 +2299,49 @@
 +          >
 +            <CommandCodeText command={command} theme={props.themeAppearance} />
 +          </ScrollView>
-+          <CopyTextButton accessibilityLabel={gt`Copy command`} text={command} buttonSize={28} />
++          {!longCommand && copyCommand}
 +        </View>
 +      )}
-+      {!!exitCode && (
-+        <Text className="font-mono text-2xs leading-normal text-danger-foreground">
-+          exit {exitCode}
-+        </Text>
++      {longCommand ? (
++        <View className="flex-row items-center justify-end gap-1">
++          <View className="flex-1">{exit}</View>
++          <IconButton
++            icon="arrow.up.left.and.arrow.down.right"
++            accessibilityLabel={gt`Expand command`}
++            onPress={() => setPage("command")}
++          />
++          {copyCommand}
++        </View>
++      ) : (
++        exit
 +      )}
 +      {text ? (
-+        <View className={multiline ? "gap-0.5" : "flex-row items-start gap-1.5"}>
-+          <ScrollView
-+            ref={scrollRef}
-+            nestedScrollEnabled
-+            directionalLockEnabled
-+            showsVerticalScrollIndicator
-+            className={multiline ? "max-h-56" : "max-h-56 min-w-0 flex-1"}
-+            scrollEventThrottle={16}
-+            onScroll={(event) => {
-+              const { contentOffset, contentSize, layoutMeasurement } = event.nativeEvent;
-+              followRef.current =
-+                contentSize.height - contentOffset.y - layoutMeasurement.height <= FOLLOW_SLACK;
-+            }}
-+            onContentSizeChange={() => {
-+              if (followRef.current) scrollRef.current?.scrollToEnd({ animated: false });
-+            }}
++        <View className={multiline ? "gap-0.5" : "flex-row items-center gap-1.5"}>
++          {output}
++          <View
++            className={
++              multiline
++                ? "flex-row flex-wrap items-center justify-end gap-1"
++                : "max-w-[65%] flex-row flex-wrap items-center justify-end gap-1"
++            }
 +          >
-+            {props.truncated ? (
-+              <Text className="pb-0.5 text-3xs text-foreground-muted">
-+                <T>Earlier output not shown</T>
-               </Text>
--            ),
--          )}
-+            ) : null}
-+            <Text
-+              selectable
-+              textBreakStrategy="balanced"
-+              className="font-mono text-2xs leading-normal text-foreground-muted"
-+            >
-+              {spans.map((span, index) =>
-+                span.style === null ? (
-+                  span.text
-+                ) : (
-+                  // Spans are rebuilt from scratch on every update and never reorder.
-+                  // oxlint-disable-next-line react/no-array-index-key
-+                  <Text key={index} style={span.style}>
-+                    {span.text}
-+                  </Text>
-+                ),
-+              )}
-+            </Text>
-+          </ScrollView>
-+          <View className={multiline ? "flex-row justify-end gap-2" : "flex-row gap-2"}>
++            {find}
++            {multiline && (
++              <IconButton
++                icon="arrow.up.left.and.arrow.down.right"
++                accessibilityLabel={gt`Expand output`}
++                onPress={() => setPage("output")}
++              />
++            )}
 +            {compact && command && (
 +              <CopyTextButton
++                toolbar
 +                accessibilityLabel={gt`Copy command`}
 +                text={command}
-+                buttonSize={28}
 +                icon="terminal"
 +              />
 +            )}
-+            <CopyTextButton accessibilityLabel={gt`Copy output`} text={text} buttonSize={28} />
++            {copyOutput}
 +          </View>
 +        </View>
 +      ) : props.fallback ? (
@@ -1928,7 +2520,7 @@
 +});
 --- /dev/null
 +++ b/apps/mobile/src/features/threads/thread-visit-history.ts
-@@ -0,0 +1,186 @@
+@@ -0,0 +1,193 @@
 +import type { ToolCallVisibility } from "@t3tools/contracts/settings";
 +import type { ScopedThreadRef } from "@t3tools/contracts";
 +import { MOBILE_MOTION } from "../../lib/designTokens";
@@ -1995,7 +2587,7 @@
 +  queued: number;
 +  toolCallVisibility: ToolCallVisibility;
 +};
-+export type RecentChat = { ref: ScopedThreadRef; frame?: PreviewFrame };
++export type RecentChat = { ref: ScopedThreadRef; frame?: PreviewFrame; seenAt?: number };
 +
 +// The live page can leave the deck without unmounting the composer under it.
 +export function afterRemoval(items: RecentChat[], index: number, live: number, center: number) {
@@ -2071,6 +2663,13 @@
 +      entries = entries.filter(keep);
 +      pending = undefined;
 +    },
++    lastSeen(ref: ScopedThreadRef) {
++      return recent.find((entry) => same(entry.ref, ref))?.seenAt;
++    },
++    markSeen(ref: ScopedThreadRef, time: number) {
++      const item = recent.find((entry) => same(entry.ref, ref));
++      if (item && Number.isFinite(time)) item.seenAt = Math.max(item.seenAt ?? 0, time);
++    },
 +    record(ref: ScopedThreadRef, frame: PreviewFrame) {
 +      const item = recent.find((entry) => same(entry.ref, ref));
 +      if (item) item.frame = frame;
@@ -2117,7 +2716,20 @@
 +}
 --- a/apps/mobile/src/features/threads/thread-work-log.tsx
 +++ b/apps/mobile/src/features/threads/thread-work-log.tsx
-@@ -18,7 +18,7 @@
+@@ -1,4 +1,11 @@
+-import { activityDuration, activityStartedAt, formatActivityDuration } from "@t3tools/client-runtime/work-log/turn-activity";
++import {
++  activityCommandLabel,
++  activityDuration,
++  activityStartedAt,
++  formatActivityDuration,
++  retryCountdown,
++  retryPresentation,
++} from "@t3tools/client-runtime/work-log/turn-activity";
+ import { useContext } from "react";
+ import { ProgressClock } from "../../ProgressClock";
+ import { toServerClock } from "@t3tools/client-runtime/clock";
+@@ -18,7 +25,7 @@
  } from "./work-log-layout";
  import { QuestionAnswerHistory } from "./QuestionAnswerHistory";
  import { McpSignInSheet, type McpSignInTarget } from "./McpSignInSheet";
@@ -2126,7 +2738,18 @@
  import {
    getQuestionAnswerPreview,
    hasQuestionAnswer,
-@@ -49,7 +49,6 @@
+@@ -36,9 +43,9 @@
+   useEffect,
+   useId,
+   useLayoutEffect,
+-  useMemo,
+   useRef,
+   useState,
++  useSyncExternalStore,
+   type ComponentProps,
+   type ReactNode,
+ } from "react";
+@@ -49,7 +56,6 @@
    Pressable,
    ScrollView,
    StyleSheet,
@@ -2134,7 +2757,7 @@
    useAnimatedValue,
    View,
  } from "react-native";
-@@ -72,12 +71,6 @@
+@@ -72,12 +78,6 @@
  import { useAtomCommand } from "../../state/use-atom-command";
  import { toolActivityFaviconUrl } from "@t3tools/shared/favicon";
  import { useMarkdownCodeHighlight } from "./markdownCodeHighlightState";
@@ -2147,7 +2770,15 @@
  import { AppText as Text } from "../../components/ui/AppText";
  import { T3Wordmark } from "../../components/T3Wordmark";
  import { BrowserAppIcon } from "./BrowserAppIcon";
-@@ -956,49 +949,6 @@
+@@ -316,6 +316,7 @@
+           props.textClassName,
+         )}
+         numberOfLines={1}
++        ellipsizeMode="middle"
+         onTextLayout={props.onTextLayout}
+       >
+         {props.label}
+@@ -956,49 +957,6 @@
    return <HighlightedCodeText code={code} lines={lines} />;
  }
  
@@ -2197,7 +2828,7 @@
  // Rows that aren't sign-in notices read this, so every row reads an atom.
  const NOT_SIGNED_IN = Atom.make(false);
  const NO_TARGET_ENVIRONMENT = Atom.make(null);
-@@ -1095,6 +1045,7 @@
+@@ -1095,6 +1053,7 @@
      threadEnvironment.mcpSignInStart.permissionAtom(props.environmentId),
    );
    const [mcpSignInOpen, setMcpSignInOpen] = useState(false);
@@ -2205,7 +2836,40 @@
    const signInNotice = row.projectedItem.item;
    const mcpSignedIn = useAtomValue(
      signInNotice.type === "system_notice" && signInNotice.mcpSignIn !== undefined
-@@ -1244,10 +1195,7 @@
+@@ -1114,6 +1073,7 @@
+       : null,
+   );
+   const failureItem = row.projectedItem.item;
++  const retry = failureItem.type === "error" ? retryPresentation(failureItem, !!row.live, messages) : null;
+   if (failureItem.type === "error" && failureItem.status === "failed") {
+     const warning = failureItem.failure.class === "usage_limit";
+     const timestamp = new Date(row.createdAt);
+@@ -1132,12 +1092,13 @@
+         ? gt`Usage limit reached. Retry after ${{ resetTime }}.`
+         : gt`Usage limit reached.`
+       : row.summary;
++    const failureLabel = retry ? label + " · " + retry.progress : label;
+     const errorRow = (
+       <WorkLogPressable
+         accessibilityLabel={
+           warning
+-            ? label
+-            : gt`${{ summary: row.summary }}: ${{ message: failureItem.failure.message }}`
++            ? failureLabel
++            : gt`${{ summary: failureLabel }}: ${{ message: failureItem.failure.message }}`
+         }
+         accessibilityHint={gt`Long press to copy.`}
+         onLongPress={() => props.onCopyRow(row.id, row.getCopyText())}
+@@ -1158,7 +1119,7 @@
+                   : "min-w-0 flex-1 font-t3-medium text-sm text-adaptive-rose-600-400"
+               }
+             >
+-              {label}
++              {failureLabel}
+             </Text>
+             {props.copied ? (
+               <Text className="pr-1 font-t3-medium text-3xs text-adaptive-emerald-600-400">
+@@ -1244,10 +1205,7 @@
            : expanded && shownItem.type === "web_search"
              ? toolCallLines({ args: { query: shownItem.patterns?.join(", ") } })
              : null;
@@ -2217,7 +2881,7 @@
    const fullDetail =
      expanded &&
      !reasoning &&
-@@ -1279,12 +1227,6 @@
+@@ -1279,24 +1237,23 @@
                  ? gt`Output is no longer available.`
                  : gt`Loading output…`
                : null;
@@ -2228,20 +2892,82 @@
 -      </Text>
 -    );
    const toolPresentation = resolveWorkEntryToolPresentation(row.workEntry, undefined, messages);
++  const commandTitle = command && !row.groupStandIn && command.input.trim()
++    ? activityCommandLabel(command.input) : undefined;
    const previewText =
-     row.preview?.label ?? readTitle ?? row.groupStandIn?.label ?? workEntryRowLabel(row.workEntry, false, messages);
-@@ -1297,6 +1239,7 @@
-   const accessiblePreview = [previewText, answerPreview].filter(Boolean).join(": ");
+-    row.preview?.label ?? readTitle ?? row.groupStandIn?.label ?? workEntryRowLabel(row.workEntry, false, messages);
++    retry?.label ?? commandTitle ?? row.preview?.label ?? readTitle ?? row.groupStandIn?.label ?? workEntryRowLabel(row.workEntry, false, messages);
+   const answerPreview = row.workEntry.questionAnswer
+     ? getQuestionAnswerPreview(
+         row.workEntry.questionAnswer,
+         userInputRequestQuestions(row.projectedItem.item),
+       )
+     : null;
+-  const accessiblePreview = [previewText, answerPreview].filter(Boolean).join(": ");
++  const accessiblePreview = retry
++    ? [retry.label, retry.reason, retry.progress].filter(Boolean).join(" · ")
++    : [previewText, answerPreview].filter(Boolean).join(": ");
    const displayText =
-     row.preview?.label ?? readTitle ?? row.groupStandIn?.label ?? workEntryRowLabel(row.workEntry, expanded, messages);
+-    row.preview?.label ?? readTitle ?? row.groupStandIn?.label ?? workEntryRowLabel(row.workEntry, expanded, messages);
++    retry?.label ?? commandTitle ?? row.preview?.label ?? readTitle ?? row.groupStandIn?.label ?? workEntryRowLabel(row.workEntry, expanded, messages);
 +  const sameCommand = !!command && displayText === command.input.trim() && displayText.length <= 72;
    const isSystemNotice = row.projectedItem.item.type === "system_notice";
    const isUsageLimit =
      row.projectedItem.item.type === "error" &&
-@@ -1451,6 +1394,10 @@
+@@ -1320,6 +1277,7 @@
+           <Pressable
+             accessibilityRole="button"
+             accessibilityLabel={branch.collapsed ? gt`Expand tool branch` : gt`Collapse tool branch`}
++            accessibilityValue={{ text: branch.children + " " + (branch.children === 1 ? gt`Tool call` : gt`Tool calls`) }}
+             accessibilityState={{ expanded: !branch.collapsed, disabled: branch.filtered }}
+             disabled={branch.filtered}
+             onPress={() => props.onToggleBranch(branch.toggleId, props.anchorKey)}
+@@ -1333,11 +1291,12 @@
+                 tintColor={props.iconSubtleColor}
+               />
+             ) : null}
++            <SymbolView name="wrench.and.screwdriver" size={14} tintColor={props.iconSubtleColor} />
+             <Text numberOfLines={1} className={cn(
+               "shrink font-t3-medium text-xs tabular-nums",
+               row.live ? "text-primary-text" : "text-foreground-muted",
+             )}>
+-              {branch.children} {branch.children === 1 ? gt`Tool call` : gt`Tool calls`}
++              {branch.children}
+             </Text>
+             {branch.collapsed && branch.failed > 0 ? (
+               <Text numberOfLines={1} className="text-xs tabular-nums text-danger-foreground">
+@@ -1413,7 +1372,25 @@
+         }}
+         onLongPress={() => props.onCopyRow(row.id, row.getCopyText())}
+       >
+-        {row.live && !failed ? (
++        {retry ? (
++          <>
++            <WorkLogIconSlot>
++              <WorkLogIcon
++                icon={retry.running ? "arrow.clockwise" : failureItem.status === "completed" ? "checkmark" : failureItem.status === "failed" ? "exclamationmark.triangle" : "stop.fill"}
++                color={props.iconSubtleColor}
++                colorClassName={retry.running ? "accent-warning-foreground"
++                  : failureItem.status === "completed" ? "accent-adaptive-emerald-600-400"
++                  : failureItem.status === "failed" ? "accent-danger-foreground" : undefined}
++              />
++            </WorkLogIconSlot>
++            <WorkLogLabel>
++              {retry.progress}{retry.reason ? " · " + retry.reason : null}
++            </WorkLogLabel>
++            {retry.deadline !== null && !props.copied ? (
++              <RetryCountdown environmentId={props.environmentId} deadline={retry.deadline} />
++            ) : null}
++          </>
++        ) : row.live && !failed ? (
+           <ShimmeringWorkContent
+             environmentId={props.environmentId}
+             icon={icon}
+@@ -1451,6 +1428,11 @@
                )}
              </WorkLogIconSlot>
              <WorkLogLabel
++              command={!!commandTitle}
 +              onTextLayout={expanded && sameCommand ? (event) => {
 +                const lines = event.nativeEvent.lines;
 +                setFitsLabel(lines.length === 1 && lines[0]?.text === displayText);
@@ -2249,7 +2975,19 @@
                tone={isUsageLimit ? "warning" : iconIsDestructive || failed ? "danger" : "default"}
              >
                {displayText}
-@@ -1568,7 +1515,28 @@
+@@ -1484,7 +1466,10 @@
+               {mcpSignedIn ? <T>Signed in</T> : <T>Sign in</T>}
+             </Text>
+           ) : null}
+-          {row.preview && row.live && !props.copied ? (
++          {!!command?.exitCode && !expanded && !props.copied && !row.groupStandIn && (
++            <Text className="pr-1 font-t3-medium text-xs tabular-nums text-danger-foreground">exit {command.exitCode}</Text>
++          )}
++          {(row.preview || commandTitle) && row.live && !props.copied ? (
+             <ActivityTimer environmentId={props.environmentId} startedAt={activityStartedAt(row.workEntry)} />
+           ) : null}
+           {duration && !props.copied ? (
+@@ -1568,7 +1553,28 @@
                </View>
              ))}
            </FilePreviewGallery>
@@ -2279,7 +3017,7 @@
              nestedScrollEnabled
              directionalLockEnabled
              showsVerticalScrollIndicator
-@@ -1579,13 +1547,6 @@
+@@ -1579,13 +1585,6 @@
                props.renderReasoning(reasoning.text)
              ) : call ? (
                [
@@ -2293,7 +3031,7 @@
                  ...(call.args ?? []).map((argument) => {
                    const { key, text, inlineJson } = argument;
                    const language = toolArgumentLanguage(
-@@ -1664,18 +1625,14 @@
+@@ -1664,18 +1663,14 @@
                  )}
                </Text>
              ) : null}
@@ -2320,26 +3058,66 @@
            ) : null}
          </Animated.View>
        ) : null}
+@@ -1798,6 +1793,25 @@
+   );
+ }
+
++function RetryCountdown(props: { environmentId: EnvironmentId; deadline: number }) {
++  const active = useAppActive();
++  const focused = useIsFocused();
++  const gt = useGT();
++  const clock = retryCountdown(props.environmentId, props.deadline);
++  const seconds = useSyncExternalStore(
++    active && focused ? clock.subscribe : subscribeNever,
++    clock.getSnapshot,
++    clock.getSnapshot,
++  );
++  return seconds > 0 ? (
++    <Text numberOfLines={1} className="max-w-[25%] text-xs tabular-nums text-warning-foreground">
++      {gt`${{ seconds }}s`}
++    </Text>
++  ) : null;
++}
++
++const subscribeNever = () => () => undefined;
++
+ function ActivityTimer({ environmentId, startedAt }: { environmentId: EnvironmentId; startedAt: string }) {
+   const now = toServerClock(environmentId, useVisibleSecondClock(true));
+   const elapsed = Math.max(0, now - Date.parse(startedAt));
+@@ -1839,7 +1853,7 @@
+           )
+         }
+         iconSubtleColor={props.iconSubtleColor}
+-        label={label}
++        label={props.providerStartingLabel ?? props.label ?? ""}
+         showIcon
+       />
+       {clock && !props.providerStartingLabel && !props.label ? (
 --- a/apps/mobile/src/features/threads/work-log-layout.tsx
 +++ b/apps/mobile/src/features/threads/work-log-layout.tsx
-@@ -63,14 +63,17 @@
+@@ -63,16 +63,21 @@
  
  export function WorkLogLabel({
    children,
 +  onTextLayout,
    tone = "default",
++  command = false,
  }: {
    children: ReactNode;
 +  onTextLayout?: ComponentProps<typeof Text>["onTextLayout"];
    tone?: "default" | "danger" | "warning";
++  command?: boolean;
  }) {
    return (
      <Text
        selectable={false}
 +      onTextLayout={onTextLayout}
        numberOfLines={1}
-       ellipsizeMode="tail"
+-      ellipsizeMode="tail"
++      ellipsizeMode={command ? "middle" : "tail"}
        className={cn(
+         "min-w-0 flex-1 text-sm text-foreground-muted",
+         tone === "danger" && "font-t3-medium text-adaptive-rose-600-400",
 --- a/apps/mobile/src/state/sharedComposerDraft.ts
 +++ b/apps/mobile/src/state/sharedComposerDraft.ts
 @@ -102,7 +102,7 @@
@@ -2825,12 +3603,13 @@
        "expo.modules.t3nativecontrols.T3KeyboardCommandsModule",
 --- a/apps/mobile/vite.config.ts
 +++ b/apps/mobile/vite.config.ts
-@@ -5,6 +5,8 @@
+@@ -5,6 +5,9 @@
  
  const reactTests = [
    "src/TurnChanges.test.tsx",
 +  "src/features/threads/thread-switcher-input.test.tsx",
 +  "src/features/threads/RecentChatRefresh.test.tsx",
++  "src/features/threads/ConversationNavigator.test.tsx",
    "src/features/threads/PiSheet.test.tsx",
    "src/features/browser/LocalPreviewRouteScreen.test.tsx",
    "src/features/threads/LinkedThreadSheet.test.tsx",
@@ -2894,7 +3673,16 @@
              label: gt`Undo`,
 --- a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
 +++ b/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
-@@ -42,6 +42,7 @@
+@@ -9,6 +9,8 @@
+ } from "./goalTaskSnapshots";
+ import { PiQueue, usePiQueue } from "./PiQueue";
+ import { PiContext } from "./PiContext";
++import { piSummary } from "./piSummary";
++import { AppText } from "../../components/ui/AppText";
+ import { PiSheet } from "./PiSheet";
+ import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
+ import { prepareSharedComposer, readSharedComposer } from "../../state/sharedComposerDraft";
+@@ -42,6 +44,7 @@
  import { threadHandoffClosesComposer } from "@t3tools/client-runtime/state/peerLinks";
  import { ThreadHandoffCard } from "./ThreadHandoffCard";
  import { useFocusEffect, useIsFocused, useNavigation } from "@react-navigation/native";
@@ -2902,7 +3690,7 @@
  import { useAppActive } from "../../lib/appState";
  import {
    effectiveSnoozed,
-@@ -110,6 +111,8 @@
+@@ -110,6 +113,8 @@
  import * as Haptics from "expo-haptics";
  import {
    useCallback,
@@ -2911,7 +3699,31 @@
    useEffect,
    useEffectEvent,
    useRef,
-@@ -376,7 +379,8 @@
+@@ -185,6 +190,7 @@
+ import type { QueuedThreadMessage } from "../../state/thread-outbox-model";
+ import { scopedThreadKey } from "../../lib/scopedEntities";
+ import {
++  requestThreadMessageJump,
+   finishThreadMessageJump,
+   pendingThreadMessageJump,
+   subscribeThreadMessageJump,
+@@ -244,6 +250,7 @@
+ } from "./ThreadComposer";
+ import { ComposerPopoverHost } from "./ComposerPopoverHost";
+ import { ThreadFeed, type ThreadFeedHistoryControls } from "./ThreadFeed";
++import { ConversationNavigator } from "./ConversationNavigator";
+ import { WorkspaceMutationIdProvider } from "./WorkspaceMutationIdProvider";
+ import { useThreadTurnSubagents } from "./ThreadAgentsSheet";
+ import { ComposerQueuedEditBanner } from "./ComposerQueuedEdit";
+@@ -258,6 +265,7 @@
+ import { voiceInputBlocksSubmission } from "@t3tools/client-runtime/voice-input";
+
+ export interface ThreadDetailScreenProps {
++  readonly conversationRef?: React.RefObject<(() => void) | null>;
+   readonly draftMode?: {
+     /** viewportHeight excludes the composer so draft chrome can resize it without feedback. */
+     readonly content: (
+@@ -376,7 +384,8 @@
  function ThreadViewEffects(props: { readonly threadRef: ScopedThreadRef | null; readonly detailLive: boolean }) {
    const screenIsFocused = useIsFocused();
    const appIsActive = useAppActive();
@@ -2921,7 +3733,41 @@
    useAtomMount(threadVisitTracker(props.detailLive ? threadRef : null));
    const config = useEnvironmentServerConfig(threadRef?.environmentId ?? null);
    const theme = useHtmlRenderTheme();
-@@ -1210,6 +1214,19 @@
+@@ -853,30 +862,10 @@
+   const queue = props.extensionStatuses?.find((status) => status.key === "queue")?.queueMessages;
+   const context = props.extensionStatuses?.find((status) => status.piContext)?.piContext;
+   const pi = usePiQueue(props.selectedThread, queue, props.canOperateThread);
+-  const currentTask = goalTasks?.tasks.find((task) => task.id === goalTasks.currentTaskId);
+-  const summary = [
+-    props.extensionStatuses?.find((status) => status.key === "envy-freehand-edit")?.text,
+-    queue?.total ? (queue.paused ? "Paused " : "Queue ") + queue.total : null,
+-    context?.tokens != null && context.contextWindow
+-      ? Math.round((100 * context.tokens) / context.contextWindow) + "%"
+-      : null,
+-    goalTasks
+-      ? goalTasks.completed + "/" + goalTasks.total + " " + (currentTask?.title ?? goalTasks.title)
+-      : null,
+-  ]
+-    .filter(Boolean)
+-    .join(" · ");
+-  const statuses = props.extensionStatuses?.filter(
+-    (status) =>
+-      status.key === "envy-freehand-edit" ||
+-      status.key === "goal" ||
+-      status.piContext !== undefined ||
+-      (status.queueMessages?.total ?? 0) !== 0,
+-  );
+-  const extensionStatus = statuses?.length
++  const freehand = props.extensionStatuses?.find((status) => status.key === "envy-freehand-edit")?.text;
++  const extensionStatus = pi.draft || queue?.total || goalTasks || context || freehand
+     ? {
+-        label:
+-          "Pi · " + (summary || statuses.map((status) => status.text).join(" · ")),
++        ...piSummary(queue, goalTasks, context, pi.recovering, freehand),
+         onPress: pi.show,
+       }
+     : null;
+@@ -1210,6 +1199,19 @@
        current !== null && Math.abs(current - width) <= 1 ? current : width,
      );
    };
@@ -2941,7 +3787,31 @@
    const screenAreaHeight = screenHeight ?? windowHeight;
    const draftViewportHeight = screenAreaHeight - navigationHeaderHeight - liveKeyboardHeight;
    // The question card reads the keyboard frame on the UI thread, in the same frame the sticky
-@@ -1752,8 +1769,7 @@
+@@ -1630,6 +1632,23 @@
+         detailLive={detailLive}
+       />
+       {!usesNativeWorkspaceColumns ? <NativeLayoutObserver onChange={setScreenMetrics} /> : null}
++      {Platform.OS === "android" && props.conversationRef && props.selectedThreadDetailRef && !props.draftMode && showContent && (
++        <ConversationNavigator
++          openRef={props.conversationRef}
++          thread={props.selectedThreadDetailRef}
++          live={detailLive}
++          visitedAt={props.selectedThread.lastVisitedAt}
++          updatedAt={props.selectedThread.updatedAt}
++          feed={selectedThreadFeed}
++          projection={progressProjection}
++          history={props.historyControls}
++          position={() => readingPosition(listRef.current?.getState())}
++          jump={(id) => requestThreadMessageJump(selectedThreadKey, id)}
++          end={handleScrollToEnd}
++          visible={!isKeyboardVisible && !questionInFlow && !props.activePendingApproval && !props.activePendingUserInput}
++        />
++      )}
++
+       {props.draftMode ? (
+         props.draftMode.content(
+           navigationHeaderHeight,
+@@ -1752,8 +1771,7 @@
                    contentBottomInset={
                      questionInFlow
                        ? 0
@@ -2951,6 +3821,50 @@
                    }
                    contentMaxWidth={contentMaxWidth}
                    historyControls={props.historyControls}
+@@ -1868,6 +1886,7 @@
+                     }
+                     showScrollToEnd={showScrollToEndButton}
+                     onScrollToEnd={handleScrollToEnd}
++                    onOpenConversation={Platform.OS === "android" && props.conversationRef ? () => props.conversationRef?.current?.() : undefined}
+                     agents={agentsSegment}
+                     onOpenAgents={() => {
+                       Keyboard.dismiss();
+@@ -2120,6 +2139,7 @@
+                             : gt`Ask anything`
+                         }
+                         contentMaxWidth={contentMaxWidth}
++                        editorViewportHeight={props.activePendingApproval || props.activePendingUserInput || usageLimitsOpen || props.draftMode ? 0 : draftViewportHeight}
+                         draftControls={props.draftMode?.controls(draftViewportHeight)}
+                         connectionState={props.connectionStateLabel}
+                         environmentLabel={props.environmentLabel}
+@@ -2209,9 +2229,25 @@
+       {pi.open ? (
+         <PiSheet
+           onClose={pi.close}
+-          dismissDisabled={pi.busy || (!!pi.mine && !pi.readOnly)}
++          prioritizeQueue={!!pi.mine || !!pi.draft || !goalTasks?.currentTaskId}
++          dismissDisabled={pi.busy || pi.moving || (!!pi.mine && !pi.readOnly)}
+         >
+-          <PiQueue model={pi} />
++          <PiQueue model={pi} restore={(text) => {
++            if (!canCiteAssistantText || !props.composerDraftKey || props.queuedRunEdit ||
++                props.activePendingUserInput || props.activePendingApproval) {
++              Dialog.alert("Pi queue", "Finish the current request or copy the edit first.");
++              return false;
++            }
++            const local = getComposerDraftSnapshot(props.composerDraftKey).text;
++            const next = local ? local + "\n\n" + text : text;
++            if (!assistantCitationDraftWithinLimit(next)) {
++              Dialog.alert("Pi queue", "Combined draft is too long. Copy the edit instead.");
++              return false;
++            }
++            props.onChangeDraftMessage(next);
++            return getComposerDraftSnapshot(props.composerDraftKey).text === next;
++          }} />
++          {freehand ? <AppText className="py-2 text-sm text-foreground">{freehand}</AppText> : null}
+           {goalTasks ? <GoalTasks key={goalTasks.goalId} goal={goalTasks} /> : null}
+           {context ? <PiContext usage={context} /> : null}
+         </PiSheet>
 --- /dev/null
 +++ b/apps/mobile/src/features/threads/RecentChatActions.tsx
 @@ -0,0 +1,115 @@
@@ -3953,3 +4867,2395 @@
      dependencies:
        react: 19.3.0
        use-sync-external-store: 1.7.0(react@19.3.0)
+--- a/apps/mobile/src/components/ComposerSurface.tsx
++++ b/apps/mobile/src/components/ComposerSurface.tsx
+@@ -44,7 +44,7 @@
+ // Room under the expanded editor for the toolbar row.
+ const EXPANDED_EDITOR_BOTTOM = 52;
+
+-export function useCompactComposerEditor(text: ScaledTextRole, value: string, animate: boolean) {
++export function useCompactComposerEditor(text: ScaledTextRole, value: string, animate: boolean, expandedHeight = 0) {
+   const [contentSize, setContentSize] = useState({ width: 0, height: 0 });
+   const [compactWidth, setCompactWidth] = useState(0);
+   const contentHeight = contentSize.height;
+@@ -54,13 +54,13 @@
+   const inset =
+     Platform.OS === "android" ? COLLAPSED_EDITOR_DEFAULT_INSET : collapsedEditorInset(text);
+   const minimum = Math.max(INLINE_EDITOR_HEIGHT, Math.ceil(text.lineHeight) + 2 * inset);
+-  const height = Math.max(
++  const height = expandedHeight > 0 ? Math.max(minimum, expandedHeight) : Math.max(
+     minimum,
+     Math.min(text.lineHeight * 4 + 2 * inset, contentHeight + 2 * inset),
+   );
+   // A line that fits the expanded editor may still overflow its compact slot.
+   // Compare its measured width too so widening cannot trigger a collapse loop.
+-  const isExpanded =
++  const isExpanded = expandedHeight > 0 ||
+     value.length > 0 &&
+     (contentHeight > text.lineHeight * 1.5 ||
+       (compactWidth > 0 && contentSize.width > compactWidth));
+--- a/apps/mobile/src/components/ui/Sheet.android.tsx
++++ b/apps/mobile/src/components/ui/Sheet.android.tsx
+@@ -16,6 +16,7 @@
+     <FormSheet
+       isOpen={isOpen}
+       detents={[0.5, 0.9]}
++      initialDetentIndex={props.startExpanded ? 1 : 0}
+       prefersGrabberVisible={false}
+       preventNativeDismiss={props.dismissDisabled}
+       nativeContainerStyle={containerStyle}
+--- a/apps/mobile/src/components/ui/Sheet.types.ts
++++ b/apps/mobile/src/components/ui/Sheet.types.ts
+@@ -3,6 +3,7 @@
+ export interface SheetProps {
+   readonly title: string;
+   readonly children: ReactNode;
++  readonly startExpanded?: boolean;
+   readonly onClose: () => void;
+   /** Blocks the close button and the swipe, such as while a submit is in flight. */
+   readonly dismissDisabled?: boolean;
+--- a/apps/mobile/src/features/settings/components/SettingsDragHandle.tsx
++++ b/apps/mobile/src/features/settings/components/SettingsDragHandle.tsx
+@@ -7,6 +7,7 @@
+
+ export function SettingsDragHandle(props: {
+   readonly title: string;
++  readonly longPress?: boolean;
+   readonly canMoveUp: boolean;
+   readonly canMoveDown: boolean;
+   readonly onStart: () => void;
+@@ -25,6 +26,7 @@
+   const [gesture] = useState(() =>
+     Gesture.Pan()
+       .minDistance(0)
++      .activateAfterLongPress(props.longPress ? 300 : 0)
+       .shouldCancelWhenOutside(false)
+       .runOnJS(true)
+       .onStart(() => onStart())
+--- a/apps/mobile/src/features/threads/GoalTasksSheet.tsx
++++ b/apps/mobile/src/features/threads/GoalTasksSheet.tsx
+@@ -1,4 +1,5 @@
+ import type { OrchestrationV2GoalTasks } from "@t3tools/contracts";
++import { usePiFocus } from "./usePiFocus";
+ import { useState } from "react";
+ import { Pressable, View } from "react-native";
+ import { AppText as Text } from "../../components/ui/AppText";
+@@ -80,6 +81,7 @@
+ }
+
+ export function GoalTasks(props: { readonly goal: OrchestrationV2GoalTasks }) {
++  const focus = usePiFocus(false);
+   const [expanded, setExpanded] = useState(false);
+   const [overrides, setOverrides] = useState<Record<string, boolean>>({});
+   const currentIndex = props.goal.tasks.findIndex((task) => task.id === props.goal.currentTaskId);
+@@ -141,7 +143,9 @@
+         </View>
+         <View className="flex-row flex-wrap items-center gap-2">
+           <SymbolView name={status.icon} size={16} tintColorClassName={status.tint} />
+-          <Text className={"shrink text-xs " + status.text}>{status.label}</Text>
++          {(props.goal.status === "blocked" || props.goal.status === "budget_limited") && (
++            <Text className={"shrink text-xs " + status.text}>{status.label}</Text>
++          )}
+           <Text className="ms-auto text-xs tabular-nums text-foreground-secondary">
+             {props.goal.completed} / {props.goal.total}
+           </Text>
+@@ -211,6 +215,7 @@
+             return phase ? (
+               <Pressable
+                 key={task.id}
++                ref={current ? focus : undefined}
+                 accessibilityRole="button"
+                 accessibilityLabel={description}
+                 accessibilityState={{ expanded: rowExpanded }}
+@@ -222,7 +227,7 @@
+                 {content}
+               </Pressable>
+             ) : (
+-              <View key={task.id} accessible accessibilityLabel={description}>
++              <View key={task.id} ref={current ? focus : undefined} accessible accessibilityLabel={description}>
+                 {content}
+               </View>
+             );
+--- a/apps/mobile/src/features/threads/PiQueue.tsx
++++ b/apps/mobile/src/features/threads/PiQueue.tsx
+@@ -16,37 +16,39 @@
+ import { uuidv4 } from "../../lib/uuid";
+ import { threadEnvironment } from "../../state/threads";
+ import { useAtomCommand } from "../../state/use-atom-command";
++import { SettingsDragHandle } from "../settings/components/SettingsDragHandle";
++import { CopyTextButton } from "./CopyTextButton";
++import { usePiFocus } from "./usePiFocus";
+ import { parsePiQueueComposerCommand } from "./piQueueCommands";
+
+ type Queue = OrchestrationV2QueueMessages;
+ type Action = Omit<ProviderQueueControl, "revision">;
++type EditDraft = { id: string; text: string; original: string; owner: string };
++// ThreadDetailBody remounts on chat switches. Keep pending edits in memory only.
++const unsaved = new Map<string, EditDraft>();
+ type QueueStatus = "next" | "held" | "pending" | "running" | "failed";
+
+ const QUEUE_STATUS_META = {
+-  next: { label: "Next", icon: "play", tint: "accent-primary-text", text: "text-primary-text" },
++  next: { label: "Next", icon: "play", tint: "accent-primary-text" },
+   held: {
+     label: "Held",
+     icon: "pause",
+     tint: "accent-warning-foreground",
+-    text: "text-warning-foreground",
+   },
+   pending: {
+     label: "Pending",
+     icon: "circle.dashed",
+     tint: "accent-icon-muted",
+-    text: "text-foreground-secondary",
+   },
+   running: {
+     label: "Running",
+     icon: "terminal",
+     tint: "accent-adaptive-sky-600-400",
+-    text: "text-adaptive-sky-700-300",
+   },
+   failed: {
+     label: "Failed",
+     icon: "exclamationmark.circle",
+     tint: "accent-danger-foreground",
+-    text: "text-danger-foreground",
+   },
+ } as const;
+
+@@ -64,16 +66,26 @@
+   enabled: boolean,
+ ) {
+   const [open, setOpen] = useState(false);
+-  const [owner, setOwner] = useState<string | null>(null);
++  const threadKey = JSON.stringify([thread.environmentId, thread.id]);
++  const [owner, setOwner] = useState<string | null>(() => unsaved.get(threadKey)?.owner ?? null);
+   const [busy, setBusy] = useState(false);
+   const pending = useRef(false);
++  const [draft, updateDraft] = useState<EditDraft | null>(() => unsaved.get(threadKey) ?? null);
++  const setDraft = (next: EditDraft | null) => {
++    if (next) unsaved.set(threadKey, next);
++    else unsaved.delete(threadKey);
++    updateDraft(next);
++  };
++  const [move, setMove] = useState<{ id: string; target: number; revision: string; expected: string[] } | null>(null);
+   const command = useAtomCommand(threadEnvironment.controlProviderQueue, { reportFailure: false });
+   const providerThreadId = thread.activeProviderThreadId;
+   const plan = queue?.plan;
+   const editor = plan?.editor;
+-  const mine = editor && editor.owner === owner ? editor : null;
++  const mine = editor && editor.owner === owner && (!draft || draft.id === editor.id) &&
++    queue?.items.some((row) => row.id === editor.id) ? editor : null;
+   const readOnly = !enabled || !providerThreadId || !plan;
+-  const locked = readOnly || busy || !!editor;
++  const locked = readOnly || busy || !!editor || !!draft || !!move;
++  const recovering = !!draft && !mine;
+   function show() {
+     Keyboard.dismiss();
+     setOpen(true);
+@@ -101,7 +113,12 @@
+     }
+   }
+   async function perform(action: Action) {
+-    if (pending.current) return false;
++    if (pending.current || (move && action.action !== "move")) return false;
++    if (draft && action.action !== "save-edit" && action.action !== "cancel-edit" &&
++        !(action.action === "begin-edit" && action.id === draft.id)) {
++      show();
++      return false;
++    }
+     if (editor && action.action !== "save-edit" && action.action !== "cancel-edit") {
+       Dialog.alert("Pi queue", "Finish the active edit first.");
+       return false;
+@@ -118,10 +135,48 @@
+         cause instanceof Error ? cause.message : "Check the queue before retrying.",
+       );
+     }
++    if (success && (action.action === "save-edit" || action.action === "cancel-edit")) {
++      setOwner(null);
++      setDraft(null);
++    }
+     pending.current = false;
+     setBusy(false);
+     return success;
+   }
++  // Pi accepts one adjacent move per revision. Wait for the exact published order
++  // before continuing a drag, even when the snapshot beats the RPC response.
++  async function step(id: string, target: number) {
++    if (!queue || !plan || readOnly || editor || draft || pending.current) return;
++    const order = queue.items.map((item) => item.id);
++    const from = order.indexOf(id);
++    if (from < 0 || from === target || target < 0 || target >= order.length) return;
++    const direction = target > from ? 1 : -1;
++    order.splice(from, 1);
++    order.splice(from + direction, 0, id);
++    setMove({ id, target, revision: plan.revision, expected: order });
++    if (!(await perform({ action: "move", id, direction }))) setMove(null);
++  }
++  const continueMove = useEffectEvent(step);
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- verify the remote order before each subsequent one-step move
++  useEffect(() => {
++    if (!move || busy) return;
++    if (queue && plan && !readOnly && !editor) {
++      if (plan.revision === move.revision) {
++        const timeout = setTimeout(() => {
++          setMove(null);
++          Dialog.alert("Pi queue", "Move not confirmed. Check the queue before retrying.");
++        }, 5000);
++        return () => clearTimeout(timeout);
++      }
++      if (queue.items.length === move.expected.length && queue.items.every((row, i) => row.id === move.expected[i])) {
++        if (move.expected[move.target] === move.id) setMove(null);
++        else void continueMove(move.id, move.target);
++        return;
++      }
++    }
++    setMove(null);
++    Dialog.alert("Pi queue", "Queue changed. Check the order before moving again.");
++  }, [move, busy, queue, plan, readOnly, editor]);
+   const renew = useEffectEvent(() => {
+     if (mine && enabled && !pending.current) {
+       void send({ action: "renew-edit", owner: mine.owner, id: mine.id }).catch(() => {
+@@ -135,10 +190,11 @@
+     return () => clearInterval(timer);
+   }, [open, mine?.owner, mine?.id]);
+   async function edit(id: string) {
++    if (locked && !(recovering && draft?.id === id && !busy && !readOnly && !editor)) return false;
+     const next = uuidv4();
+-    if (locked) return false;
+     setOwner(next);
+     show();
++    if (draft) setDraft({ ...draft, owner: next });
+     return perform({ action: "begin-edit", id, owner: next });
+   }
+   async function submit(text: string) {
+@@ -186,6 +242,13 @@
+     close: () => setOpen(false),
+     busy,
+     locked,
++    draft,
++    setDraft,
++    recovering,
++    reorder: (id: string, target: number) => {
++      if (!locked) void step(id, target);
++    },
++    moving: !!move,
+     mine,
+     readOnly,
+     edit,
+@@ -194,15 +257,62 @@
+   };
+ }
+
+-export function PiQueue({ model }: { model: ReturnType<typeof usePiQueue> }) {
++type Model = ReturnType<typeof usePiQueue>;
++
++export function PiQueue({ model, restore }: { model: Model; restore?: (text: string) => boolean }) {
+   const { queue, locked, mine, perform, readOnly, busy } = model;
+   const [expanded, setExpanded] = useState<string | null>(null);
+   const [expandedQueue, setExpandedQueue] = useState(true);
+   const showDetails = expandedQueue || !!mine;
++  const [heights] = useState(() => new Map<string, number>());
++  const [drag, setDrag] = useState<{ id: string; revision: string; dy: number } | null>(null);
++  const focus = usePiFocus(true);
++  const items = queue?.items ?? [];
++  const from = drag && drag.revision === queue?.plan?.revision && !locked
++    ? items.findIndex((row) => row.id === drag.id) : -1;
++  const destination = (translation: number) => {
++    const step = translation > 0 ? 1 : -1;
++    let to = from;
++    let distance = Math.abs(translation);
++    while (to >= 0 && items[to + step]) {
++      const height = heights.get(items[to + step]!.id);
++      if (!height || distance < height / 2) break;
++      to += step;
++      distance -= height;
++    }
++    return to;
++  };
++  const to = destination(drag?.dy ?? 0);
++  const draft = model.draft;
++  const recovery = draft && model.recovering ? (
++    <View ref={focus} className="gap-2 py-2">
++      <Text className="text-sm text-warning-foreground">Unsaved edit · editing session ended</Text>
++      <View className="flex-row flex-wrap items-center gap-2">
++        <CopyTextButton accessibilityLabel="Copy unsaved edit" text={draft.text} buttonSize={44} />
++        {items.some((row) => row.id === draft.id) && (
++          <Button label="Edit again" disabled={busy || readOnly || !!queue?.plan?.editor}
++            onPress={() => void model.edit(draft.id)} />
++        )}
++        {restore && !!draft.text && (
++          <Button label="Add to composer" disabled={busy} onPress={() => {
++            if (restore(draft.text)) {
++              model.setDraft(null);
++              model.close();
++            }
++          }} />
++        )}
++        <Button label="Discard" disabled={busy} onPress={() => Dialog.confirm({
++          title: "Discard unsaved edit?", confirmText: "Discard", destructive: true,
++          onConfirm: () => model.setDraft(null),
++        })} />
++      </View>
++      <Text selectable className="text-sm text-foreground">{draft.text}</Text>
++    </View>
++  ) : null;
+   // Android's portal menu is outside the native form sheet. Anchor a native popup here.
+   const android = Platform.OS === "android";
+   const QueueMenu = android ? MenuView : Menu;
+-  if (!queue?.total) return null;
++  if (!queue?.total) return recovery;
+   const clearQueue = () =>
+     Dialog.confirm({
+       title: "Clear all queued messages?",
+@@ -212,6 +322,7 @@
+     });
+   return (
+     <View className="border-b border-border-subtle py-2">
++      {recovery}
+       <View className="min-h-11 flex-row items-center gap-2">
+         <Pressable
+           accessibilityRole="button"
+@@ -293,17 +404,41 @@
+               const preview = item.text || (item.imageCount ? "Image only message" : "No text");
+               const images = item.imageCount + (item.imageCount === 1 ? " image" : " images");
+               return (
+-                <View key={item.id} className={index ? "border-t border-border-subtle" : undefined}>
++                <View key={item.id}
++                  ref={(mine ? mine.id === item.id : !recovery && item.dispatchHead) ? focus : undefined}
++                  onLayout={(event) => heights.set(item.id, event.nativeEvent.layout.height)}
++                  className={index ? "border-t border-border-subtle" : undefined}
++                  style={from < 0 ? undefined : index === from
++                    ? { zIndex: 1, elevation: 4, transform: [{ translateY: drag!.dy }] }
++                    : { transform: [{ translateY: (from < index && index <= to ? -1 : to <= index && index < from ? 1 : 0) * (heights.get(drag!.id) ?? 0) }] }}
++                >
+                   {mine?.id === item.id ? (
+                     <Editor
+                       key={mine.owner}
+                       editor={mine}
++                      draft={draft}
++                      onChange={model.setDraft}
+                       position={index + 1}
+                       disabled={readOnly || busy}
+                       perform={perform}
+                     />
+                   ) : (
+-                    <View className="flex-row items-start gap-1 py-1">
++                    <View className={index === from ? "flex-row items-start gap-1 bg-header py-1" : "flex-row items-start gap-1 py-1"}>
++                      {!locked && items.length > 1 && (
++                        <SettingsDragHandle
++                          longPress
++                          title={"queued message " + (index + 1)}
++                          canMoveUp={index > 0}
++                          canMoveDown={index + 1 < items.length}
++                          onStart={() => setDrag({ id: item.id, revision: queue.plan!.revision, dy: 0 })}
++                          onMove={(dy) => setDrag((active) => active && { ...active, dy })}
++                          onEnd={(dy, cancelled) => {
++                            setDrag(null);
++                            if (!cancelled && from === index) model.reorder(item.id, destination(dy));
++                          }}
++                          onStep={(direction) => model.reorder(item.id, index + (direction === "up" ? -1 : 1))}
++                        />
++                      )}
+                       <Pressable
+                         accessibilityRole="button"
+                         accessibilityLabel={[
+@@ -337,14 +472,7 @@
+                             <Text className="text-xs tabular-nums text-foreground-muted">
+                               {String(index + 1).padStart(2, "0")}
+                             </Text>
+-                            <View className="flex-row items-center gap-1">
+-                              <SymbolView
+-                                name={meta.icon}
+-                                size={14}
+-                                tintColorClassName={meta.tint}
+-                              />
+-                              <Text className={"text-xs " + meta.text}>{meta.label}</Text>
+-                            </View>
++                            <SymbolView name={meta.icon} size={16} tintColorClassName={meta.tint} />
+                             {item.imageCount > 0 && (
+                               <View className="flex-row items-center gap-1">
+                                 <SymbolView
+@@ -473,18 +601,24 @@
+
+ function Editor({
+   editor,
++  draft,
++  onChange,
+   position,
+   disabled,
+   perform,
+ }: {
+   editor: { id: string; owner: string; text: string };
++  draft: EditDraft | null;
++  onChange: (draft: EditDraft) => void;
+   position: number;
+   disabled: boolean;
+   perform: (action: Action) => Promise<boolean>;
+ }) {
+-  const [text, setText] = useState(editor.text);
+-  const [contentHeight, setContentHeight] = useState(EDITOR_MIN_HEIGHT);
++  const text = draft?.text ?? editor.text;
++  const changed = draft && draft.original !== editor.text;
+   const { id, owner } = editor;
++  const save = () => void perform({ action: "save-edit", id, owner, text });
++  const [contentHeight, setContentHeight] = useState(EDITOR_MIN_HEIGHT);
+   const height = Math.min(EDITOR_MAX_HEIGHT, Math.max(EDITOR_MIN_HEIGHT, contentHeight));
+   const scrollEnabled = contentHeight > EDITOR_MAX_HEIGHT;
+   return (
+@@ -496,12 +630,13 @@
+           {String(position).padStart(2, "0")}
+         </Text>
+       </View>
++      {changed && <Text selectable className="text-xs text-warning-foreground">Queue message changed · {editor.text}</Text>}
+       <AppTextInput
+         multiline
+         accessibilityLabel="Queued message"
+         className="min-h-12 rounded-xl px-3 py-2 text-sm"
+         value={text}
+-        onChangeText={setText}
++        onChangeText={(value) => onChange({ id, owner, text: value, original: draft?.original ?? editor.text })}
+         onContentSizeChange={({ nativeEvent }) => setContentHeight(nativeEvent.contentSize.height)}
+         editable={!disabled}
+         maxLength={65536}
+@@ -510,6 +645,7 @@
+         textAlignVertical="top"
+       />
+       <View className="flex-row flex-wrap items-center justify-end gap-2">
++        <CopyTextButton accessibilityLabel="Copy queue edit" text={text} buttonSize={44} />
+         <Button
+           label="Cancel"
+           icon="xmark"
+@@ -521,7 +657,9 @@
+           icon="checkmark"
+           tone="primary"
+           disabled={disabled}
+-          onPress={() => void perform({ action: "save-edit", id, owner, text })}
++          onPress={() => changed ? Dialog.confirm({
++            title: "Replace the updated queue message?", confirmText: "Replace", onConfirm: save,
++          }) : save()}
+         />
+       </View>
+     </View>
+--- a/apps/mobile/src/features/threads/PiSheet.test.tsx
++++ b/apps/mobile/src/features/threads/PiSheet.test.tsx
+@@ -4,9 +4,11 @@
+ import type { OrchestrationV2GoalTasks, PiContextUsage } from "@t3tools/contracts";
+ import { GoalTasks } from "./GoalTasksSheet";
+ import { PiContext } from "./PiContext";
+-import { PiQueue } from "./PiQueue";
++import { PiQueue, usePiQueue } from "./PiQueue";
+
+ const native = vi.hoisted(() => ({
++  command: vi.fn(),
++  alert: vi.fn(),
+   confirm: vi.fn(),
+   menu: vi.fn(),
+   input: vi.fn(),
+@@ -14,7 +16,7 @@
+ vi.mock("react-native", () => ({
+   Platform: { OS: "android" },
+   View: "div",
+-  Keyboard: {},
++  Keyboard: { dismiss: vi.fn() },
+   Pressable: ({
+     children,
+     onPress,
+@@ -64,10 +66,12 @@
+   },
+ }));
+ vi.mock("../../components/ui/Menu", () => ({ Menu: () => null }));
+-vi.mock("../../components/ui/Dialog", () => ({ confirm: native.confirm }));
+-vi.mock("../../state/threads", () => ({}));
+-vi.mock("../../state/use-atom-command", () => ({}));
+-vi.mock("../../lib/uuid", () => ({}));
++vi.mock("../../components/ui/Dialog", () => ({ confirm: native.confirm, alert: native.alert }));
++vi.mock("./CopyTextButton", () => ({ CopyTextButton: ({ text }: { text: string }) => <i data-copy={text} /> }));
++vi.mock("../settings/components/SettingsDragHandle", () => ({ SettingsDragHandle: () => null }));
++vi.mock("../../state/threads", () => ({ threadEnvironment: {} }));
++vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => native.command }));
++vi.mock("../../lib/uuid", () => ({ uuidv4: () => "local" }));
+ vi.mock("@t3tools/client-runtime/state/runtime", () => ({}));
+
+ const container = document.createElement("div");
+@@ -112,6 +116,8 @@
+   expect(rows(task)).toHaveLength(1);
+   expect(rows(task)[0]?.dataset.lines).toBeUndefined();
+   expect(rows("Next")).toHaveLength(1);
++  expect(rows("Running")).toHaveLength(0);
++  expect(button("Goal")?.getAttribute("aria-label")).toContain("Running");
+   await press("Current phase");
+   expect(rows(task)).toHaveLength(0);
+   await press("Current phase");
+@@ -182,6 +188,11 @@
+     busy: false,
+     locked: false,
+     mine: null,
++    draft: null,
++    recovering: false,
++    moving: false,
++    reorder: vi.fn(),
++    setDraft: vi.fn(),
+     readOnly: false,
+     show: vi.fn(),
+     close: vi.fn(),
+@@ -200,6 +211,7 @@
+   expect(container.querySelector('[data-name="terminal"]')?.getAttribute("data-tint")).toContain(
+     "sky",
+   );
++  expect(rows("Running")).toHaveLength(0);
+   await press("1, Running");
+   expect(rows("First line")).toHaveLength(1);
+   expect(rows("First line")[0]?.dataset.lines).toBeUndefined();
+@@ -232,6 +244,58 @@
+   await act(() => input().onContentSizeChange({ nativeEvent: { contentSize: { height: 200 } } }));
+   expect(input()).toMatchObject({ style: { height: 128 }, scrollEnabled: true });
+   await act(() => input().onChangeText("changed"));
++  await show(<PiQueue model={{ ...model, locked: true, mine, draft: { id: mine.id, owner: mine.owner, original: mine.text, text: "changed" } }} />);
+   await press("Save");
+   expect(model.perform).toHaveBeenCalledWith({ ...mine, text: "changed", action: "save-edit" });
+ });
++
++type Queue = NonNullable<ReturnType<typeof usePiQueue>["queue"]>;
++const thread = { activeProviderThreadId: "p", id: "t", environmentId: "e" } as Parameters<typeof usePiQueue>[0];
++const item = queueModel().queue!.items[0]!;
++function snapshot(ids: string[], editor: NonNullable<Queue["plan"]>["editor"] = null): Queue {
++  return { ...queueModel().queue!, total: ids.length, items: ids.map((id) => ({ ...item, id })),
++    plan: { editor, revision: ids.join("-"), headId: null, errorHold: false, mode: "all", state: "ready" } };
++}
++let active: ReturnType<typeof usePiQueue>;
++function Harness({ queue, restore }: { queue?: Queue | undefined; restore?: (text: string) => boolean }) {
++  active = usePiQueue(thread, queue, true);
++  return <PiQueue model={active} {...(restore ? { restore } : {})} />;
++}
++
++it("retains edits across expiry, guards remote changes and recovers after dispatch", async () => {
++  native.command.mockResolvedValue({ _tag: "Success" });
++  const editor = { owner: "local", id: "a", text: "before" };
++  await show(<Harness queue={snapshot(["a"])} />);
++  await act(async () => { await active.edit("a"); });
++  await show(<Harness queue={snapshot(["a"], editor)} />);
++  await act(() => native.input.mock.lastCall![0].onChangeText("unsaved"));
++  await show(<div />);
++  await show(<Harness queue={snapshot(["a"])} />);
++  expect(container.querySelector('[data-copy="unsaved"]')).toBeTruthy();
++  await press("Edit again");
++  await show(<Harness queue={snapshot(["a"], { ...editor, text: "remote" })} />);
++  expect(native.input.mock.lastCall![0].value).toBe("unsaved");
++  await press("Save");
++  expect(native.confirm).toHaveBeenCalledTimes(1);
++  const restore = vi.fn().mockReturnValueOnce(false).mockReturnValue(true);
++  await show(<Harness restore={restore} />);
++  expect(button("Edit again")).toBeNull();
++  await press("Add to composer");
++  expect(active.draft?.text).toBe("unsaved");
++  await press("Add to composer");
++  expect(restore).toHaveBeenCalledWith("unsaved");
++  expect(active.draft).toBeNull();
++});
++
++it("advances a drag on confirmed revisions and stops on unrelated changes", async () => {
++  native.command.mockResolvedValue({ _tag: "Success" });
++  await show(<Harness queue={snapshot(["a", "b", "c", "d"])} />);
++  await act(async () => active.reorder("a", 3));
++  expect(native.command).toHaveBeenCalledTimes(1);
++  await show(<Harness queue={snapshot(["b", "a", "c", "d"])} />);
++  expect(native.command.mock.lastCall![0].input.control).toEqual({ action: "move", id: "a", direction: 1, revision: "b-a-c-d" });
++  await show(<Harness queue={snapshot(["b", "d", "a", "c"])} />);
++  expect(native.command).toHaveBeenCalledTimes(2);
++  expect(native.alert).toHaveBeenCalledOnce();
++  expect(active.moving).toBe(false);
++});
+--- a/apps/mobile/src/features/threads/PiSheet.tsx
++++ b/apps/mobile/src/features/threads/PiSheet.tsx
+@@ -1,8 +1,10 @@
+-import { useState, type ReactNode } from "react";
++import { useCallback, useRef, useState, type ReactNode } from "react";
+ import { FormSheet } from "react-native-screens";
+ import { Platform, ScrollView, useWindowDimensions, View } from "react-native";
+ import { useSafeAreaInsets } from "react-native-safe-area-context";
+ import { useResolveClassNames } from "uniwind";
++import { GestureHandlerRootView } from "react-native-gesture-handler";
++import { PiFocus, type PiRow } from "./usePiFocus";
+ import { AppBar } from "../../components/ui/AppBar";
+ import { BottomSheetContext } from "../../components/ui/BottomSheetContext";
+ import { RoutedFormSheetContext } from "../../components/ui/RoutedFormSheetContext";
+@@ -12,7 +14,18 @@
+   readonly children: ReactNode;
+   readonly onClose: () => void;
+   readonly dismissDisabled?: boolean;
++  readonly prioritizeQueue?: boolean;
+ }) {
++  const scroll = useRef<React.ComponentRef<typeof ScrollView>>(null);
++  const content = useRef<PiRow>(null);
++  const reveal = useCallback((row: PiRow) => {
++    requestAnimationFrame(() => {
++      if (!content.current) return;
++      row.measureLayout(content.current, (_, y) => {
++        scroll.current?.scrollTo({ y: Math.max(0, y - 52), animated: false });
++      });
++    });
++  }, []);
+   const containerStyle = useResolveClassNames("bg-header");
+   const [isOpen, setIsOpen] = useState(true);
+   const isAndroid = Platform.OS === "android";
+@@ -30,22 +43,35 @@
+     >
+       <BottomSheetContext value>
+         <RoutedFormSheetContext value={false}>
+-          <View
++          <GestureHandlerRootView
+             collapsable={false}
+-            className={isAndroid ? "flex-col-reverse bg-header" : "absolute inset-0 bg-header"}
+-            style={isAndroid ? { maxHeight: windowHeight * 0.92 } : undefined}
++            // Keep the scroll view first for Material nested scrolling. The gesture root
++            // forwards style directly to native and does not resolve Uniwind classes.
++            style={
++              isAndroid
++                ? [
++                    containerStyle,
++                    { maxHeight: windowHeight * 0.92, flex: 0, flexDirection: "column-reverse" },
++                  ]
++                : { flex: 1 }
++            }
+           >
+             <ScreenContent fitToContents={isAndroid}>
+               <ScrollView
++                ref={scroll}
+                 nestedScrollEnabled={isAndroid}
+                 contentInsetAdjustmentBehavior="automatic"
+                 keyboardShouldPersistTaps="handled"
+                 className={isAndroid ? "shrink grow-0" : "flex-1"}
+                 contentContainerStyle={
+-                  isAndroid ? { paddingBottom: Math.max(bottomInset, 18) + 18 } : undefined
++                  isAndroid ? { paddingBottom: Math.max(bottomInset, 12) } : undefined
+                 }
+               >
+-                <View className="px-5 py-2">{props.children}</View>
++                <View ref={content} collapsable={false} className="px-5 py-2">
++                  <PiFocus value={{ reveal, queue: !!props.prioritizeQueue }}>
++                    {props.children}
++                  </PiFocus>
++                </View>
+               </ScrollView>
+             </ScreenContent>
+             <AppBar
+@@ -58,7 +84,7 @@
+               pointerEvents="none"
+               className="absolute top-1 h-1 w-8 self-center rounded-full bg-header-foreground/40"
+             />
+-          </View>
++          </GestureHandlerRootView>
+         </RoutedFormSheetContext>
+       </BottomSheetContext>
+     </FormSheet>
+--- a/apps/mobile/src/features/threads/ThreadComposer.tsx
++++ b/apps/mobile/src/features/threads/ThreadComposer.tsx
+@@ -32,7 +32,7 @@
+ import { msg, T, useGT, useMessages } from "gt-react-native";
+ import type { ReactNode } from "react";
+ import { useEffect, useEffectEvent, useRef, useState, type RefObject } from "react";
+-import { Keyboard, Platform, View } from "react-native";
++import { BackHandler, Keyboard, Platform, View } from "react-native";
+ import { composerImageGallery } from "../../lib/composerImageGallery";
+ import { filePreviewGallery } from "../../lib/filePreviewGallery";
+ import { FilePreviewModal, type FilePreviewSource } from "../../components/ui/FilePreviewModal";
+@@ -70,6 +70,7 @@
+   ComposerAttachmentThumbnail,
+ } from "../../components/ComposerAttachmentStrip";
+ import { VideoPreviewModal, type VideoPreviewSource } from "../../components/ui/VideoPreviewModal";
++import { IconButton } from "../../components/ui/IconButton";
+ import { ComposerEditor, type ComposerEditorHandle } from "../../components/ComposerEditor";
+ import {
+   COMPOSER_BOTTOM_GUTTER,
+@@ -199,6 +200,7 @@
+   ) => Promise<MessageId | null>;
+   readonly onShowUsageLimits: (report: UsageLimitsReport | null) => void;
+   readonly canSwitchProvider: boolean;
++  readonly editorViewportHeight?: number;
+   readonly onHeightChange?: (height: number) => void;
+   readonly onEditorFocusChange?: (focused: boolean) => void;
+ }
+@@ -490,7 +492,20 @@
+     messages,
+   );
+   const isVoiceInputPresented = voicePresentation.statusKind === "active";
+-  const isExpanded = isFocused || settingsSheetPresentation.keepsComposerExpanded;
++  const [longEditor, setLongEditor] = useState(false);
++  const available = (props.editorViewportHeight ?? 0) - (props.bottomInset ?? 0);
++  const roomy = longEditor && available > 0 && !isVoiceInputPresented && !props.hidden;
++  // Fit the native editor in the keyboard-adjusted viewport without remounting it.
++  const isExpanded = roomy || isFocused || settingsSheetPresentation.keepsComposerExpanded;
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Back dismisses the expanded editor before navigating away
++  useEffect(() => {
++    if (!roomy || Platform.OS !== "android") return;
++    const back = BackHandler.addEventListener("hardwareBackPress", () => {
++      setLongEditor(false);
++      return true;
++    });
++    return () => back.remove();
++  }, [roomy]);
+   const { usesLargeControls, paddingVertical: surfacePaddingVertical } = useComposerChrome();
+   const [compactRowWidth, setCompactRowWidth] = useState(0);
+   const compactAttachmentLimit = compactRowWidth >= 500 ? 3 : 1;
+@@ -499,6 +514,7 @@
+     bodyText,
+     draftMessage,
+     Platform.OS === "ios" && isFocused,
++    roomy ? Math.max(48, available - 148 - (stripAttachments.length || pendingNativeImageCount ? 92 : 0) - (queuedEditAttachments.length ? 92 : 0)) : 0,
+   );
+   const showsCompactDictation = isVoiceInputPresented;
+   const isToolbarVisible = isVoiceInputPresented;
+@@ -638,6 +654,7 @@
+       return;
+     }
+     if (sent.value === null) return;
++    setLongEditor(false);
+     if (isSkillReloadCommand(draftAtSend.text) && props.projectCwd) {
+       void refreshProviders({
+         environmentId: props.environmentId,
+@@ -1108,6 +1125,13 @@
+                   {compactControl}
+                   {modelControl}
+                 </Animated.View>
++                {Platform.OS === "android" && available > 0 && (roomy || compactEditor.isExpanded) && (
++                  <IconButton
++                    accessibilityLabel={roomy ? gt`Collapse editor` : gt`Expand editor`}
++                    icon={roomy ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"}
++                    onPress={() => setLongEditor((current) => !current)}
++                  />
++                )}
+                 <ComposerDictationStartAction
+                   ref={dictationStartRef}
+                   size={usesLargeControls ? "large" : "regular"}
+--- a/apps/mobile/src/features/threads/floating-working-control.tsx
++++ b/apps/mobile/src/features/threads/floating-working-control.tsx
+@@ -62,11 +62,12 @@
+ export function FloatingWorkingControl(props: {
+   readonly colorScheme: "light" | "dark";
+   readonly status: FloatingWorkingStatus | null;
+-  readonly extensionStatus?: { readonly label: string; readonly onPress: () => void } | null;
++  readonly extensionStatus?: { readonly warning?: boolean; readonly label: string; readonly onPress: () => void } | null;
+   readonly devicePreview: { readonly count: number; readonly onPress: () => void } | null;
+   readonly browserPreview: { readonly count: number; readonly onPress: () => void } | null;
+   readonly showScrollToEnd: boolean;
+   readonly onScrollToEnd: () => void;
++  readonly onOpenConversation?: (() => void) | undefined;
+   readonly agents: SubagentPillSegment | null;
+   readonly onOpenAgents: () => void;
+   readonly queuedCount: number;
+@@ -217,7 +218,7 @@
+           className="h-11 flex-row items-center px-3 active:opacity-70"
+         >
+           {hasStatus ? <View className="absolute left-0 h-4 w-px bg-border" /> : null}
+-          <Text className="shrink font-t3-medium text-xs text-foreground" numberOfLines={1}>
++          <Text className={extensionStatus.warning ? "shrink font-t3-medium text-xs text-warning-foreground" : "shrink font-t3-medium text-xs text-foreground"} numberOfLines={1}>
+             {extensionStatus.label}
+           </Text>
+         </Pressable>
+@@ -372,6 +373,7 @@
+               disabled={!props.showScrollToEnd}
+               icon={{ ios: "chevron.down", android: "keyboard_arrow_down" }}
+               onPress={props.onScrollToEnd}
++              onLongPress={props.onOpenConversation}
+             />
+           </Animated.View>
+         </View>
+@@ -390,6 +392,7 @@
+           className="h-11 w-11 border border-border bg-glass-fallback shadow-md shadow-black/10"
+           icon={{ ios: "chevron.down", android: "keyboard_arrow_down" }}
+           onPress={props.onScrollToEnd}
++          onLongPress={props.onOpenConversation}
+         />
+       )}
+     </Animated.View>
+@@ -410,7 +413,7 @@
+         className="gap-1.5"
+         animated={false}
+       >
+-        <Text className="shrink font-t3-medium text-xs text-foreground" numberOfLines={1}>
++        <Text className={props.status.warning ? "shrink font-t3-medium text-xs text-warning-foreground" : "shrink font-t3-medium text-xs text-foreground"} numberOfLines={1}>
+           {props.status.label}
+         </Text>
+         <SymbolView name="chevron.down" size={10} tintColorClassName="accent-foreground" />
+--- a/apps/mobile/src/features/threads/floating-working-status.ts
++++ b/apps/mobile/src/features/threads/floating-working-status.ts
+@@ -29,7 +29,7 @@
+       readonly accessibilityLabel: string;
+       readonly actions: ReadonlyArray<FloatingStatusAction>;
+     }
+-  | { readonly kind: "extension"; readonly label: string; readonly onPress: () => void }
++  | { readonly kind: "extension"; readonly warning?: boolean; readonly label: string; readonly onPress: () => void }
+   | { readonly kind: "preparing"; readonly label: string }
+   | {
+       readonly kind: "connection";
+--- a/apps/mobile/src/features/threads/piMobile.test.ts
++++ b/apps/mobile/src/features/threads/piMobile.test.ts
+@@ -1,3 +1,4 @@
++import { piSummary } from "./piSummary";
+ import { expect, it } from "vite-plus/test";
+ import type { OrchestrationV2QueueMessages } from "@t3tools/contracts";
+ import {
+@@ -53,3 +54,11 @@
+   expect(parsePiQueueComposerCommand("/other")).toBeNull();
+ });
+
++
++it("prioritizes unsaved edits, held messages and critical context over routine activity", () => {
++  const usage = { tokens: 93, contextWindow: 100 } as NonNullable<Parameters<typeof piSummary>[2]>;
++  expect(piSummary(undefined, null, { ...usage, tokens: 37 }, false, undefined).label).toBe("Pi · 37%");
++  expect(piSummary(undefined, null, usage, false, "Editing")).toEqual({ label: "Pi · Context · 93%", warning: true });
++  expect(piSummary({ ...queue, paused: true }, null, usage, false, "Editing").label).toBe("Pi · Paused 2 · 93%");
++  expect(piSummary(queue, null, usage, true, "Editing").label).toContain("Pi · Unsaved edit");
++});
+--- /dev/null
++++ b/apps/mobile/src/features/threads/piSummary.ts
+@@ -0,0 +1,26 @@
++import type { OrchestrationV2GoalTasks, OrchestrationV2QueueMessages, PiContextUsage } from "@t3tools/contracts";
++
++export function piSummary(
++  queue: OrchestrationV2QueueMessages | undefined,
++  goal: OrchestrationV2GoalTasks | null | undefined,
++  context: PiContextUsage | undefined,
++  recovering: boolean,
++  freehand: string | undefined,
++) {
++  const percent = context?.tokens != null && context.contextWindow
++    ? Math.round((100 * context.tokens) / context.contextWindow) : null;
++  const capacity = percent === null ? null : percent + "%";
++  const problem = recovering ? "Unsaved edit"
++    : queue?.plan?.errorHold ? "Failed"
++    : goal?.status === "blocked" ? "Blocked"
++    : goal?.status === "budget_limited" ? "Budget limit" : null;
++  const paused = queue?.paused || queue?.plan?.state === "row-paused";
++  const urgent = percent !== null && percent >= 90;
++  const pending = queue?.total ? (paused ? "Paused " : "Queue ") + queue.total : null;
++  const normal = freehand || (goal ? (goal.status === "paused" ? "Paused " : "") + goal.completed + "/" + goal.total : null);
++  const primary = problem ?? pending ?? (urgent ? "Context" : normal);
++  return {
++    label: ["Pi", primary, problem && pending ? pending : capacity].filter(Boolean).join(" · "),
++    warning: !!(problem || paused || urgent || goal?.status === "paused"),
++  };
++}
+--- /dev/null
++++ b/apps/mobile/src/features/threads/usePiFocus.ts
+@@ -0,0 +1,14 @@
++import { type ComponentRef, createContext, useCallback, useContext } from "react";
++import type { View } from "react-native";
++
++export type PiRow = ComponentRef<typeof View>;
++export const PiFocus = createContext<{ reveal: (row: PiRow) => void; queue: boolean } | null>(null);
++
++// A stable ref requests focus on mount, never on every streamed status update.
++export function usePiFocus(queue: boolean) {
++  const context = useContext(PiFocus);
++  const reveal = context?.queue === queue ? context.reveal : undefined;
++  return useCallback((row: PiRow | null) => {
++    if (row) reveal?.(row);
++  }, [reveal]);
++}
+--- a/apps/mobile/src/components/ui/ControlPill.tsx
++++ b/apps/mobile/src/components/ui/ControlPill.tsx
+@@ -13,6 +13,7 @@
+   readonly label?: string;
+   readonly accessibilityLabel?: string;
+   readonly onPress?: () => void;
++  readonly onLongPress?: (() => void) | undefined;
+   readonly variant?: "circle" | "pill" | "primary" | "danger";
+   readonly disabled?: boolean;
+   readonly className?: string;
+@@ -82,6 +83,7 @@
+     props.accessibilityLabel &&
+     props.icon &&
+     !props.iconNode &&
++    !props.onLongPress &&
+     !props.label &&
+     !props.className
+   ) {
+@@ -101,6 +103,7 @@
+       accessibilityLabel={props.accessibilityLabel ?? props.label}
+       accessibilityRole="button"
+       onPress={props.onPress}
++      onLongPress={props.onLongPress}
+       disabled={props.disabled}
+       className={containerClassName}
+     >
+--- a/apps/mobile/src/features/home/HomeScreen.tsx
++++ b/apps/mobile/src/features/home/HomeScreen.tsx
+@@ -77,6 +77,7 @@
+ import { DEFAULT_THREAD_ROW_PERMISSIONS } from "../../state/thread-row-permissions";
+ import type { PendingNewTask } from "../../state/use-pending-new-tasks";
+ import { useQueuedThreadKeys } from "../../state/use-thread-outbox";
++import { ThreadOutboxSection } from "../threads/ThreadOutboxSection";
+ import { showMoreOlderSettled } from "../../state/olderSettledShelf";
+ import { useThreadRowLayout } from "../threads/thread-row-layout";
+ import {
+@@ -754,6 +755,16 @@
+   const v2ListHeader = (
+     <>
+       {listHeader}
++      {Platform.OS === "android" && threadListV2Layout.queuedThreads.length > 0 ? (
++        <ThreadOutboxSection
++          threads={threadListV2Layout.queuedThreads}
++          environments={props.environments}
++          now={now}
++          sidebar={sidebarSurface}
++          selectedThreadKey={selectedThreadKey}
++          onSelectThread={onSelectThread}
++        />
++      ) : null}
+       <CatchUp
+         inbox={inbox}
+         open={onSelectThread}
+--- /dev/null
++++ b/apps/mobile/src/features/threads/ConversationNavigator.test.tsx
+@@ -0,0 +1,107 @@
++import { createRoot } from "react-dom/client";
++import { act, createRef, type ReactNode, type ComponentProps } from "react";
++import { it, expect, vi } from "vite-plus/test";
++import { EnvironmentId, ThreadId, MessageId } from "@t3tools/contracts";
++import { ConversationNavigator } from "./ConversationNavigator";
++import { visits } from "./thread-switcher-input";
++
++const focus = vi.hoisted(() => ({ active: true }));
++vi.mock("@legendapp/list/react-native", () => ({}));
++vi.mock("@react-navigation/native", () => ({ useIsFocused: () => true }));
++vi.mock("../../lib/appState", () => ({ useAppForeground: () => focus.active }));
++vi.mock("../../native/v5-workspace-context", async () => ({
++  NativeWorkspaceTabActivityContext: (await import("react")).createContext(null),
++}));
++vi.mock("./thread-switcher-input", async () => ({
++  ChatOverviewOpen: (await import("react")).createContext(false),
++  visits: (await import("./thread-visit-history")).createVisitHistory(),
++}));
++vi.mock("gt-react-native", () => import("gt-react-native/testing"));
++vi.mock("react-native", () => ({
++  View: ({ children }: { children: ReactNode }) => children,
++  Keyboard: { dismiss: vi.fn() },
++  Pressable: ({
++    onPress,
++    accessibilityLabel,
++    children,
++  }: {
++    onPress: () => void;
++    accessibilityLabel: string;
++    children: ReactNode;
++  }) => (
++    <button aria-label={accessibilityLabel} onClick={onPress}>
++      {children}
++    </button>
++  ),
++}));
++vi.mock("../../components/ui/AppSymbol", () => ({ SymbolView: () => null }));
++vi.mock("../../components/ui/AppText", () => ({ AppText: "span" }));
++vi.mock("../../components/ui/KeyboardSheetBody", () => ({}));
++vi.mock("../../components/ui/Sheet", () => ({}));
++vi.mock("../../components/ui/SearchField", () => ({}));
++
++it("waits for reconnect, ignores later work, and returns to the previous reading position", async () => {
++  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
++  const container = document.createElement("div");
++  const root = createRoot(container);
++  const thread = { threadId: ThreadId.make("t"), environmentId: EnvironmentId.make("e") };
++  visits.visit(thread);
++  const jump = vi.fn();
++  const end = vi.fn();
++  const openRef = createRef<() => void>();
++  const projection = {
++    runs: [{ id: "run", userMessageId: "first" }],
++    turnItems: [
++      {
++        type: "command_execution",
++        status: "failed",
++        runId: "run",
++        updatedAt: { epochMilliseconds: 200 },
++      },
++    ],
++  } as unknown as ComponentProps<typeof ConversationNavigator>["projection"];
++  const render = (time: number, live = true) =>
++    act(() =>
++      root.render(
++        <ConversationNavigator
++          openRef={openRef}
++          live={live}
++          visitedAt={null}
++          updatedAt={new Date(time).toISOString()}
++          thread={thread}
++          position={() => MessageId.make("reading")}
++          projection={projection}
++          history={undefined}
++          feed={[]}
++          jump={jump}
++          end={end}
++          visible
++        />,
++      ),
++    );
++  const tap = async () => act(() => container.querySelector("button")!.click());
++  try {
++    await render(100);
++    focus.active = false;
++    await render(200);
++    expect(visits.lastSeen(thread)).toBe(100);
++    focus.active = true;
++    await render(100);
++    await render(200, false);
++    expect(container.childElementCount).toBe(0);
++    await render(200);
++    expect(container.querySelector("button")?.ariaLabel).toContain("1 Failed commands");
++    expect(jump).not.toHaveBeenCalled();
++    await tap();
++    expect(jump).toHaveBeenLastCalledWith("first");
++    await tap();
++    expect(jump).toHaveBeenLastCalledWith("reading");
++    await render(300);
++    expect(container.childElementCount).toBe(0);
++    expect(end).not.toHaveBeenCalled();
++  } finally {
++    await act(() => root.unmount());
++    visits.clear(thread.environmentId);
++    vi.unstubAllGlobals();
++  }
++});
+--- /dev/null
++++ b/apps/mobile/src/features/threads/ConversationNavigator.tsx
+@@ -0,0 +1,341 @@
++import { LegendList } from "@legendapp/list/react-native";
++import { useIsFocused } from "@react-navigation/native";
++import { useGT } from "gt-react-native";
++import { toServerClock } from "@t3tools/client-runtime/clock";
++import {
++  useContext,
++  useDeferredValue,
++  useImperativeHandle,
++  useLayoutEffect,
++  useMemo,
++  useRef,
++  useState,
++  type RefObject,
++} from "react";
++import { ActivityIndicator, Keyboard, Pressable, View, type TextInputInstance } from "react-native";
++import type { MessageId, ScopedThreadRef } from "@t3tools/contracts";
++import type { ThreadStructure } from "@t3tools/client-runtime/state/models";
++import { SymbolView, type AppSymbolName } from "../../components/ui/AppSymbol";
++import { AppText } from "../../components/ui/AppText";
++import { KeyboardSheetBody } from "../../components/ui/KeyboardSheetBody";
++import { Sheet } from "../../components/ui/Sheet";
++import { SearchField } from "../../components/ui/SearchField";
++import { useAppForeground } from "../../lib/appState";
++import { NativeWorkspaceTabActivityContext } from "../../native/v5-workspace-context";
++import type { ThreadFeedEntry } from "../../lib/threadActivity";
++import { ChatOverviewOpen, visits } from "./thread-switcher-input";
++import { conversationRows, visitSummary, type VisitSummary } from "./conversation-navigation";
++import type { ThreadFeedHistoryControls } from "./ThreadFeed";
++
++type Position = MessageId | null | undefined;
++
++type Props = {
++  readonly openRef: RefObject<(() => void) | null>;
++  readonly thread: ScopedThreadRef;
++  readonly live: boolean;
++  readonly updatedAt: string;
++  readonly visitedAt: string | null | undefined;
++  readonly feed: readonly ThreadFeedEntry[];
++  readonly history: ThreadFeedHistoryControls | undefined;
++  readonly projection: ThreadStructure | null;
++  readonly position: () => Position;
++  readonly jump: (id: MessageId) => void;
++  readonly end: () => void;
++  readonly visible: boolean;
++};
++
++function ConversationSheet(
++  props: Pick<Props, "feed" | "history"> & {
++    position: Position;
++    close: () => void;
++    go: (id: MessageId) => void;
++  },
++) {
++  const gt = useGT();
++  const [query, setQuery] = useState("");
++  const input = useRef<TextInputInstance>(null);
++  const search = useDeferredValue(query.trim());
++  const label = gt`Attachment`;
++  const rows = useMemo(
++    () => conversationRows(props.feed, props.position, search, label),
++    [props.feed, props.position, search, label],
++  );
++  const history = props.history;
++  const gap = history?.gaps.at(-1);
++  const [gapState, setGapState] = useState<"loading" | "failed" | null>(null);
++  const loading = history?.loading || gapState === "loading";
++  const hasMore = history && (history.hasMoreHistory || gap);
++  const title = gt`Conversation`;
++  return (
++    <Sheet title={title} onClose={props.close} startExpanded>
++      <KeyboardSheetBody>
++        <View className="mb-2 flex-row items-center gap-2">
++          <SearchField
++            inputRef={input}
++            autoFocus={false}
++            accessibilityLabel={gt`Search conversation`}
++            clearAccessibilityLabel={gt`Clear search`}
++            placeholder={hasMore ? gt`Search loaded messages` : gt`Search conversation`}
++            value={query}
++            onChangeText={setQuery}
++          />
++          <AppText accessibilityLiveRegion="polite" className="text-xs text-foreground-muted">
++            {rows.length}
++          </AppText>
++        </View>
++        {/* oxlint-disable-next-line t3code/require-registered-list-scroll -- This sheet has its own header, outside the workspace column. */}
++        <LegendList
++          key={search}
++          estimatedItemSize={72}
++          style={{ flex: 1 }}
++          extraData={props.go}
++          data={rows}
++          keyExtractor={(row) => row.id}
++          keyboardShouldPersistTaps="handled"
++          keyboardDismissMode="on-drag"
++          ListEmptyComponent={
++            <AppText className="py-5 text-center text-sm text-foreground-muted">
++              {search ? gt`No matches` : gt`No questions`}
++            </AppText>
++          }
++          ListFooterComponent={
++            hasMore ? (
++              <Pressable
++                accessibilityRole="button"
++                disabled={loading}
++                onPress={() => {
++                  if (!gap) {
++                    history.onLoadEarlier();
++                    return;
++                  }
++                  setGapState("loading");
++                  void history.onLoadGap(gap.seamItemId).then(
++                    () => setGapState(null),
++                    () => setGapState("failed"),
++                  );
++                }}
++                className="min-h-12 flex-row items-center justify-center gap-2 rounded-full bg-subtle active:opacity-60"
++              >
++                {loading ? (
++                  <ActivityIndicator />
++                ) : (
++                  <>
++                    <SymbolView
++                      name={history.error || gapState === "failed" ? "arrow.clockwise" : "clock"}
++                      size={17}
++                      tintColorClassName="accent-icon"
++                    />
++                    <AppText className="text-sm">
++                      {history.error || gapState === "failed"
++                        ? gt`Retry`
++                        : gap
++                          ? gt`Load skipped messages`
++                          : gt`Load earlier messages`}
++                    </AppText>
++                  </>
++                )}
++              </Pressable>
++            ) : undefined
++          }
++          renderItem={({ item }) => (
++            <Pressable
++              accessibilityRole="button"
++              accessibilityState={{ selected: item.current }}
++              onPress={() => props.go(item.id)}
++              className={
++                "my-0.5 min-h-14 flex-row items-center gap-2 rounded-2xl px-2 py-3 active:bg-subtle-strong " +
++                (item.current ? "bg-subtle" : "")
++              }
++            >
++              <SymbolView
++                name={item.current ? "circle.fill" : item.reply ? "robot" : "text.bubble"}
++                size={item.current ? 10 : 17}
++                tintColorClassName={item.current ? "accent-primary" : "accent-foreground-muted"}
++              />
++              <View className="min-w-0 flex-1 gap-1">
++                <AppText numberOfLines={2} className="text-sm font-t3-bold">
++                  {item.title}
++                </AppText>
++                {!!item.preview && (
++                  <AppText numberOfLines={1} className="text-xs text-foreground-muted">
++                    {item.preview}
++                  </AppText>
++                )}
++              </View>
++              <AppText className="text-xs text-foreground-muted">
++                {new Date(item.time).toLocaleTimeString(undefined, {
++                  hour: "2-digit",
++                  minute: "2-digit",
++                })}
++              </AppText>
++            </Pressable>
++          )}
++        />
++      </KeyboardSheetBody>
++    </Sheet>
++  );
++}
++
++function useVisitSummary(props: Props, active: boolean) {
++  const { thread, updatedAt, visitedAt, live, projection, feed } = props;
++  const [summary, setSummary] = useState<VisitSummary | null>(null);
++  const pending = useRef<{ since: number; returned: number } | null>(null);
++  if (!active && summary !== null) setSummary(null);
++  // Capture the previous visit before the live visit tracker advances its watermark.
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- synchronize foreground transitions with the scoped visit history
++  useLayoutEffect(() => {
++    if (!active) return;
++    const since = visits.lastSeen(thread) ?? Date.parse(visitedAt ?? "");
++    pending.current = Number.isFinite(since)
++      ? { since, returned: toServerClock(thread.environmentId, Date.now()) }
++      : null;
++    // The thread screen is keyed by environment and thread, not shell updates.
++    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- read the shell only at entry
++  }, [active]);
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- wait for the first live page after a foreground transition
++  useLayoutEffect(() => {
++    if (!active || !live || !projection) return;
++    const loaded = Date.parse(updatedAt);
++    // A cached live page can render before reconnection. Wait for a newer watermark,
++    // but never count replies generated after the user returned.
++    const visit = pending.current;
++    if (visit && loaded > visit.since) {
++      const summary = visitSummary(projection, feed, visit.since, Math.min(visit.returned, loaded));
++      if (summary || loaded >= visit.returned) {
++        setSummary(summary);
++        pending.current = null;
++      }
++    }
++    visits.markSeen(thread, loaded);
++  }, [active, live, projection, feed, thread, updatedAt]);
++  return { summary, dismiss: () => setSummary(null) };
++}
++
++export function ConversationNavigator(props: Props) {
++  const gt = useGT();
++  const focused = useIsFocused();
++  const foreground = useAppForeground();
++  const tab = useContext(NativeWorkspaceTabActivityContext);
++  const overview = useContext(ChatOverviewOpen);
++  const active = focused && foreground && !overview && (tab?.active ?? true);
++  const { summary, dismiss } = useVisitSummary(props, active);
++  const [directory, setDirectory] = useState<{ position: Position } | null>(null);
++  const [back, setBack] = useState<Position>(undefined);
++  useImperativeHandle(props.openRef, () => () => {
++    if (!active) return;
++    Keyboard.dismiss();
++    setDirectory({ position: props.position() });
++  });
++  const close = () => {
++    Keyboard.dismiss();
++    setDirectory(null);
++  };
++  const latest = () => {
++    setBack(props.position() ?? undefined);
++    dismiss();
++    props.end();
++  };
++  const go = (id: MessageId) => {
++    const origin = directory ? directory.position : props.position();
++    close();
++    dismiss();
++    if (id !== origin) setBack(origin);
++    props.jump(id);
++  };
++  if (!active) return null;
++  if (directory)
++    return (
++      <ConversationSheet
++        feed={props.feed}
++        history={props.history}
++        position={directory.position}
++        close={close}
++        go={go}
++      />
++    );
++  if (!props.visible || (!summary && back === undefined)) return null;
++  const iconButton = (name: AppSymbolName, label: string, press: () => void) => (
++    <Pressable
++      accessibilityRole="button"
++      accessibilityLabel={label}
++      onPress={press}
++      className="h-11 w-11 items-center justify-center rounded-full active:bg-subtle-strong"
++    >
++      <SymbolView name={name} size={19} tintColorClassName="accent-icon" />
++    </Pressable>
++  );
++  const counts: [AppSymbolName, number, string][] = summary
++    ? [
++        ["questionmark.bubble", summary.requests, gt`Pending requests`],
++        ["exclamationmark.triangle", summary.failures, gt`Failed commands`],
++        ["text.bubble", summary.replies, gt`Replies`],
++        ["file.diff", summary.files, gt`Files changed`],
++        ["person.2", summary.agents, gt`Completed agents`],
++      ]
++    : [];
++  const visible = counts.filter(([, n]) => n > 0);
++  return (
++    <View pointerEvents="box-none" className="shrink-0 bg-thread-canvas px-2 py-1">
++      <View
++        className={
++          summary
++            ? "w-full max-w-md flex-row items-center self-center rounded-full border border-border bg-header"
++            : "flex-row items-center self-start rounded-full border border-border bg-header"
++        }
++      >
++        {summary ? (
++          <>
++            <Pressable
++              accessibilityRole="button"
++              accessibilityLabel={[
++                gt`Since you left`,
++                ...visible.map(([, n, label]) => n + " " + label),
++                summary.first ? gt`First update` : gt`Latest`,
++              ].join(", ")}
++              onPress={() => {
++                if (summary.first) go(summary.first);
++                else latest();
++              }}
++              className="min-h-11 min-w-0 flex-1 flex-row items-center gap-2 rounded-full px-2 active:bg-subtle-strong"
++            >
++              {visible.length < 3 && (
++                <SymbolView name="clock" size={17} tintColorClassName="accent-foreground-muted" />
++              )}
++              {visible.slice(0, 3).map(([icon, n]) => (
++                <View key={String(icon)} className="min-w-0 shrink flex-row items-center gap-1">
++                  <SymbolView
++                    name={icon}
++                    size={16}
++                    tintColorClassName={
++                      icon === "exclamationmark.triangle"
++                        ? "accent-danger-foreground"
++                        : "accent-icon"
++                    }
++                  />
++                  <AppText
++                    adjustsFontSizeToFit
++                    numberOfLines={1}
++                    className="min-w-0 shrink text-xs tabular-nums"
++                  >
++                    {n > 99 ? "99+" : n}
++                  </AppText>
++                </View>
++              ))}
++            </Pressable>
++            {summary.first && iconButton("arrow.down", gt`Latest`, latest)}
++          </>
++        ) : (
++          iconButton("arrow.uturn.backward", gt`Return to reading position`, () => {
++            setBack(undefined);
++            if (back) props.jump(back);
++            else props.end();
++          })
++        )}
++        {iconButton("xmark", gt`Dismiss`, () => {
++          dismiss();
++          setBack(undefined);
++        })}
++      </View>
++    </View>
++  );
++}
+--- a/apps/mobile/src/features/threads/ThreadNavigationSidebar.tsx
++++ b/apps/mobile/src/features/threads/ThreadNavigationSidebar.tsx
+@@ -41,6 +41,7 @@
+   type PendingNewTask,
+ } from "../../state/use-pending-new-tasks";
+ import { useQueuedThreadKeys } from "../../state/use-thread-outbox";
++import { ThreadOutboxSection } from "./ThreadOutboxSection";
+ import { useWorkspaceState } from "../../state/workspace";
+ import { useSavedRemoteConnections } from "../../state/use-remote-environment-registry";
+ import { useThreadListV2, useThreadListV2SnoozePresets } from "./useThreadListV2";
+@@ -715,6 +716,18 @@
+                 itemsAreEqual={sidebarItemsAreEqual}
+                 keyExtractor={(item) => item.key}
+                 renderItem={renderListItem}
++                ListHeaderComponent={
++                  threadListV2Layout.queuedThreads.length > 0 ? (
++                    <ThreadOutboxSection
++                      threads={threadListV2Layout.queuedThreads}
++                      environments={environments}
++                      now={now}
++                      sidebar
++                      selectedThreadKey={selectedThreadKey}
++                      onSelectThread={onSelectThread}
++                    />
++                  ) : null
++                }
+                 contentContainerStyle={{
+                   paddingBottom: Math.max(
+                     // The list ends this inset above the bottom the notice measures from.
+--- /dev/null
++++ b/apps/mobile/src/features/threads/ThreadOutboxSection.tsx
+@@ -0,0 +1,150 @@
++import { useAtomValue } from "@effect/atom-react";
++import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
++import { msg, useGT, useMessages } from "gt-react-native";
++import { useState } from "react";
++import { View } from "react-native";
++
++import { SymbolView } from "../../components/ui/AppSymbol";
++import { AppText as Text } from "../../components/ui/AppText";
++import { RowPressable } from "../../components/ui/RowPressable";
++import { cn } from "../../lib/cn";
++import { relativeTime } from "../../lib/time";
++import { acknowledgedThreadMessagesAtom } from "../../state/acknowledged-thread-messages";
++import { threadComposerErrorsAtom } from "../../state/thread-composer-error";
++import {
++  dispatchingQueuedMessageIdsAtom,
++  editingQueuedMessageIdsAtom,
++  retryingQueuedMessageIdsAtom,
++  useThreadOutboxMessages,
++} from "../../state/use-thread-outbox";
++import { QueuedMessageIcon } from "./queued-message-icon";
++import { ThreadListV2Section } from "./thread-list-v2-items";
++import {
++  THREAD_LIST_V2_SIDEBAR_ROW_CONTAINER_STYLE,
++  selectedThreadRowColors,
++  THREAD_LIST_V2_ROW_CONTENT_CLASS_NAME,
++} from "./thread-list-v2-row-appearance";
++import { threadOutboxSummary } from "./threadOutboxSummary";
++
++const STATUS = {
++  connecting: msg({ context: "connection status" })`Connecting`,
++  reconnecting: msg({ context: "connection status" })`Reconnecting`,
++  offline: msg({ context: "connection status" })`Offline`,
++  sending: msg("Sending…"),
++  retrying: msg("Retrying…"),
++  editing: msg({ context: "status badge on the queued message being edited" })`Editing`,
++  waiting: msg("Waiting to sync"),
++  failed: msg("Failed"),
++};
++
++export function ThreadOutboxSection(props: {
++  readonly threads: ReadonlyArray<EnvironmentThreadShell>;
++  readonly environments: Parameters<typeof threadOutboxSummary>[0]["environments"];
++  readonly now: string;
++  readonly sidebar: boolean;
++  readonly selectedThreadKey: string | null;
++  readonly onSelectThread: (thread: EnvironmentThreadShell) => void;
++}) {
++  const gt = useGT();
++  const m = useMessages();
++  const [expanded, setExpanded] = useState(true);
++  const { rows, count } = threadOutboxSummary({
++    threads: props.threads,
++    environments: props.environments,
++    queues: useThreadOutboxMessages(),
++    acknowledged: useAtomValue(acknowledgedThreadMessagesAtom),
++    errors: useAtomValue(threadComposerErrorsAtom),
++    dispatching: useAtomValue(dispatchingQueuedMessageIdsAtom),
++    retrying: useAtomValue(retryingQueuedMessageIdsAtom),
++    editing: useAtomValue(editingQueuedMessageIdsAtom),
++  });
++  if (count === 0) return null;
++  const label = gt({ context: "section of tasks not yet sent" })`Unsent`;
++  const local = gt`This device`;
++  const queued = m(msg("messages queued to send"));
++  const nowMs = Date.parse(props.now);
++  return (
++    <View>
++      <ThreadListV2Section
++        pane={props.sidebar ? "sidebar" : "screen"}
++        icon={<QueuedMessageIcon />}
++        label={gt`${{ label }} (${{ count }})`}
++        disclosure={{
++          expanded,
++          onToggle: () => setExpanded((value) => !value),
++          accessibilityLabel: [local, count, queued].join(", "),
++          accessibilityHint: expanded ? gt`Hide` : gt`Show`,
++        }}
++      />
++      {expanded &&
++        rows.map((row) => {
++          const selected = props.selectedThreadKey === row.key;
++          const colors = selected
++            ? selectedThreadRowColors
++            : props.sidebar
++              ? {
++                  foregroundClassName: "text-drawer-foreground",
++                  mutedForegroundClassName: "text-drawer-foreground-muted",
++                  mutedIconTintClassName: "accent-drawer-foreground-muted",
++                }
++              : {
++                  foregroundClassName: "text-foreground",
++                  mutedForegroundClassName: "text-foreground-muted",
++                  mutedIconTintClassName: "accent-foreground-muted",
++                };
++          const status = m(STATUS[row.status]);
++          const elapsed = relativeTime(row.since, nowMs, m);
++          const details = [status, elapsed, row.environmentLabel].filter(Boolean).join(" · ");
++          return (
++            <View
++              key={row.key}
++              style={props.sidebar ? THREAD_LIST_V2_SIDEBAR_ROW_CONTAINER_STYLE : undefined}
++            >
++              <RowPressable
++                accessibilityRole="button"
++                accessibilityLabel={[row.thread.title, row.count, queued, details].join(", ")}
++                accessibilityHint={gt`Open thread`}
++                accessibilityState={{ selected }}
++                onPress={() => props.onSelectThread(row.thread)}
++                className={
++                  selected ? "bg-thread-selected" : props.sidebar ? "bg-drawer" : "bg-screen"
++                }
++                interactionClassName={props.sidebar ? "bg-thread-hover" : "bg-row-hover"}
++                interactionOpacity={selected ? 0 : 1}
++              >
++                <View
++                  className={cn(
++                    THREAD_LIST_V2_ROW_CONTENT_CLASS_NAME,
++                    "flex-row items-center gap-2",
++                  )}
++                >
++                  <View className="flex-1 gap-1">
++                    <Text
++                      className={cn("text-sm font-t3-medium", colors.foregroundClassName)}
++                      numberOfLines={1}
++                    >
++                      {row.thread.title}
++                    </Text>
++                    <Text
++                      className={cn("text-xs", colors.mutedForegroundClassName)}
++                      numberOfLines={1}
++                    >
++                      {details}
++                    </Text>
++                  </View>
++                  <SymbolView
++                    name="bubble.left"
++                    size={14}
++                    tintColorClassName={colors.mutedIconTintClassName}
++                  />
++                  <Text className={cn("text-xs font-t3-medium", colors.foregroundClassName)}>
++                    {row.count}
++                  </Text>
++                </View>
++              </RowPressable>
++            </View>
++          );
++        })}
++    </View>
++  );
++}
+--- /dev/null
++++ b/apps/mobile/src/features/threads/conversation-navigation.test.ts
+@@ -0,0 +1,127 @@
++import { MessageId, RunId, ThreadId, EnvironmentId } from "@t3tools/contracts";
++import type { ThreadStructure } from "@t3tools/client-runtime/state/models";
++import { expect, it } from "vite-plus/test";
++import type { ThreadFeedEntry } from "../../lib/threadActivity";
++import { conversationRows, visitSummary } from "./conversation-navigation";
++import { createVisitHistory } from "./thread-visit-history";
++
++function entry(id: string, role: "user" | "assistant", text: string, run = "a"): ThreadFeedEntry {
++  const createdAt = "2026-01-01T00:00:00Z";
++  return {
++    type: "message",
++    id,
++    createdAt,
++    message: {
++      id: MessageId.make(id),
++      role,
++      text,
++      runId: RunId.make(run),
++      attachments: [],
++      streaming: false,
++      visibility: "local",
++      sourceThreadId: ThreadId.make("thread"),
++      createdAt,
++      updatedAt: createdAt,
++    },
++  };
++}
++const feed = [
++  entry("1", "user", "Where?"),
++  entry("2", "assistant", "Looking"),
++  entry("3", "assistant", "Here"),
++  entry("4", "user", "问题", "b"),
++  entry("5", "assistant", "回答", "b"),
++];
++const directory = (query: string, position: MessageId | null = null) =>
++  conversationRows(feed, position, query, "Attachment");
++
++it("shows the last reply under its own prompt and selects the current question", () => {
++  expect(directory("", MessageId.make("2"))).toMatchObject([
++    { id: "4", preview: "回答", current: false },
++    { id: "1", preview: "Here", current: true },
++  ]);
++  expect(directory("")[0]?.current).toBe(true);
++  expect(conversationRows([feed[0]!, feed[4]!], null, "", "Attachment")[0]?.preview).toBe("");
++});
++
++it("searches all replies and jumps to the matching message, including an older page without its prompt", () => {
++  expect(directory(" HERe ").map((row) => row.id)).toEqual(["3", "1"]);
++  expect(directory("回答")).toMatchObject([{ id: "5", reply: true, preview: "问题" }]);
++  expect(directory("looking")).toMatchObject([{ id: "2", reply: true }]);
++  expect(
++    conversationRows(
++      [entry("6", "assistant", "a".repeat(200) + " target")],
++      null,
++      "target",
++      "Attachment",
++    )[0]?.title,
++  ).toContain("target");
++  expect(directory("[.*")).toEqual([]);
++});
++
++it("keeps progress scoped to the device environment and clears it with recent chats", () => {
++  const visits = createVisitHistory();
++  const ref = { environmentId: EnvironmentId.make("one"), threadId: ThreadId.make("a") };
++  const second = { ...ref, environmentId: EnvironmentId.make("two") };
++  visits.visit(ref);
++  visits.markSeen(ref, 300);
++  visits.markSeen(ref, 200);
++  visits.visit(second);
++  expect(visits.lastSeen(second)).toBeUndefined();
++  visits.markSeen(second, 400);
++  visits.visit(ref);
++  expect(visits.lastSeen(ref)).toBe(300);
++  visits.clear(ref.environmentId);
++  expect(visits.lastSeen(ref)).toBeUndefined();
++  expect(visits.lastSeen(second)).toBe(400);
++});
++
++function projection(items: readonly object[]) {
++  return {
++    turnItems: items.map((item, i) => ({
++      id: String(i),
++      threadId: "t",
++      runId: "a",
++      updatedAt: { epochMilliseconds: 20 },
++      status: "completed",
++      ...item,
++    })),
++    runs: [{ id: "a", userMessageId: "1" }],
++  } as unknown as Pick<ThreadStructure, "runs" | "turnItems">;
++}
++const reply = { type: "assistant_message", messageId: "3", completedAt: { epochMilliseconds: 30 } };
++it("only counts important progress between visits and points to the earliest affected turn", () => {
++  const p = projection([
++    reply,
++    { type: "command_execution", exitCode: 0 },
++    { type: "command_execution", id: "error", status: "failed" },
++    { type: "command_execution", id: "error", exitCode: 2 },
++    { type: "file_change", fileName: "a" },
++    { type: "file_change", changes: [{ path: "a" }, { path: "b" }] },
++    { type: "approval_request", status: "pending" },
++    { type: "subagent" },
++  ]);
++  expect(visitSummary(p, feed, 10, 30)).toEqual({
++    first: "1",
++    replies: 1,
++    files: 2,
++    failures: 1,
++    requests: 1,
++    agents: 1,
++  });
++  expect(visitSummary(p, feed, 20, 30)).toMatchObject({ first: "3", replies: 1, failures: 0 });
++  expect(visitSummary(p, feed, NaN, 30)).toBeNull();
++  expect(visitSummary(p, feed, 30, 40)).toBeNull();
++});
++
++it("does not inflate unread activity with streaming text, tool polls, commentary and cancelled commands", () => {
++  const p = projection([
++    { ...reply, streaming: true },
++    { ...reply, phase: "commentary" },
++    { type: "command_execution", exitCode: 0 },
++    { type: "command_execution", status: "cancelled", exitCode: 1 },
++    { type: "user_input_request", status: "completed" },
++    { type: "command_execution", status: "failed", toolNonExecutionKind: "declined" },
++  ]);
++  expect(visitSummary(p, feed, 10, 40)).toBeNull();
++});
+--- /dev/null
++++ b/apps/mobile/src/features/threads/conversation-navigation.ts
+@@ -0,0 +1,148 @@
++import type { MessageId } from "@t3tools/contracts";
++import type { ThreadStructure } from "@t3tools/client-runtime/state/models";
++import { resolveUserMessagePresentation } from "@t3tools/client-runtime/user-message";
++import { uniqueExecutions } from "@t3tools/client-runtime/work-log/turn-activity";
++import { commandIndicatesFailure } from "@t3tools/shared/toolOutput";
++import type { ThreadFeedEntry, ThreadFeedMessage } from "../../lib/threadActivity";
++
++export type ConversationRow = {
++  id: MessageId;
++  title: string;
++  preview: string;
++  current: boolean;
++  reply: boolean;
++  time: string;
++};
++
++// Keep the directory in feed order until the final reversal. A run can contain
++// several user messages, and older history pages may start with a reply.
++export function conversationRows(
++  feed: readonly ThreadFeedEntry[],
++  position: MessageId | null | undefined,
++  query: string,
++  attachmentLabel: string,
++): ConversationRow[] {
++  const rows: ConversationRow[] = [];
++  const needle = query.trim().toLowerCase();
++  let prompt: ConversationRow | undefined;
++  let promptMessage: ThreadFeedMessage | undefined;
++  for (const entry of feed) {
++    if (entry.type !== "message") continue;
++    const { message } = entry;
++    const user = message.role === "user";
++    const text =
++      resolveUserMessagePresentation(message).text.trim() ||
++      (message.attachments.length ? attachmentLabel : "");
++    if (!text) continue;
++    if (user) {
++      promptMessage = message;
++      prompt = {
++        id: message.id,
++        title: excerpt(text, 0),
++        preview: "",
++        current: message.id === position,
++        reply: false,
++        time: entry.createdAt,
++      };
++      if (!needle) rows.push(prompt);
++    } else if (prompt && promptMessage?.runId === message.runId) {
++      prompt.preview = excerpt(text, 0);
++      if (position === message.id) prompt.current = true;
++    }
++    if (!needle) continue;
++    const at = text.toLowerCase().indexOf(needle);
++    if (at < 0) continue;
++    rows.push({
++      id: message.id,
++      title: excerpt(text, at),
++      preview: !user && promptMessage?.runId === message.runId ? (prompt?.title ?? "") : "",
++      current: message.id === position,
++      reply: !user,
++      time: entry.createdAt,
++    });
++  }
++  if (!needle && position === null && rows.length) rows[rows.length - 1]!.current = true;
++  return rows.reverse();
++}
++
++function excerpt(text: string, at: number) {
++  const start = Math.max(0, at - 24);
++  return (start ? "…" : "") + text.slice(start, start + 160).replace(/\s+/g, " ");
++}
++
++export type VisitSummary = {
++  first: MessageId | null;
++  replies: number;
++  failures: number;
++  files: number;
++  requests: number;
++  agents: number;
++};
++
++// Bound the snapshot to the visit. A live reply after re-entry is not an unread update.
++export function visitSummary(
++  projection: Pick<ThreadStructure, "turnItems" | "runs">,
++  feed: readonly ThreadFeedEntry[],
++  since: number,
++  until: number,
++): VisitSummary | null {
++  if (!Number.isFinite(since) || !(until > since)) return null;
++  const result: VisitSummary = {
++    first: null,
++    replies: 0,
++    failures: 0,
++    files: 0,
++    requests: 0,
++    agents: 0,
++  };
++  const paths = new Set<string>();
++  const messages = new Set(feed.flatMap((row) => (row.type === "message" ? [row.message.id] : [])));
++  const prompts = new Map(projection.runs.map((r) => [r.id, r.userMessageId]));
++  let earliest = Infinity;
++  const entries = uniqueExecutions(projection.turnItems, (item) =>
++    item.type === "command_execution" ? item : undefined,
++  );
++  for (const item of entries) {
++    if (item.toolNonExecutionKind || item.type === "reasoning" || item.type === "user_message")
++      continue;
++    const at = (
++      item.completedAt ?? (item.type === "assistant_message" ? item.startedAt : item.updatedAt)
++    )?.epochMilliseconds;
++    if (at === undefined || at <= since || at > until) continue;
++    let target = item.runId ? prompts.get(item.runId) : undefined;
++    if (
++      item.type === "assistant_message" &&
++      item.phase !== "commentary" &&
++      !item.streaming &&
++      messages.has(item.messageId)
++    ) {
++      target = item.messageId;
++      result.replies++;
++    } else if (
++      item.type === "command_execution" &&
++      (item.status === "failed" || (item.status === "completed" && commandIndicatesFailure(item)))
++    ) {
++      result.failures++;
++    } else if (item.type === "file_change" && item.status === "completed") {
++      if (item.changes?.length) for (const change of item.changes) paths.add(change.path);
++      else paths.add(item.fileName);
++    } else if (
++      (item.type === "approval_request" ||
++        item.type === "user_input_request" ||
++        item.type === "secret_request") &&
++      (item.status === "pending" || item.status === "waiting")
++    ) {
++      result.requests++;
++    } else if (item.type === "subagent" && item.status === "completed") {
++      result.agents++;
++    } else continue;
++    if (target && at < earliest) {
++      earliest = at;
++      result.first = target;
++    }
++  }
++  result.files = paths.size;
++  return result.replies + result.failures + result.files + result.agents + result.requests
++    ? result
++    : null;
++}
+--- /dev/null
++++ b/apps/mobile/src/features/threads/thread-command-output.test.tsx
+@@ -0,0 +1,28 @@
++import { expect, it, vi } from "vite-plus/test";
++import { outputMatchScrollTop } from "./thread-command-output";
++
++vi.mock("react-native", () => ({}));
++vi.mock("../../components/ui/AppText", () => ({}));
++vi.mock("react-native-safe-area-context", () => ({}));
++vi.mock("../../components/ui/IconButton", () => ({}));
++vi.mock("./CopyTextButton", () => ({}));
++vi.mock("../../lib/highlights", () => ({}));
++vi.mock("../../state/entities", () => ({}));
++vi.mock("../../state/orchestration", () => ({}));
++vi.mock("../../state/query", () => ({}));
++
++it("waits for native geometry and accounts for soft wraps and the truncation banner", () => {
++  const search = { query: "hit", index: 0 };
++  const lines = ["long", "wrap", "hit\n", "last", "HIT"].map((text, i) => ({
++    text,
++    y: i * 20,
++    height: 20,
++  }));
++  const layout = { lines, height: 60, top: 17, revealed: null };
++  expect(outputMatchScrollTop({ ...layout, top: null }, search, 8)).toBeUndefined();
++  expect(outputMatchScrollTop({ ...layout, lines: [] }, search, 8)).toBeUndefined();
++  expect(outputMatchScrollTop(layout, search, 8)).toBe(37);
++  const afterScroll = { ...layout, revealed: search };
++  expect(outputMatchScrollTop(afterScroll, search, 8)).toBeUndefined();
++  expect(outputMatchScrollTop(afterScroll, { ...search, index: 1 }, 16)).toBe(77);
++});
+--- a/apps/mobile/src/features/threads/thread-list-v2-items.tsx
++++ b/apps/mobile/src/features/threads/thread-list-v2-items.tsx
+@@ -359,6 +359,7 @@
+
+ export function ThreadListV2Section(props: {
+   readonly label: string;
++  readonly icon?: ReactNode;
+   readonly pane?: "screen" | "sidebar";
+   readonly tone?: "default" | "snoozed";
+   readonly disclosure?: {
+@@ -377,6 +378,7 @@
+   );
+   const content = (
+     <>
++      {props.icon}
+       <Text
+         className={cn(
+           "text-xs font-t3-medium",
+--- a/apps/mobile/src/features/threads/threadListV2.test.ts
++++ b/apps/mobile/src/features/threads/threadListV2.test.ts
+@@ -1989,6 +1989,45 @@
+   ];
+   const queuedThreadKeys = new Set([`${environmentId}:settled-queued`]);
+
++  it("keeps the outbox in scope across collapsed shelves and message search", () => {
++    const target = makeThread({
++      id: ThreadId.make("target"),
++      title: "Notes",
++      snoozedAt: NOW,
++      snoozedUntil: "2026-06-03T00:00:00.000Z",
++    });
++    const other = EnvironmentId.make("other");
++    const scopedThreads = [
++      target,
++      { ...target, environmentId: other },
++      { ...target, id: ThreadId.make("other-project"), projectId: ProjectId.make("other") },
++      { ...target, id: ThreadId.make("archived"), archivedAt: NOW },
++      ...threads,
++    ];
++    const input = {
++      threads: scopedThreads,
++      environmentId,
++      projectRefs: [
++        { environmentId, projectId: target.projectId },
++        { environmentId: other, projectId: target.projectId },
++      ],
++      queuedThreadKeys: new Set(scopedThreads.map((row) => `${row.environmentId}:${row.id}`)),
++      searchQuery: "",
++      now: NOW,
++    };
++    const layout = buildThreadListV2Items(input);
++    expect(layout.items.some(({ thread }) => thread === target)).toBe(false);
++    expect(layout.queuedThreads).toEqual([target, ...threads]);
++    const search = { ...input, searchQuery: "deployment" };
++    expect(buildThreadListV2Items(search).queuedThreads).toEqual([]);
++    expect(
++      buildThreadListV2Items({
++        ...search,
++        matchedThreadKeys: new Set([threadSearchMatchKey({ environmentId, threadId: target.id })]),
++      }).queuedThreads,
++    ).toEqual([target]);
++  });
++
+   it("lists the thread in the active block instead of the settled shelf", () => {
+     const layout = buildThreadListV2Items({
+       threads,
+--- a/apps/mobile/src/features/threads/threadListV2.ts
++++ b/apps/mobile/src/features/threads/threadListV2.ts
+@@ -467,6 +467,8 @@
+
+ export interface ThreadListV2Layout {
+   readonly items: ThreadListV2Item[];
++  /** Matches with a local outbox, including those inside collapsed shelves. */
++  readonly queuedThreads: ReadonlyArray<EnvironmentThreadShell>;
+   readonly hiddenSettledCount: number;
+   /** The settled rows the shelf may list, before its visible limit. */
+   readonly listedSettledThreads: ReadonlyArray<EnvironmentThreadShell>;
+@@ -834,6 +836,7 @@
+   // Threads listed only because their messages match; only their rows show
+   // the message and open at it.
+   const contentOnlyThreadKeys = new Set<string>();
++  const queuedThreads: EnvironmentThreadShell[] = [];
+   for (const thread of listedThreads) {
+     if (matchingThreads !== null && !matchingThreads.has(thread)) {
+       const key = threadSearchMatchKey({
+@@ -843,6 +846,9 @@
+       if (input.matchedThreadKeys?.has(key) !== true) continue;
+       contentOnlyThreadKeys.add(key);
+     }
++    const hasQueuedMessages =
++      queuedThreadKeys?.has(`${thread.environmentId}:${thread.id}`) === true;
++    if (hasQueuedMessages) queuedThreads.push(thread);
+     const supportsSettlement = input.settlementEnvironmentIds?.has(thread.environmentId) ?? true;
+     const supportsSnooze = input.snoozeEnvironmentIds?.has(thread.environmentId) ?? true;
+     if (supportsSnooze && effectiveSnoozed(thread, { now })) {
+@@ -856,8 +862,6 @@
+       }
+       continue;
+     }
+-    const hasQueuedMessages =
+-      queuedThreadKeys?.has(`${thread.environmentId}:${thread.id}`) === true;
+     if (supportsSettlement && thread.settledOverride === "settled" && !hasQueuedMessages) {
+       settled.push(thread);
+     } else if (thread.pinnedAt != null) {
+@@ -896,6 +900,7 @@
+         wokeAt: slim.has(thread) ? null : resolveThreadListV2WokeAt(thread, { now }),
+         isLast: index === results.length - 1,
+       })),
++      queuedThreads,
+       hiddenSettledCount: 0,
+       listedSettledThreads: [],
+       workingCount: 0,
+@@ -1019,6 +1024,7 @@
+   }
+   return {
+     items,
++    queuedThreads,
+     hiddenSettledCount: Math.max(0, settledTotal - pagedSettled.length),
+     listedSettledThreads: listedSettled,
+     workingCount: orderedWorking.length,
+--- /dev/null
++++ b/apps/mobile/src/features/threads/threadOutboxSummary.test.ts
+@@ -0,0 +1,116 @@
++import { CommandId, EnvironmentId, MessageId } from "@t3tools/contracts";
++import * as DateTime from "effect/DateTime";
++import { expect, it } from "vite-plus/test";
++
++import { scopedThreadKey } from "../../lib/scopedEntities";
++import type { QueuedThreadMessage } from "../../state/thread-outbox-model";
++import { makeRawThreadShell, makeThreadShellFixture } from "../../test-fixtures";
++import { threadOutboxSummary } from "./threadOutboxSummary";
++
++const thread = makeThreadShellFixture();
++const key = scopedThreadKey(thread.environmentId, thread.id);
++const environment = {
++  environmentId: thread.environmentId,
++  label: "Main",
++  connectionState: "offline",
++} as const;
++const message = (id: string, createdAt: string): QueuedThreadMessage => ({
++  environmentId: thread.environmentId,
++  threadId: thread.id,
++  messageId: MessageId.make(id),
++  commandId: CommandId.make(id),
++  text: id,
++  attachments: [],
++  createdAt,
++});
++const first = message("first", "2026-06-03T10:01:00.000Z");
++const second = message("second", "2026-06-03T10:03:00.000Z");
++const input = {
++  threads: [thread],
++  environments: [environment],
++  queues: { [key]: [first, second] },
++  acknowledged: [],
++  dispatching: {},
++  retrying: {},
++  editing: {},
++};
++
++it("keeps follow-ups through reconnect and advances the wait time only on receipt", () => {
++  const reconnecting = [{ ...environment, connectionState: "reconnecting" }] as const;
++  const connected = [{ ...environment, connectionState: "connected" }] as const;
++  expect(threadOutboxSummary(input)).toMatchObject({
++    count: 2,
++    rows: [{ key, count: 2, since: first.createdAt, status: "offline" }],
++  });
++  const retrying = { [first.messageId]: true } as const;
++  expect(threadOutboxSummary({ ...input, editing: retrying }).rows[0]?.status).toBe("editing");
++  expect(
++    threadOutboxSummary({ ...input, environments: reconnecting, retrying }).rows[0]?.status,
++  ).toBe("reconnecting");
++  expect(threadOutboxSummary({ ...input, environments: connected, retrying }).rows[0]?.status).toBe(
++    "retrying",
++  );
++  expect(
++    threadOutboxSummary({ ...input, environments: connected, dispatching: retrying }),
++  ).toMatchObject({ count: 2, rows: [{ status: "sending" }] });
++  expect(threadOutboxSummary({ ...input, acknowledged: [first] })).toMatchObject({
++    count: 1,
++    rows: [{ key, since: second.createdAt }],
++  });
++  expect(threadOutboxSummary({ ...input, queues: {} })).toEqual({ count: 0, rows: [] });
++  expect(
++    threadOutboxSummary({ ...input, errors: { [key]: { messageId: first.messageId } } }).rows[0]
++      ?.status,
++  ).toBe("failed");
++  expect(
++    threadOutboxSummary({ ...input, errors: { [key]: { messageId: "unrelated" } } }).rows[0]
++      ?.status,
++  ).toBe("offline");
++});
++
++it("excludes creations, server echoes and disabled environments without crossing thread scopes", () => {
++  const other = { ...thread, environmentId: EnvironmentId.make("other") };
++  const otherKey = scopedThreadKey(other.environmentId, other.id);
++  const creation: QueuedThreadMessage = {
++    ...message("new", first.createdAt),
++    creation: {
++      projectId: thread.projectId,
++      workspaceMode: "local",
++      branch: null,
++      worktreePath: null,
++    },
++  };
++  const echoed = makeRawThreadShell({
++    id: thread.id,
++    latestVisibleMessage: {
++      id: second.messageId,
++      role: "user",
++      text: second.text,
++      updatedAt: DateTime.makeUnsafe(second.createdAt),
++    },
++  });
++  const scoped = {
++    ...input,
++    threads: [{ ...thread, source: echoed }, other],
++    queues: {
++      [key]: [creation, first, second],
++      [otherKey]: [{ ...first, environmentId: other.environmentId }],
++    },
++    acknowledged: [first],
++  };
++  expect(threadOutboxSummary(scoped)).toEqual({ count: 0, rows: [] });
++  const otherEnvironment = { ...environment, environmentId: other.environmentId, label: "Other" };
++  const environments = [environment, otherEnvironment];
++  expect(threadOutboxSummary({ ...scoped, environments })).toMatchObject({
++    count: 1,
++    rows: [{ key: otherKey, thread: other, environmentLabel: "Other" }],
++  });
++  expect(
++    threadOutboxSummary({
++      ...scoped,
++      environments,
++      threads: [thread, other],
++      queues: { ...scoped.queues, [key]: [second] },
++    }),
++  ).toMatchObject({ count: 2, rows: [{ key: otherKey }, { key }] });
++});
+--- /dev/null
++++ b/apps/mobile/src/features/threads/threadOutboxSummary.ts
+@@ -0,0 +1,92 @@
++import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
++import type { MessageId } from "@t3tools/contracts";
++
++import { scopedThreadKey } from "../../lib/scopedEntities";
++import { compareTimestamps } from "../../lib/time";
++import type { QueuedThreadMessage } from "../../state/thread-outbox-model";
++import type { WorkspaceEnvironment } from "../../state/workspaceModel";
++import type { HomeListFilterMenuEnvironment } from "../home/home-list-filter-menu";
++
++type MessageFlags = Readonly<Partial<Record<MessageId, true>>>;
++
++interface OutboxRow {
++  readonly key: string;
++  readonly thread: EnvironmentThreadShell;
++  readonly environmentLabel: string | null;
++  readonly count: number;
++  readonly since: string;
++  readonly status:
++    | "editing"
++    | "connecting"
++    | "reconnecting"
++    | "offline"
++    | "failed"
++    | "sending"
++    | "retrying"
++    | "waiting";
++}
++
++function deliveryStatus(
++  input: OutboxInput,
++  phase: WorkspaceEnvironment["connectionState"],
++  id: MessageId,
++): OutboxRow["status"] {
++  if (input.editing[id]) return "editing";
++  if (phase === "connecting" || phase === "reconnecting") return phase;
++  if (phase !== "connected") return "offline";
++  if (input.dispatching[id]) return "sending";
++  return input.retrying[id] ? "retrying" : "waiting";
++}
++
++interface OutboxInput {
++  readonly errors?: Readonly<Record<string, { readonly messageId: string | null }>>;
++  readonly threads: ReadonlyArray<EnvironmentThreadShell>;
++  readonly environments: ReadonlyArray<
++    HomeListFilterMenuEnvironment & Pick<WorkspaceEnvironment, "connectionState">
++  >;
++  readonly queues: Readonly<Record<string, ReadonlyArray<QueuedThreadMessage>>>;
++  readonly acknowledged: ReadonlyArray<QueuedThreadMessage>;
++  readonly dispatching: MessageFlags;
++  readonly retrying: MessageFlags;
++  readonly editing: MessageFlags;
++}
++
++export function threadOutboxSummary(input: OutboxInput) {
++  let count = 0;
++  const rows: OutboxRow[] = [];
++  for (const thread of input.threads) {
++    const environment = input.environments.find(
++      (entry) => entry.environmentId === thread.environmentId,
++    );
++    if (!environment) continue;
++    const key = scopedThreadKey(thread.environmentId, thread.id);
++    // A receipt or shell echo can arrive before the local outbox file is removed.
++    const pending = input.queues[key]?.filter(
++      (message) =>
++        !message.creation &&
++        message.messageId !== thread.source.latestVisibleMessage?.id &&
++        !input.acknowledged.some(
++          (entry) =>
++            entry.environmentId === thread.environmentId &&
++            entry.threadId === thread.id &&
++            entry.messageId === message.messageId,
++        ),
++    );
++    const head = pending?.[0];
++    if (!pending || !head) continue;
++    count += pending.length;
++    rows.push({
++      key,
++      thread,
++      environmentLabel: input.environments.length > 1 ? environment.label : null,
++      count: pending.length,
++      since: head.createdAt,
++      status:
++        input.errors?.[key]?.messageId === head.messageId
++          ? "failed"
++          : deliveryStatus(input, environment.connectionState, head.messageId),
++    });
++  }
++  rows.sort((a, b) => compareTimestamps(a.since, b.since));
++  return { rows, count };
++}
+--- a/apps/mobile/src/lib/threadActivity.test.ts
++++ b/apps/mobile/src/lib/threadActivity.test.ts
+@@ -926,6 +926,24 @@
+     expect(deriveThreadFeedPresentation(source, running, open, new Set(), start).at(-1)?.type).toBe("activity-group");
+   });
+
++  it("keeps a single retry visible before tools and outside a collapsed or expanded fold", () => {
++    const retry: OrchestrationV2TurnItem = {
++      ...base("retry", start, 2), type: "error", status: "running", completedAt: null,
++      failure: { class: "provider_error", message: "529 overloaded", code: null, retryable: true },
++      retry: { attempt: 2, maxAttempts: 4, retryDelayMs: 3_000 },
++    };
++    for (const entries of [feed([retry]), feed([call("before"), retry])]) {
++      for (const expanded of [new Set<RunId>(), open]) {
++        const rows = deriveThreadFeedPresentation(entries, running, expanded, new Set(), start);
++        expect(tools(rows).filter((row) => row.workEntry.id === retry.id)).toMatchObject([{ live: true }]);
++        expect(rows.some((row) => row.type === "thinking")).toBe(false);
++        expect(rows.at(-1)).toMatchObject({ type: "activity-group", activities: [{ live: true }] });
++      }
++    }
++    const stale = deriveThreadFeedPresentation(feed([retry]), { ...running, turnEnded: true }, open, new Set(), start);
++    expect(tools(stale).some((row) => row.live)).toBe(false);
++  });
++
+   it("keeps errors, questions and explicit answers outside the failure filter during retries", () => {
+     const entries = feed([
+       call("bad", undefined, 2),
+@@ -1351,7 +1369,7 @@
+     const activity = feed.flatMap((entry) =>
+       entry.type === "activity-group" ? entry.activities : [],
+     )[0]!;
+-    expect(workEntryRowLabel(activity.workEntry)).toBe("Running command");
++    expect(workEntryRowLabel(activity.workEntry)).toBe("Command");
+     const presented = deriveThreadFeedPresentation(
+       feed,
+       null,
+@@ -1361,7 +1379,7 @@
+       true,
+     );
+     expect(presented.find((entry) => entry.type === "activity-group")).toMatchObject({
+-      activities: [{ live: true, groupStandIn: { label: "Running command" } }],
++      activities: [{ live: true, groupStandIn: { label: "Command" } }],
+     });
+   });
+
+@@ -2137,7 +2155,7 @@
+     );
+     expect(presented.find((entry) => entry.type === "activity-group")).toMatchObject({
+       id: "live-activity-row",
+-      activities: [{ live: true, groupStandIn: { label: "Running vp" } }],
++      activities: [{ live: true, groupStandIn: { label: "vp check" } }],
+     });
+     expect(presented.some((entry) => entry.type === "thinking")).toBe(false);
+   });
+--- a/apps/mobile/src/lib/threadActivity.ts
++++ b/apps/mobile/src/lib/threadActivity.ts
+@@ -13,6 +13,8 @@
+   updatesId,
+   visibleUpdates,
+   showActivityStatus,
++  providerRetryItem,
++  retryPresentation,
+   isActivityTool,
+   type Branch,
+   type TurnActivity,
+@@ -344,8 +346,8 @@
+   const item = entry.structuredPayload;
+   if (item?.type === "dynamic_tool" && item.toolName === "codemode") return "Codemode";
+   if (item?.type === "error" && item.retry) {
+-    if (item.status === "completed") return "✓ " + resolve(msg("Provider recovered")) + " · " + item.retry.attempt;
+-    if (item.status === "running") return resolve(msg("Retrying")) + " · " + item.retry.attempt;
++    const retry = retryPresentation(item, entry.toolLifecycleStatus === "inProgress", resolve);
++    if (retry) return [retry.label, retry.progress, retry.reason].filter(Boolean).join(" · ");
+   }
+   if (entry.itemType === "reasoning")
+     return activityThought(entry) || (entry.toolLifecycleStatus === "inProgress" ? resolve(msg("Thinking")) : resolve(msg("Thought")));
+@@ -357,7 +359,7 @@
+     liveActivityToolStatus(entry.toolLifecycleStatus, false),
+     resolve,
+   );
+-  if (commandless) return commandless;
++  if (commandless) return entry.toolLifecycleStatus === "inProgress" ? resolve(msg("Command")) : commandless;
+   const action = toolGroupAction(entry);
+   const isToolRead = action === "read" && entry.itemType === "dynamic_tool";
+   const isSearch = action === "file-search" || action === "code-search" || action === "search";
+@@ -2212,13 +2214,15 @@
+   for (let sourceIndex = 0; sourceIndex < sourceFeed.length; sourceIndex += 1) {
+     const entry = sourceFeed[sourceIndex]!;
+     const feedIndex = retainedFeedIndices[sourceIndex]!;
++    const firstActivity = entry.type === "activity-group" ? entry.activities[0] : undefined;
++    const retry = firstActivity && providerRetryItem(firstActivity.workEntry);
+     if (liveFold !== null && !liveFoldPlaced &&
+         (entry === activeSteer || feedEntryRunId(entry) === activeRunId)) {
+       if (isUserMessageEntry(entry)) {
+         liveFoldReady = activeSteer ? entry === activeSteer : activeRunId !== null || entry === runlessPrompt;
+       } else if (
+         liveFoldReady &&
+-        !staysOutOfFold(entry) &&
++        (retry || !staysOutOfFold(entry)) &&
+         !(entry.type === "activity-group" && isContextCompactionActivityGroup(entry))
+       ) {
+         result.push(liveFold);
+@@ -2300,7 +2304,7 @@
+         entry,
+         expandedWorkGroupIds,
+         activeRunId,
+-        isWorking,
++        retry ? answering : isWorking,
+         isActiveTailGroup,
+         resolve,
+         locale,
+@@ -2323,6 +2327,8 @@
+     !result.some(
+       (row) =>
+         row.id === LIVE_ACTIVITY_ROW_ID ||
++        (row.type === "activity-group" && row.activities[0]?.live &&
++          providerRetryItem(row.activities[0].workEntry)?.status === "running") ||
+         (row.type === "activity-group" &&
+           isContextCompactionActivityGroup(row) &&
+           row.runId === activeRunId &&
+@@ -2677,7 +2683,9 @@
+       id: activity.id,
+       createdAt: activity.createdAt,
+       runId: activity.runId,
+-      activities: [activity],
++      activities: [item.type === "error" && item.retry && item.status === "running"
++        ? { ...activity, live: isWorking && activity.runId === activeRunId && !item.completedAt }
++        : activity],
+     });
+   }
+   flushGroupableRun(true);
+@@ -2832,11 +2840,10 @@
+   if (presentation) return presentation.displayName;
+   const command = activity.workEntry.command?.trim();
+   if (command) {
++    if (status === "inProgress") return compactWorkEntryText(activityCommandLabel(command));
+     const program = commandProgramName(command);
+     if (program === null || program === undefined) {
+-      return status === "inProgress"
+-        ? resolve(msg("Running command"))
+-        : status === "failed"
++      return status === "failed"
+           ? resolve(msg("Failed command"))
+           : status === "declined"
+             ? resolve(msg("Declined command"))
+@@ -2844,9 +2851,7 @@
+               ? resolve(msg("Stopped command"))
+               : resolve(msg("Ran command"));
+     }
+-    return status === "inProgress"
+-      ? resolve(msg`Running ${{ program }}`)
+-      : status === "failed"
++    return status === "failed"
+         ? resolve(msg`Failed ${{ program }}`)
+         : status === "declined"
+           ? resolve(msg`Declined ${{ program }}`)
+@@ -2854,10 +2859,9 @@
+             ? resolve(msg`Stopped ${{ program }}`)
+             : resolve(msg`Ran ${{ program }}`);
+   }
+-  return (
+-    commandlessCommandLabel(activity.workEntry, status, resolve) ??
+-    compactWorkEntryText(activity.detail ?? activity.summary)
+-  );
++  const commandless = commandlessCommandLabel(activity.workEntry, status, resolve);
++  if (commandless) return status === "inProgress" ? resolve(msg("Command")) : commandless;
++  return compactWorkEntryText(activity.detail ?? activity.summary);
+ }
+
+ interface ThreadFeedBuild {

@@ -132,7 +132,7 @@
  type Entry = { sender: string; device: ProgressRequest["device"]; at: number; id: string } & (
    | { kind: "position"; messageId: MessageId | null }
 -  | { kind: "transfer"; transfer: ProgressTransfer; automatic: boolean }
-+  | { kind: "transfer"; transfer: ProgressTransfer; automatic: boolean; release?: (() => void) | undefined }
++  | { kind: "transfer"; transfer: ProgressTransfer; automatic: boolean; received?: boolean; release?: (() => void) | undefined }
  );
  
  // One process, no disk, and no session identifiers in client payloads. An automatic
@@ -181,16 +181,25 @@
          } else if (
            transfer.text.length > 32768 ||
            !transfer.text.trim() ||
-@@ -99,14 +116,25 @@
+@@ -98,21 +115,43 @@
+         )
            return unavailable;
          if (automatic) rows = rows.filter((row) => !ownAutomatic(row));
-         if (rows.filter((row) => row.kind === "transfer").length >= 8) return unavailable;
+-        if (rows.filter((row) => row.kind === "transfer").length >= 8) return unavailable;
 -        rows.push({ ...base, kind: "transfer", transfer, automatic });
++        // Keep received items available for reuse until a new transfer needs the slot.
++        const transfers = rows.filter((row) => row.kind === "transfer");
++        if (transfers.length >= 8) {
++          const oldest = transfers.find((row) => row.received);
++          if (!oldest) return { ...unavailable, full: true };
++          oldest.release?.();
++          rows = rows.filter((row) => row !== oldest);
++        }
 +        const release = attachmentsDir && transfer._tag === "draft" && transfer.attachments?.length
 +          ? retainHandoffFiles(attachmentsDir, transfer.attachments) : undefined;
 +        rows.push({ ...base, kind: "transfer", transfer, automatic, release });
        }
-+    }
+     }
 +    // A pending upload may already have been claimed by a sent message.
 +    if (action._tag === "read" && request.includeAttachments && attachmentsDir) {
 +      rows = rows.filter((row) => {
@@ -199,7 +208,7 @@
 +        row.release?.();
 +        return false;
 +      });
-     }
++    }
      if (rows.length) {
        if (!entries.size) wake?.();
        entries.set(key, rows);
@@ -207,9 +216,20 @@
 -    const pending = rows.filter(remote);
 +    const pending = rows.filter((row) => remote(row) && (row.kind !== "transfer" || !row.release || request.includeAttachments));
      const position = pending.find((row) => row.kind === "position");
++    if (action._tag === "read" && action.receivedId) {
++      const match = pending.find((row) => row.id === action.receivedId);
++      if (match?.kind === "transfer") match.received = true;
++    }
      return {
        accepted: true,
-@@ -129,6 +157,7 @@
+       messageId: position?.messageId ?? null,
+       incoming: pending.flatMap((row) =>
+-        row.kind === "transfer" ? [{ id: row.id, at: row.at, transfer: row.transfer }] : [],
++        row.kind === "transfer" ? [{ id: row.id, at: row.at, transfer: row.transfer, ...(row.received && { received: true }) }] : [],
+       ),
+     };
+   };
+@@ -129,6 +168,7 @@
  export const makeLiveProgressExchange = Effect.gen(function* () {
    const wake = yield* Queue.dropping<void>(1);
    const exchange = makeProgressExchange(() => Queue.offerUnsafe(wake, undefined));
@@ -393,12 +413,10 @@
    expect(button("Optimized").getAttribute("aria-pressed")).toBe("true");
    await act(async () => button("Always").click());
    expect(client.request).toHaveBeenCalledWith(
-@@ -334,6 +343,34 @@
-   const last = viewport().querySelector("button")!.getBoundingClientRect();
-   expect(last.top).toBeGreaterThan(popup().getBoundingClientRect().top);
+@@ -336,6 +345,38 @@
    expect(last.bottom).toBeLessThanOrEqual(popup().getBoundingClientRect().bottom);
-+});
-+
+ });
+
 +it("keeps the compact command and the output scroller independent at a narrow width", async () => {
 +  const command = "rg -n --hidden '" + "long/path/".repeat(14) + "' | head";
 +  const output = Array.from({ length: 90 }, (_, i) => "output-" + i).join("\n");
@@ -425,16 +443,47 @@
 +  log.dispatchEvent(new Event("scroll"));
 +  await screen.rerender(view(output + "\nnew\nend"));
 +  expect(log.scrollHeight - log.scrollTop - log.clientHeight).toBeLessThan(2);
- });
- 
- it("keeps manual draft handoff when disabled and updates the shared preference separately", async () => {
-@@ -377,6 +414,44 @@
-     environmentId: "environment-test",
-     input: { patch: { autoSyncDraft: true } },
-   });
-+  expect(screen.container.textContent).not.toContain("Conflict");
++  await act(() => root.querySelector<HTMLButtonElement>('[aria-label="Expand output"]')!.click());
++  await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')?.textContent).toContain("output-89"));
++  await screen.rerender(view(output + "\nstreaming"));
++  expect(document.querySelector('[role="dialog"]')?.textContent).toContain("streaming");
 +});
 +
+ it("keeps manual draft handoff when disabled and updates the shared preference separately", async () => {
+   using _timers = fakeTimers();
+   let composer = "A";
+@@ -364,7 +405,15 @@
+   await clickControl("Send to mobile");
+   await clickControl("Append to composer");
+   expect(composer).toBe("A\n\nB");
+-  await clickControl("Send draft");
++  expect(client.request).toHaveBeenCalledWith(expect.objectContaining({ input: expect.objectContaining({
++    action: { _tag: "read", receivedId: "mobile" },
++  }) }));
++  const send = document.querySelector<HTMLButtonElement>('[aria-label="Send draft"]') ??
++    Array.from(document.querySelectorAll("button")).find((el) => el.textContent === "Send draft");
++  expect(send).toBeDefined();
++  client.request.mockClear();
++  await act(async () => { send!.click(); send!.click(); });
++  expect(client.request).toHaveBeenCalledTimes(1);
+   expect(client.request).toHaveBeenLastCalledWith(
+     expect.objectContaining({
+       input: expect.objectContaining({
+@@ -372,6 +421,10 @@
+       }),
+     }),
+   );
++  client.request.mockResolvedValueOnce({ _tag: "Success", value: { accepted: false, full: true, incoming: [], messageId: null } });
++  await clickControl("Send draft");
++  expect(document.body.textContent).toContain("Handoff full (8/8)");
++  expect(document.body.textContent).toContain("Applies to all chats in this environment");
+   await clickControl("Auto-sync draft");
+   expect(client.request).toHaveBeenLastCalledWith({
+     environmentId: "environment-test",
+@@ -380,6 +433,44 @@
+   expect(screen.container.textContent).not.toContain("Conflict");
+ });
+
 +it("sends an attachment-only draft, previews a file and appends it once", async () => {
 +  using _timers = fakeTimers();
 +  const thread = makeThreadFixture();
@@ -470,9 +519,12 @@
 +  await clickControl("Append to composer");
 +  expect(commit).toHaveBeenCalledTimes(1);
 +  expect(local).toEqual({ text: "test", attachments: [photo, file], stamp: undefined });
-   expect(screen.container.textContent).not.toContain("Conflict");
- });
- 
++  expect(screen.container.textContent).not.toContain("Conflict");
++});
++
+ async function clickControl(label: string) {
+   const button = Array.from(document.querySelectorAll<HTMLElement>("button, label")).find(
+     (el) => el.textContent?.includes(label) || el.ariaLabel?.startsWith(label),
 --- a/apps/web/src/ProgressUI.tsx
 +++ b/apps/web/src/ProgressUI.tsx
 @@ -1,3 +1,4 @@
@@ -559,34 +611,47 @@
                )
 --- a/apps/web/src/components/chat/CommandOutputPanel.tsx
 +++ b/apps/web/src/components/chat/CommandOutputPanel.tsx
-@@ -1,8 +1,11 @@
+@@ -1,8 +1,24 @@
  import type { CommandOutputView } from "@t3tools/client-runtime/state/command-output";
++import { findCommandOutput } from "@t3tools/client-runtime/work-log/command-label";
  import type { EnvironmentId, ThreadId, TurnItemId } from "@t3tools/contracts";
  import { TERMINAL_PALETTES, terminalOutputSpans } from "@t3tools/shared/terminalOutput";
 -import { T, Var } from "gt-react";
 -import { useLayoutEffect, useRef } from "react";
 +import { T, Var, useGT } from "gt-react";
-+import { TerminalIcon } from "lucide-react";
++import { Dialog, DialogPopup, DialogTitle } from "~/components/ui/dialog";
++import { Button } from "~/components/ui/button";
++import { InputGroup, InputGroupAddon, InputGroupInput } from "~/components/ui/input-group";
++import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
++import {
++  ChevronDownIcon,
++  ChevronUpIcon,
++  Maximize2Icon,
++  SearchIcon,
++  TerminalIcon,
++  XIcon,
++  type LucideIcon,
++} from "lucide-react";
 +import { MessageCopyButton } from "./MessageCopyButton";
 +import { ShellCommandBlock } from "./ShellCommandBlock";
-+import { useLayoutEffect, useRef, type ReactNode } from "react";
++import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
  
  import { useTheme } from "../../hooks/useTheme";
  import { useServerConfigs } from "../../state/entities";
-@@ -11,6 +14,12 @@
- import type { TurnItemSource } from "./timelineRowContext";
+@@ -12,6 +28,12 @@
  
  const FOLLOW_SLACK_PX = 8;
-+
+
 +type CommandProps = {
 +  readonly command?: string | undefined;
 +  readonly repeatsLabel?: boolean | undefined;
 +  readonly exitCode?: number | undefined;
 +};
- 
++
  export function useCommandOutputStreaming(environmentId: EnvironmentId): boolean {
    return (
-@@ -24,21 +33,67 @@
+     useServerConfigs().get(environmentId)?.environment.capabilities.commandOutputStreaming === true
+@@ -24,54 +46,109 @@
   * or a `source` serves the output.
   * It subscribes only while mounted, so collapsed rows and other threads receive nothing.
   */
@@ -634,6 +699,152 @@
 +  );
 +}
 +
++function OutputAction({
++  label,
++  icon: Icon,
++  onClick,
++  disabled,
++  buttonRef,
++}: {
++  label: string;
++  icon: LucideIcon;
++  onClick: () => void;
++  disabled?: boolean;
++  buttonRef?: React.Ref<HTMLButtonElement>;
++}) {
++  return (
++    <SharedTooltipTrigger
++      label={label}
++      render={
++        <Button
++          ref={buttonRef}
++          size="icon-xs"
++          variant="ghost-muted"
++          aria-label={label}
++          onClick={onClick}
++          disabled={disabled}
++        />
++      }
++    >
++      <Icon aria-hidden />
++    </SharedTooltipTrigger>
++  );
++}
++
++type OutputSearch = { query: string; index: number };
++
++function OutputText({
++  parts,
++  search,
++  large,
++  truncated,
++}: {
++  parts: ReturnType<typeof findCommandOutput>["parts"];
++  search: OutputSearch | null;
++  large: boolean;
++  truncated: boolean | undefined;
++}) {
+   const scrollRef = useRef<HTMLDivElement>(null);
+   const followRef = useRef(true);
+-  const text = data?.output.text ?? "";
+-  const { resolvedTheme } = useTheme();
+
+-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- pins the output scroller's scrollTop to the bottom after each commit while the user follows
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- only a user search or step moves this scroller, never a refreshed result count
++  useLayoutEffect(() => {
++    const element = scrollRef.current;
++    if (!element || !search) return;
++    const match = element.querySelector('[data-output-match="active"]');
++    if (!match) return;
++    const rect = match.getBoundingClientRect();
++    const top = rect.top - element.getBoundingClientRect().top;
++    element.scrollTop += top - (element.clientHeight - rect.height) / 2;
++  }, [search]);
++
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- pins the output scroller to the bottom while following live output
+   useLayoutEffect(() => {
+     const element = scrollRef.current;
+-    if (element && followRef.current) element.scrollTop = element.scrollHeight;
++    if (element && !search && followRef.current) element.scrollTop = element.scrollHeight;
+   });
+
+-  if (text.length === 0) {
+-    if (error) {
+-      return (
+-        <div className="text-destructive">
+-          <T>
+-            Couldn&apos;t load output: <Var>{error}</Var>
+-          </T>
+-        </div>
+-      );
+-    }
+-    if (data === null) {
+-      return (
+-        <div className="text-muted-foreground italic">
+-          <T>Loading output…</T>
+-        </div>
+-      );
+-    }
+-    return data.running ? null : (
+-      <div className="text-muted-foreground italic">
+-        <T>No output.</T>
+-      </div>
+-    );
+-  }
+-  // Parse after all hooks to preserve the text/theme compiler cache.
+-  const spans = terminalOutputSpans(text, TERMINAL_PALETTES[resolvedTheme]);
+   return (
+     <div
+       ref={scrollRef}
+@@ -80,24 +157,233 @@
+         followRef.current =
+           element.scrollHeight - element.scrollTop - element.clientHeight <= FOLLOW_SLACK_PX;
+       }}
+-      className="max-h-80 overflow-auto text-muted-foreground"
++      className={
++        large
++          ? "scrollbar-thin max-h-[58dvh] min-w-0 flex-1 overflow-y-auto text-sm"
++          : "scrollbar-thin max-h-56 min-w-0 flex-1 overflow-y-auto text-muted-foreground"
++      }
+     >
+-      {data?.output.truncated ? (
++      {truncated ? (
+         <div className="italic">
+           <T>Earlier output not shown</T>
+         </div>
+       ) : null}
+-      {spans.map((span, index) =>
+-        span.style === null ? (
++      {parts.map((span, index) =>
++        !span.match && span.style === null ? (
+           span.text
+         ) : (
+           // Spans never reorder and are rebuilt on each update.
+           // oxlint-disable-next-line react/no-array-index-key
+-          <span key={index} style={span.style}>
+-            {span.text}
++          <span key={index} style={span.style ?? undefined}>
++            {span.match ? (
++              <span
++                data-output-match={span.match}
++                className={
++                  span.match === "active"
++                    ? "bg-warning/45 underline decoration-warning decoration-2"
++                    : "bg-warning/20"
++                }
++              >
++                {span.text}
++              </span>
++            ) : (
++              span.text
++            )}
+           </span>
+         ),
+       )}
+     </div>
+   );
+ }
++
 +export function CommandDetail({
 +  command,
 +  repeatsLabel,
@@ -647,28 +858,30 @@
 +  readonly fallback?: ReactNode;
 +}) {
 +  const gt = useGT();
++  const [large, setLarge] = useState(false);
 +  const failed = !!exitCode;
 +  const compact = !!(
++    !large &&
 +    repeatsLabel &&
 +    text &&
 +    command &&
 +    command.length <= 72 &&
 +    !/[\n\r]/.test(command)
 +  );
-   const scrollRef = useRef<HTMLDivElement>(null);
-   const followRef = useRef(true);
--  const text = data?.output.text ?? "";
-   const { resolvedTheme } = useTheme();
- 
-   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- pins the output scroller's scrollTop to the bottom after each commit while the user follows
-@@ -47,57 +102,79 @@
-     if (element && followRef.current) element.scrollTop = element.scrollHeight;
-   });
- 
--  if (text.length === 0) {
--    if (error) {
--      return (
++  const [search, setSearch] = useState<OutputSearch | null>(null);
++  const searchButton = useRef<HTMLButtonElement>(null);
++  const searchInput = useRef<HTMLInputElement>(null);
++  const { resolvedTheme } = useTheme();
 +  const spans = terminalOutputSpans(text, TERMINAL_PALETTES[resolvedTheme]);
++  const result = findCommandOutput(spans, search?.query ?? "", search?.index ?? 0);
++  const findLabel = gt`Find in output`;
++  const step = (index: number) => {
++    if (search && result.count) setSearch({ query: search.query, index });
++  };
++  const closeSearch = () => {
++    setSearch(null);
++    searchButton.current?.focus({ preventScroll: true });
++  };
 +  const copy = command && (
 +    <MessageCopyButton
 +      text={command}
@@ -678,7 +891,7 @@
 +      {...(compact ? { icon: TerminalIcon } : {})}
 +    />
 +  );
-+  return (
++  const body = (
 +    <div className="group/command min-w-0 space-y-1.5 py-0.5 font-mono text-(length:--font-size-code,var(--text-2xs)) leading-relaxed whitespace-pre-wrap wrap-anywhere select-text">
 +      {command && !compact && (
 +        <div className="flex items-start gap-1.5">
@@ -699,96 +912,217 @@
 +        </div>
 +      )}
 +      {failed && (
-         <div className="text-destructive">
-           <T>
--            Couldn&apos;t load output: <Var>{error}</Var>
++        <div className="text-destructive">
++          <T>
 +            exit <Var>{exitCode}</Var>
-           </T>
-         </div>
--      );
--    }
--    if (data === null) {
--      return (
--        <div className="text-muted-foreground italic">
--          <T>Loading output…</T>
++          </T>
++        </div>
 +      )}
-+      {text ? (
++      {search && (
++        <InputGroup
++          role="search"
++          aria-label={findLabel}
++          onKeyDown={(event) => {
++            if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
++            if (event.key === "Escape") {
++              event.preventDefault();
++              event.stopPropagation();
++              closeSearch();
++            } else if (event.key === "Enter" && event.target === searchInput.current) {
++              event.preventDefault();
++              event.stopPropagation();
++              step(event.shiftKey ? result.previous : result.next);
++            }
++          }}
++        >
++          <InputGroupInput
++            ref={searchInput}
++            autoFocus
++            type="search"
++            size="sm"
++            aria-label={findLabel}
++            placeholder={findLabel}
++            maxLength={200}
++            spellCheck={false}
++            autoComplete="off"
++            value={search.query}
++            onChange={(event) => setSearch({ query: event.target.value, index: 0 })}
++          />
++          <InputGroupAddon align="inline-end" inset="pill">
++            <span
++              aria-live="polite"
++              className={
++                result.count
++                  ? "px-1 text-xs whitespace-nowrap text-muted-foreground tabular-nums"
++                  : "px-1 text-xs whitespace-nowrap text-destructive tabular-nums"
++              }
++            >
++              {result.label}
++            </span>
++            <OutputAction
++              label={gt`Previous match`}
++              icon={ChevronUpIcon}
++              disabled={!result.count}
++              onClick={() => step(result.previous)}
++            />
++            <OutputAction
++              label={gt`Next match`}
++              icon={ChevronDownIcon}
++              disabled={!result.count}
++              onClick={() => step(result.next)}
++            />
++            <OutputAction label={gt`Close find`} icon={XIcon} onClick={closeSearch} />
++          </InputGroupAddon>
++        </InputGroup>
++      )}
++      {text || search ? (
 +        <div className="flex items-start gap-1.5">
-+          <div
-+            ref={scrollRef}
-+            onScroll={(event) => {
-+              const element = event.currentTarget;
-+              followRef.current =
-+                element.scrollHeight - element.scrollTop - element.clientHeight <= FOLLOW_SLACK_PX;
-+            }}
-+            className="scrollbar-thin max-h-56 min-w-0 flex-1 overflow-y-auto text-muted-foreground"
-+          >
-+            {truncated ? (
-+              <div className="italic">
-+                <T>Earlier output not shown</T>
-+              </div>
-+            ) : null}
-+            {spans.map((span, index) =>
-+              span.style === null ? (
-+                span.text
-+              ) : (
-+                // Spans never reorder and are rebuilt on each update.
-+                // oxlint-disable-next-line react/no-array-index-key
-+                <span key={index} style={span.style}>
-+                  {span.text}
-+                </span>
-+              ),
++          <OutputText parts={result.parts} search={search} large={large} truncated={truncated} />
++          <div className="-my-0.5 flex flex-wrap justify-end opacity-60 group-focus-within/command:opacity-100 group-hover/command:opacity-100">
++            <OutputAction
++              buttonRef={searchButton}
++              label={findLabel}
++              icon={SearchIcon}
++              onClick={() => {
++                if (search) {
++                  searchInput.current?.focus();
++                  searchInput.current?.select();
++                } else {
++                  setSearch({ query: "", index: 0 });
++                }
++              }}
++            />
++            {!large && (text.length > 160 || text.includes("\n")) && (
++              <OutputAction
++                label={gt`Expand output`}
++                icon={Maximize2Icon}
++                onClick={() => setLarge(true)}
++              />
 +            )}
-+          </div>
-+          <div className="-my-0.5 flex opacity-60 group-focus-within/command:opacity-100 group-hover/command:opacity-100">
 +            {compact && copy}
 +            <MessageCopyButton text={text} label={gt`Copy output`} size="icon-xs" variant="ghost" />
 +          </div>
-         </div>
--      );
--    }
--    return data.running ? null : (
--      <div className="text-muted-foreground italic">
--        <T>No output.</T>
--      </div>
--    );
--  }
--  // Parse after all hooks to preserve the text/theme compiler cache.
--  const spans = terminalOutputSpans(text, TERMINAL_PALETTES[resolvedTheme]);
--  return (
--    <div
--      ref={scrollRef}
--      onScroll={(event) => {
--        const element = event.currentTarget;
--        followRef.current =
--          element.scrollHeight - element.scrollTop - element.clientHeight <= FOLLOW_SLACK_PX;
--      }}
--      className="max-h-80 overflow-auto text-muted-foreground"
--    >
--      {data?.output.truncated ? (
--        <div className="italic">
--          <T>Earlier output not shown</T>
--        </div>
++        </div>
 +      ) : fallback ? (
 +        <div className="text-muted-foreground">{fallback}</div>
-       ) : null}
--      {spans.map((span, index) =>
--        span.style === null ? (
--          span.text
--        ) : (
--          // Spans never reorder and are rebuilt on each update.
--          // oxlint-disable-next-line react/no-array-index-key
--          <span key={index} style={span.style}>
--            {span.text}
--          </span>
--        ),
--      )}
-     </div>
-   );
- }
++      ) : null}
++    </div>
++  );
++  return large ? (
++    <Dialog
++      open
++      onOpenChange={(open, details) => {
++        if (search && details.reason === "escape-key") {
++          details.cancel();
++          closeSearch();
++          return;
++        }
++        setLarge(open);
++      }}
++    >
++      <DialogPopup
++        className="max-w-6xl overflow-y-auto"
++        {...(search ? { initialFocus: searchInput } : {})}
++      >
++        <div className="min-w-0 p-5">
++          <DialogTitle>
++            <T>Command output</T>
++          </DialogTitle>
++          {body}
++        </div>
++      </DialogPopup>
++    </Dialog>
++  ) : (
++    body
++  );
++}
 --- a/apps/web/src/components/chat/TimelineWorkEntryRow.tsx
 +++ b/apps/web/src/components/chat/TimelineWorkEntryRow.tsx
-@@ -411,14 +411,15 @@
+@@ -29,7 +29,7 @@
+ } from "@t3tools/client-runtime/work-log/item-detail";
+ import { claudeSkillInvocation } from "@t3tools/shared/toolActivity";
+ import { msg, T, useGT, useMessages, Var, select, part } from "gt-react";
+-import { memo, use, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
++import { memo, use, useLayoutEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent } from "react";
+ import {
+   workEntryDisplayIndicatesToolFailure,
+   workEntrySignalsSevereFailure,
+@@ -42,8 +42,10 @@
+ import { McpSignInAction } from "./McpSignInAction";
+ import * as DateTime from "effect/DateTime";
+ import {
++  CheckIcon,
+   ChevronRightIcon,
+   CircleAlertIcon,
++  CircleStopIcon,
+   ExternalLinkIcon,
+   XIcon,
+   RotateCcwIcon,
+@@ -51,6 +53,7 @@
+ import { Button, InlineButton } from "../ui/button";
+ import { useAssetUrls } from "../../assets/assetUrls";
+ import { observeResize } from "../../lib/observeResize";
++import { getDocumentActivity, subscribeDocumentActivity } from "../../lib/documentActivity";
+ import { useThreadShell } from "../../state/entities";
+ import { useAtomValue } from "@effect/atom-react";
+ import { AsyncResult, Atom } from "effect/reactivity";
+@@ -60,7 +63,7 @@
+ import { useEnvironmentQuerySelector } from "../../state/query";
+ import { formatDiffCount } from "@t3tools/client-runtime/diff-count";
+ import { observeVisibleAnimation } from "../../lib/visibleAnimation";
+-import { activityCommandLabel, activityDuration, activityThought } from "./turnActivity";
++import { activityCommandLabel, activityDuration, activityThought, retryCountdown, retryPresentation } from "./turnActivity";
+ import { workEntryDisplayLabel, workEntryReadOutput } from "./MessagesTimeline.logic";
+ import { cn } from "~/lib/utils";
+ import type { MessageResolver } from "~/i18n/messages";
+@@ -358,6 +361,23 @@
+   );
+ }
+
++const subscribeNever = () => () => undefined;
++
++function RetryCountdown({ deadline }: { deadline: number }) {
++  const { activeThreadEnvironmentId } = use(TimelineRowCtx);
++  const gt = useGT();
++  const { visible } = useSyncExternalStore(subscribeDocumentActivity, getDocumentActivity);
++  const clock = retryCountdown(activeThreadEnvironmentId, deadline);
++  const seconds = useSyncExternalStore(
++    visible ? clock.subscribe : subscribeNever,
++    clock.getSnapshot,
++    clock.getSnapshot,
++  );
++  return seconds > 0 ? (
++    <span className="max-w-1/4 truncate text-xs text-warning tabular-nums">{gt`${{ seconds }}s`}</span>
++  ) : null;
++}
++
+ function WorkEntryLogRow(props: WorkEntryRowProps) {
+   const { workEntry, workspaceRoot, displayLabel, groupAnchorKey } = props;
+   const ctx = use(TimelineRowCtx);
+@@ -397,28 +417,33 @@
+     ? getQuestionTextPreview(workEntry.questionAnswer)
+     : "";
+   const payloadItem = workEntry.projectedItem?.item;
+-  const recovered = payloadItem?.type === "error" && payloadItem.retry && payloadItem.status === "completed";
+-  const previewText = recovered
+-    ? "✓ " + workEntry.label
++  const retry = payloadItem?.type === "error"
++    ? retryPresentation(payloadItem, workEntry.toolLifecycleStatus === "inProgress", m)
++    : null;
++  const previewText = retry
++    ? [retry.label, retry.reason].filter(Boolean).join(" · ")
+     : isReasoning && expanded
+       ? displayLabel ?? (activityThought(workEntry) || gt`Thought`)
+       : questionHeading ||
+         (displayLabel ??
+-          (workEntry.command?.trim() && !expanded
+-            ? activityCommandLabel(workEntry.command)
++          (payloadItem?.type === "command_execution" && payloadItem.input.trim() && toolGroupAction(workEntry) !== "read"
++            ? activityCommandLabel(payloadItem.input)
++            : workEntry.command?.trim() && !expanded
++              ? activityCommandLabel(workEntry.command)
+             : workEntryDisplayLabel(workEntry, workspaceRoot, m)));
+   const item = workEntry.projectedItem?.item;
    const labelOnly = item !== undefined && inspectorRepeatsLabel(item, previewText);
    const labelRef = useRef<HTMLSpanElement>(null);
    const [labelCutOff, setLabelCutOff] = useState(false);
@@ -806,7 +1140,89 @@
    const wrapLabel = expanded && labelOnly;
    const pendingApproval =
      item?.type === "approval_request" ? ctx.pendingApprovals.get(item.requestId) : undefined;
-@@ -843,6 +844,7 @@
+@@ -458,7 +483,7 @@
+           <span
+             className={cn("text-sm font-medium", warning ? "text-warning" : "text-destructive")}
+           >
+-            {label}
++            {label}{warning && retry ? " · " + retry.progress : null}
+           </span>
+         }
+         trailing={
+@@ -505,7 +530,7 @@
+   const iconConfig = workToneIcon(workEntry.tone);
+   const running = workEntry.toolLifecycleStatus === "inProgress" && (isReasoning || workEntry.tone === "tool");
+   const elapsed = running ? props.timer : activityDuration(workEntry);
+-  const showWarningIndicator = workEntry.sourceActivityKind === "runtime.warning";
++  const showWarningIndicator = !retry && workEntry.sourceActivityKind === "runtime.warning";
+   const showFailedIndicator =
+     !showWarningIndicator && workEntryDisplayIndicatesToolFailure(workEntry);
+   const showDestructiveRowStyle =
+@@ -619,9 +644,9 @@
+         ? "text-secondary-label"
+         : "text-foreground/80";
+   const threadLabel = isReasoning ? null : threadReadLabel(previewText, workEntry, threadTarget, m);
+-  const accessiblePreview = [threadLabel?.text ?? previewText, answerPreview]
+-    .filter(Boolean)
+-    .join(": ");
++  const accessiblePreview = retry
++    ? [previewText, retry.progress].join(" · ")
++    : [threadLabel?.text ?? previewText, answerPreview].filter(Boolean).join(": ");
+   const accessibleDisplayText = showFailedIndicator
+     ? gt`${{ label: accessiblePreview }}, tool call failed`
+     : accessiblePreview;
+@@ -648,7 +673,11 @@
+       onClick={canExpandProjectedItem ? toggleExpanded : undefined}
+       toggle={rowToggleProps}
+       wrapLabel={wrapLabel}
+-      icon={
++      icon={retry ? (
++        retry.running ? <RotateCcwIcon aria-hidden className="size-4 text-warning" />
++          : item?.status === "completed" ? <CheckIcon aria-hidden className="size-4 text-diff-addition" />
++          : <CircleStopIcon aria-hidden className="size-4 text-icon-muted" />
++      ) : (
+         <span
+           className={iconWrapperClass}
+           role={showFailedIndicator ? "img" : undefined}
+@@ -661,7 +690,7 @@
+             muted={!running}
+           />
+         </span>
+-      }
++      )}
+       label={
+         <div className="min-w-0 flex-1 overflow-hidden">
+           <p ref={running ? observeVisibleAnimation : undefined} className="flex min-w-0 w-full items-baseline gap-1.5 text-sm leading-relaxed">
+@@ -751,8 +780,16 @@
+               {elapsed}
+             </span>
+           )}
+-          {/* Notices skip the timestamp so hovering never moves Sign in. */}
+-          {!props.activityPreview && item?.type !== "system_notice" ? (
++          {retry ? (
++            <>
++              <span className="max-w-[30%] truncate text-xs text-muted-foreground tabular-nums">
++                {retry.progress}
++              </span>
++              {retry.deadline !== null ? <RetryCountdown deadline={retry.deadline} /> : null}
++            </>
++          ) : null}
++          {/* Keep live retry counts and Sign in in place on hover. */}
++          {!retry?.running && !props.activityPreview && item?.type !== "system_notice" ? (
+             <TimelineRowTimestamp
+               createdAt={workEntry.createdAt}
+               timestampFormat={timestampFormat}
+@@ -788,6 +825,9 @@
+               <T>Open subagent</T>
+             </InlineButton>
+           ) : null}
++          {!expanded && item?.type === "command_execution" && !!item.exitCode && (
++            <span className="shrink-0 font-mono text-xs text-destructive">exit {item.exitCode}</span>
++          )}
+           {showFailedIndicator &&
+           !showDestructiveRowStyle &&
+           !toolIconAcceptsTint(entryToolIcon) ? (
+@@ -843,6 +883,7 @@
          <WorkLogDetails kind={item?.type === "file_change" ? "compact-panel" : "panel"}>
            {workEntry.projectedItem && plainOutput === undefined ? (
              <V2ItemInspector
@@ -926,3 +1342,181 @@
      for (const image of images) {
        if (!image.previewUrl)
          image.previewUrl =
+--- a/apps/web/src/components/chat/TimelineWorkGroupRows.tsx
++++ b/apps/web/src/components/chat/TimelineWorkGroupRows.tsx
+@@ -137,6 +137,7 @@
+           workEntry={workEntry}
+           workspaceRoot={workspaceRoot}
+           displayLabel={displayLabel}
++          timer={workEntry.toolLifecycleStatus === "inProgress" && workEntry.itemType === "command_execution" ? <ActivityTimer createdAt={activityStartedAt(workEntry)} /> : null}
+           groupAnchorKey={anchorKey}
+         />
+       ))}
+@@ -577,7 +578,9 @@
+       filter={filter}
+       toggleBranch={toggleBranch}
+     >
+-      <SimpleWorkEntryRow workEntry={item} workspaceRoot={workspaceRoot} />
++      <SimpleWorkEntryRow workEntry={item} workspaceRoot={workspaceRoot}
++        timer={item.toolLifecycleStatus === "inProgress" && item.itemType === "command_execution" ? <ActivityTimer createdAt={activityStartedAt(item)} /> : null}
++      />
+     </ActivityBranchRow>
+   );
+
+--- a/apps/server/src/progressExchange.test.ts
++++ b/apps/server/src/progressExchange.test.ts
+@@ -231,6 +231,22 @@
+   expect(exchange("home", "b", mobile, 86400010, "9").incoming).toEqual([]);
+ });
+
++it("reuses received slots only after the peer explicitly acknowledges a transfer", () => {
++  const exchange = makeProgressExchange();
++  const send = (id: string) => exchange("home", "a", { ...desktop, action: draft(id) }, 1, id);
++  for (let i = 0; i < 8; i++) expect(send(String(i)).accepted).toBe(true);
++  const ack = { ...mobile, action: { ...read, receivedId: "2" } };
++  expect(exchange("home", "b", mobile, 2, "r").incoming).toHaveLength(8);
++  exchange("home", "a", ack, 3, "r");
++  exchange("home", "b", { ...ack, device: "desktop" }, 4, "r");
++  expect(send("8")).toMatchObject({ accepted: false, full: true });
++  expect(exchange("home", "b", ack, 5, "r").incoming[2]?.received).toBe(true);
++  expect(send("8").accepted).toBe(true);
++  expect(exchange("home", "b", mobile, 6, "r").incoming.map((row) => row.id))
++    .toEqual(["0", "1", "3", "4", "5", "6", "7", "8"]);
++  expect(send("9").full).toBe(true);
++});
++
+ it.effect("expires the last copy without waiting for a reconnect", () =>
+   Effect.gen(function* () {
+     const exchange = yield* makeLiveProgressExchange;
+--- /dev/null
++++ b/apps/web/src/components/chat/CommandOutputPanel.browser.test.tsx
+@@ -0,0 +1,50 @@
++import "~/index.css";
++import { expect, it } from "vite-plus/test";
++import { page, userEvent } from "vite-plus/test/browser";
++import { render } from "../../../test/render";
++import { CommandDetail } from "./CommandOutputPanel";
++
++it("finds output in a narrow detail and keeps the reader in place while the command streams", async () => {
++  const output = "first HIT\n" + "content\n".repeat(70) + "second hit";
++  const view = (text: string) => (
++    <div style={{ width: 288 }}>
++      <CommandDetail text={text} truncated />
++    </div>
++  );
++  await using screen = await render(view(output));
++  const panel = screen.container.firstElementChild!;
++  const log = panel.querySelector<HTMLElement>(".overflow-y-auto")!;
++  const find = screen.getByRole("button", { name: "Find in output" });
++  await find.click();
++  const input = screen.getByRole("searchbox", { name: "Find in output" });
++  await expect.element(input).toHaveFocus();
++  await input.fill("hit");
++  await expect.element(screen.getByText("1/2")).toBeVisible();
++  expect(panel.scrollWidth).toBeLessThanOrEqual(panel.clientWidth);
++  expect(log.scrollHeight).toBeGreaterThan(log.clientHeight);
++  expect(log.scrollTop).toBe(0);
++  await userEvent.keyboard("{Shift>}{Enter}{/Shift}");
++  await expect.element(screen.getByText("2/2")).toBeVisible();
++  expect(log.scrollTop).toBeGreaterThan(100);
++  log.scrollTop = 100;
++  await screen.rerender(view(output + "\nmore hits"));
++  await expect.element(screen.getByText("2/3")).toBeVisible();
++  expect(log.scrollTop).toBe(100);
++  await userEvent.keyboard("{Enter}");
++  await expect.element(screen.getByText("3/3")).toBeVisible();
++  await screen.getByRole("button", { name: "Next match" }).click();
++  expect(log.scrollTop).toBe(0);
++  await input.fill("earlier output");
++  await expect.element(screen.getByText("0/0")).toBeVisible();
++  await expect.element(screen.getByRole("button", { name: "Previous match" })).toBeDisabled();
++  await userEvent.keyboard("{Escape}");
++  await expect.element(input).not.toBeInTheDocument();
++  await expect.element(find).toHaveFocus();
++  await screen.getByRole("button", { name: "Expand output" }).click();
++  const dialog = page.getByRole("dialog");
++  await dialog.getByRole("button", { name: "Find in output" }).click();
++  await dialog.getByRole("searchbox").fill("hit");
++  await userEvent.keyboard("{Escape}");
++  await expect.element(dialog.getByRole("searchbox")).not.toBeInTheDocument();
++  await expect.element(dialog).toBeVisible();
++});
+--- a/apps/web/src/components/chat/MessagesTimeline.logic.ts
++++ b/apps/web/src/components/chat/MessagesTimeline.logic.ts
+@@ -10,6 +10,7 @@
+   updatesId,
+   visibleUpdates,
+   showActivityStatus,
++  providerRetryItem,
+   isActivityTool,
+   type TurnActivity,
+ } from "./turnActivity";
+@@ -1994,6 +1995,7 @@
+       const entry = timelineEntries[index]!;
+       if (
+         entry.kind !== "work" ||
++        providerRetryItem(entry.entry) ||
+         entry.entry.tone === "error" ||
+         entry.entry.sourceActivityKind === "runtime.error" ||
+         entry.entry.itemType === "system_notice" ||
+@@ -2331,7 +2333,9 @@
+     }
+
+     if (timelineEntry.kind === "work") {
++      const retry = providerRetryItem(timelineEntry.entry);
+       if (
++        retry ||
+         (input.toolCallVisibility === "showAll" && staysOutsideActivity(timelineEntry.entry)) ||
+         isPendingApproval(timelineEntry.entry) ||
+         (!activityEntryIds.has(timelineEntry.id) &&
+@@ -2346,11 +2350,16 @@
+         timelineEntry.entry.itemType === "todo_list" ||
+         timelineEntry.entry.questionAnswer !== undefined
+       ) {
++        const liveRetry = retry?.status === "running" && !retry.completedAt &&
++          input.latestRun?.turnEnded !== true && workEntryIsInActiveRun(timelineEntry.entry);
++        if (liveRetry) hasActivityRow = true;
+         nextRows.push({
+           kind: "work",
+           id: timelineEntry.id,
+           createdAt: timelineEntry.createdAt,
+-          groupedEntries: [timelineEntry.entry],
++          groupedEntries: [retry?.status === "running" && !liveRetry
++            ? { ...timelineEntry.entry, toolLifecycleStatus: "stopped" }
++            : timelineEntry.entry],
+           isExpandedToolGroup: false,
+         });
+         continue;
+@@ -2362,6 +2371,7 @@
+         if (
+           !nextEntry ||
+           nextEntry.kind !== "work" ||
++          providerRetryItem(nextEntry.entry) ||
+           (input.toolCallVisibility === "showAll" && staysOutsideActivity(nextEntry.entry)) ||
+           activityEntryIds.has(nextEntry.id) !== activityEntryIds.has(timelineEntry.id) ||
+           nextEntry.entry.sourceActivityKind === "context-compaction" ||
+--- a/apps/web/src/components/chat/turnActivity.test.ts
++++ b/apps/web/src/components/chat/turnActivity.test.ts
+@@ -151,6 +151,22 @@
+     expect(find.get(timelineEntries[2]!.id)).toBe(runId);
+     expect(find.has(timelineEntries[1]!.id)).toBe(false);
+   });
++  it("shows a single retry outside the fold, including before any tool starts", () => {
++    const retry = {
++      ...providerError, status: "running" as const, completedAt: null,
++      retry: { attempt: 2, maxAttempts: 4, retryDelayMs: 3_000 },
++    };
++    for (const items of [entries(retry), entries(tool("before"), retry)]) {
++      for (const options of [{}, expanded, { toolCallVisibility: "zen" as const }]) {
++        const rows = render(items, options);
++        expect(rows.filter((row) => row.kind === "work" && row.groupedEntries[0]?.id === retry.id))
++          .toMatchObject([{ groupedEntries: [{ toolLifecycleStatus: "inProgress" }] }]);
++        expect(rows.some((row) => row.kind === "thinking" || row.kind === "work-live")).toBe(false);
++      }
++    }
++    const stale = render(entries(retry), { ...live, latestRun: { ...settled.latestRun, turnEnded: true } });
++    expect(stale.at(-1)).toMatchObject({ kind: "work", groupedEntries: [{ toolLifecycleStatus: "stopped" }] });
++  });
+   it("keeps failed tools expandable and filterable while the provider error stays visible", () => {
+     const timelineEntries = entries(tool("ok"), tool("bad", undefined, true), providerError);
+     const rows = render(timelineEntries, settled);

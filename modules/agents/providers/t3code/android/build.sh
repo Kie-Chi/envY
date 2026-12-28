@@ -187,6 +187,8 @@ if "$diagnostics"; then
 fi
 T3_MOBILE_TEST_PLATFORM=android pnpm exec vp test run --project react \
   src/TurnChanges.test.tsx src/features/threads/PiSheet.test.tsx \
+  src/features/threads/ThreadScreenHost.test.tsx src/features/threads/thread-switcher-input.test.tsx \
+  src/features/threads/RecentChatRefresh.test.tsx src/features/threads/ConversationNavigator.test.tsx \
   src/features/files/ThreadFilesRouteScreen.test.tsx src/lib/filePreview.test.ts src/features/threads/ThreadMarkdownImage.test.tsx
 pnpm exec vp test run --project unit src/dependency-graph.test.ts app.config.test.ts src/features/updates/ src/features/agent-awareness/remoteRegistration.test.ts \
   src/lib/threadActivity.test.ts src/lib/layout.test.ts src/features/threads/thread-feed-scroll-position.test.ts \
@@ -194,9 +196,13 @@ pnpm exec vp test run --project unit src/dependency-graph.test.ts app.config.tes
   src/lib/markdownDocument.test.ts src/lib/mobileThemeRuntime.test.ts src/lib/storage.test.ts \
   src/features/threads/pending-thread-feed.test.ts src/features/threads/piMobile.test.ts src/features/threads/goalTaskSnapshots.test.ts \
   src/features/threads/use-composer-command-menu.test.ts \
+  src/features/threads/thread-visit-history.test.ts src/features/threads/legendListAtEnd.test.ts \
+  src/features/threads/conversation-navigation.test.ts \
+  src/features/threads/thread-command-output.test.tsx src/features/threads/threadOutboxSummary.test.ts src/features/threads/threadListV2.test.ts \
+  src/features/threads/recent-chat-policy.test.ts src/features/threads/recent-removal.test.ts \
   src/lib/composerImages.test.ts src/state/use-composer-drafts.test.ts src/state/threadOutboxDelivery.test.ts
 pnpm exec vp test run --project unit src/reactCompilerCoverage.test.ts \
-  -t 'ProgressPanel|ProgressClock|ProgressUI|ReviewSheet|ThreadFilesRouteScreen|HomeScreen|ApkUpdateDialog|SettingsAboutRouteScreen|PiSheet|PiQueue|ThreadComposer|ThreadDetailScreen|ThreadFeed|ThreadMarkdownImage|EnrichedMarkdownText|AppearancePreferencesProvider|TextAppearanceSection|thread-work-log|GoalTasksSheet|PiContext|use-composer-command-menu'
+  -t 'ProgressPanel|ProgressClock|ProgressUI|ReviewSheet|ThreadFilesRouteScreen|HomeScreen|ApkUpdateDialog|SettingsAboutRouteScreen|PiSheet|PiQueue|SettingsDragHandle|ComposerSurface|ChatOverview|ConversationNavigator|ThreadOutboxSection|ThreadNavigationSidebar|ThreadHeader|ThreadRouteScreen|floating-working-control|ControlPill|thread-command-output|ThreadComposer|ThreadDetailScreen|ThreadFeed|ThreadMarkdownImage|EnrichedMarkdownText|AppearancePreferencesProvider|TextAppearanceSection|thread-work-log|GoalTasksSheet|PiContext|use-composer-command-menu'
 export NODE_ENV=production
 if "$publish"; then
   python3 -I "$productionHelper" export "$reference" "$work" "$version"

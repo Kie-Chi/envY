@@ -7,6 +7,7 @@ let
     ../../../../files/agents/patches/t3code-progress-shared.patch
     ../../../../files/agents/patches/t3code-draft-attachments-shared.patch
     ../../../../files/agents/patches/t3code-interactions-shared.patch
+    ../../../../files/agents/patches/t3code-workbench-shared.patch
   ];
 in
 {
@@ -21,6 +22,7 @@ in
     ../../../../files/agents/patches/t3code-progress-desktop.patch
     ../../../../files/agents/patches/t3code-draft-attachments-desktop.patch
     ../../../../files/agents/patches/t3code-interactions-desktop.patch
+    ../../../../files/agents/patches/t3code-workbench-desktop.patch
   ];
   android = shared ++ [
     ../../../../files/agents/patches/t3code-mobile-goal.patch
@@ -36,5 +38,6 @@ in
     ../../../../files/agents/patches/t3code-progress-mobile.patch
     ../../../../files/agents/patches/t3code-draft-attachments-mobile.patch
     ../../../../files/agents/patches/t3code-interactions-mobile.patch
+    ../../../../files/agents/patches/t3code-workbench-mobile.patch
   ];
 }

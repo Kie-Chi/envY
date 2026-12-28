@@ -1,0 +1,3553 @@
+--- a/apps/server/src/auth/RpcAuthorization.test.ts
++++ b/apps/server/src/auth/RpcAuthorization.test.ts
+@@ -169,6 +169,28 @@
+   }),
+ );
+
++it.effect("requires all three project dashboard scopes to read or edit", () =>
++  Effect.gen(function* () {
++    const tags = [WS_METHODS.subscribeDashboard, WS_METHODS.changeDashboard] as const;
++    const group = WsRpcGroup.omit(...[...WsRpcGroup.requests.keys()].filter(
++      (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, typeof tags[number]> => !tags.some((t) => t === tag),
++    ));
++    const required = [AuthOrchestrationReadScope, AuthSettingsWriteScope, AuthFilesystemReadScope];
++    for (const missing of required) {
++      const client = yield* RpcTest.makeClient(group).pipe(Effect.provide(Layer.mergeAll(
++        group.toLayerHandler(WS_METHODS.subscribeDashboard, () => Stream.die("unexpected read")),
++        group.toLayerHandler(WS_METHODS.changeDashboard, () => Effect.die("unexpected write")),
++        RpcAuthorization.layer(required.filter((scope) => scope !== missing)),
++      )));
++      const projectId = ProjectId.make("test");
++      const denied = yield* client[WS_METHODS.changeDashboard]({projectId,action:{_tag:"refresh"}}).pipe(Effect.flip);
++      expect(denied._tag).toBe("EnvironmentAuthorizationError");
++      const blocked = yield* client[WS_METHODS.subscribeDashboard]({projectId}).pipe(Stream.runDrain, Effect.flip);
++      expect(blocked._tag).toBe("EnvironmentAuthorizationError");
++    }
++  }),
++);
++
+ describe("RPC scope middleware", () => {
+   const tested = [WS_METHODS.serverProbe, WS_METHODS.serverRetryResourceTelemetry] as const;
+   const group = WsRpcGroup.omit(
+--- a/apps/server/src/auth/RpcAuthorization.ts
++++ b/apps/server/src/auth/RpcAuthorization.ts
+@@ -97,6 +97,8 @@
+   [WS_METHODS.serverRemoveKeybinding]: AuthSettingsWriteScope,
+   [WS_METHODS.serverGetStorageCleanupReport]: AuthOrchestrationReadScope,
+   [WS_METHODS.serverGetDatabaseStorage]: AuthOrchestrationReadScope,
++  [WS_METHODS.subscribeDashboard]: AuthSettingsWriteScope,
++  [WS_METHODS.changeDashboard]: AuthSettingsWriteScope,
+   [WS_METHODS.progressExchange]: AuthSettingsWriteScope,
+   [WS_METHODS.subscribeDraft]: AuthSettingsWriteScope,
+   [WS_METHODS.writeDraft]: AuthSettingsWriteScope,
+--- a/apps/server/src/environment/ServerEnvironment.ts
++++ b/apps/server/src/environment/ServerEnvironment.ts
+@@ -311,6 +311,7 @@
+       mcpHostedApproval: true,
+       shellThreadFamilies: true,
+       shellOlderSettled: true,
++      projectDashboard: true,
+       progressExchange: true,
+       sharedDrafts: true,
+       draftAttachments: true,
+--- a/apps/server/src/mcp/McpHttpServer.ts
++++ b/apps/server/src/mcp/McpHttpServer.ts
+@@ -60,7 +60,7 @@
+ import * as McpToolExposure from "./McpToolExposure.ts";
+ import * as ToolFailures from "./ToolFailures.ts";
+ import * as McpWebhookTransport from "./McpWebhookTransport.ts";
+-import { HTML_RENDER_TOOL_NAME } from "@t3tools/shared/htmlRender";
++import { isPageTool } from "@t3tools/shared/htmlRender";
+ import {
+   compactT3McpToolOutput,
+   MAX_TOOL_OUTPUT_IMAGE_BASE64_LENGTH,
+@@ -1326,7 +1326,7 @@
+     addTool: Effect.fn("McpServer.addTool", { attributes: routineSpan })(function (options) {
+       const toolName = options.tool.name;
+       // html_render tracks its own path/hash recovery with publish cleanup in HtmlRender.
+-      if (toolName === HTML_RENDER_TOOL_NAME) {
++      if (isPageTool(toolName)) {
+         return server.addTool(options);
+       }
+       return server.addTool({
+--- a/apps/server/src/mcp/toolkits/core.test.ts
++++ b/apps/server/src/mcp/toolkits/core.test.ts
+@@ -370,6 +370,15 @@
+     expect(
+       htmlRenderFromToolItem({ toolName: "mcp__t3-code__html_render", output: result.content }),
+     ).toEqual(reference);
++    const card = yield* server.callTool({
++      name: "dashboard_preview",
++      arguments: { html: "<p>Dashboard</p>", title: "Build", height: 200 },
++    }).pipe(
++      Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
++      Effect.provideService(McpSchema.McpServerClient, client),
++    );
++    expect(htmlRenderFromToolItem({toolName:"t3-code.dashboard_preview", output:card.structuredContent}))
++      .toMatchObject({title:"Build",height:200});
+     // Only a full-access thread may have the server read a file for it.
+     const byPath = (name: string, caller: McpInvocationContext.McpInvocationScope) =>
+       server
+@@ -377,7 +386,7 @@
+           name,
+           arguments: {
+             path: "/t3-missing-dir/revenue.html",
+-            ...(name === "html_render" ? { title: "Revenue", height: 240 } : {}),
++            ...(name !== "html_preview" ? { title: "Revenue", height: 240 } : {}),
+           },
+         })
+         .pipe(
+@@ -387,7 +396,7 @@
+           Effect.map((result) => (result.isError ? JSON.stringify(result.content) : undefined)),
+         );
+     const fullAccess = { ...scope, thread: { ...scope.thread!, threadId: fullAccessThreadId } };
+-    for (const name of ["html_preview", "html_render"]) {
++    for (const name of ["html_preview", "html_render", "dashboard_preview"]) {
+       expect(yield* byPath(name, scope), name).toContain("only full-access threads");
+       expect(yield* byPath(name, fullAccess), name).toContain("not a readable HTML document");
+     }
+--- a/apps/server/src/mcp/toolkits/html/handlers.ts
++++ b/apps/server/src/mcp/toolkits/html/handlers.ts
+@@ -47,6 +47,37 @@
+   return { path: input.path } satisfies HtmlRender.HtmlRenderSource;
+ });
+
++const render = (name: "html_render" | "dashboard_preview") =>
++  McpToolAccess.actsAsCaller(
++    (input: {
++      readonly path?: string | undefined;
++      readonly html?: string | undefined;
++      readonly title: string;
++      readonly height: number;
++    }) =>
++      Effect.gen(function* () {
++        const scope = yield* McpInvocationContext.McpInvocationContext;
++        const { thread } = yield* McpInvocationContext.requireThreadScope(scope, name);
++        const htmlRender = yield* HtmlRender.HtmlRender;
++        const source = yield* pageSource(input);
++        const reference = yield* htmlRender
++          .publish({
++            ...source,
++            threadId: thread.threadId,
++            title: input.title,
++            height: input.height,
++          })
++          .pipe(Effect.mapError(toFailure));
++        return {
++          htmlRender: reference,
++          message:
++            name === "dashboard_preview"
++              ? "Preview ready. Only the user can pin this card to the project."
++              : "Shown to the reader above your reply. Don't mention or describe the page; reply with only what it doesn't already say.",
++        };
++      }),
++  );
++
+ const handlers = {
+   // Local-file access limits this host browser to T3-launched agents.
+   html_preview: McpToolAccess.readsAsCaller((input) =>
+@@ -73,22 +104,8 @@
+       };
+     }),
+   ),
+-  html_render: McpToolAccess.actsAsCaller((input) =>
+-    Effect.gen(function* () {
+-      const scope = yield* McpInvocationContext.McpInvocationContext;
+-      const { thread } = yield* McpInvocationContext.requireThreadScope(scope, "html_render");
+-      const htmlRender = yield* HtmlRender.HtmlRender;
+-      const source = yield* pageSource(input);
+-      const reference = yield* htmlRender
+-        .publish({ ...source, threadId: thread.threadId, title: input.title, height: input.height })
+-        .pipe(Effect.mapError(toFailure));
+-      return {
+-        htmlRender: reference,
+-        message:
+-          "Shown to the reader above your reply. Don't mention or describe the page; reply with only what it doesn't already say.",
+-      };
+-    }),
+-  ),
++  html_render: render("html_render"),
++  dashboard_preview: render("dashboard_preview"),
+ } satisfies McpToolAccess.Handlers<typeof HtmlToolkit.tools>;
+
+ export const layerPreview = McpToolAccess.toLayer(HtmlPreviewToolkit, {
+@@ -97,4 +114,5 @@
+
+ export const layerRender = McpToolAccess.toLayer(HtmlRenderToolkit, {
+   html_render: handlers.html_render,
++  dashboard_preview: handlers.dashboard_preview,
+ });
+--- a/apps/server/src/mcp/toolkits/html/tools.ts
++++ b/apps/server/src/mcp/toolkits/html/tools.ts
+@@ -8,6 +8,7 @@
+   HTML_RENDER_MIN_HEIGHT,
+   HTML_RENDER_THEME_GUIDE,
+   HTML_RENDER_TOOL_NAME,
++  DASHBOARD_PREVIEW_TOOL_NAME,
+ } from "@t3tools/shared/htmlRender";
+ import * as Schema from "effect/Schema";
+ import { McpSchema, Tool, Toolkit } from "effect/ai";
+@@ -76,45 +77,57 @@
+   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
+ // This affects only the caller's thread, not its workspace, so read-only sandboxes and plan mode may use it.
+-const HtmlRenderTool = Tool.make(HTML_RENDER_TOOL_NAME, {
+-  description: `Show a finished HTML page (chart, diagram, mockup) inline in this thread, above your final reply. Do not announce or restate the page. Frame fits height to ${HTML_RENDER_MAX_FIT_HEIGHT}px. On mobile, content past the given height scrolls. ${HTML_RENDER_LAYOUT_GUIDE} ${HTML_RENDER_THEME_GUIDE}`,
+-  parameters: Schema.Struct({
+-    path: Schema.optional(HtmlPath),
+-    html: Schema.optional(Html),
+-    title: Schema.String.check(
+-      Schema.isMinLength(1),
+-      Schema.isMaxLength(HTML_RENDER_MAX_TITLE_LENGTH),
+-    ),
+-    height: Schema.Int.annotate({
+-      description: `Frame height in CSS pixels, ${HTML_RENDER_MIN_HEIGHT} to ${HTML_RENDER_MAX_HEIGHT}. Use the contentHeight from html_preview.`,
++const makePageTool = <T extends typeof HTML_RENDER_TOOL_NAME | typeof DASHBOARD_PREVIEW_TOOL_NAME>(
++  name: T,
++) =>
++  Tool.make(name, {
++    description:
++      name === DASHBOARD_PREVIEW_TOOL_NAME
++        ? `Propose a self-contained HTML card in this project's chat. The user pins the preview to their Dashboard. Never claim it is pinned automatically. Use html_preview to check narrow layouts. For a refreshable card, have the user add a project file instead (.md, image or .json with _tag metric/status and value:string, line/bars and values:number[], or table and columns:string[], rows:string[][]). ${HTML_RENDER_LAYOUT_GUIDE} ${HTML_RENDER_THEME_GUIDE}`
++        : `Show a finished HTML page (chart, diagram, mockup) inline in this thread, above your final reply. Do not announce or restate the page. Frame fits height to ${HTML_RENDER_MAX_FIT_HEIGHT}px. On mobile, content past the given height scrolls. ${HTML_RENDER_LAYOUT_GUIDE} ${HTML_RENDER_THEME_GUIDE}`,
++    parameters: Schema.Struct({
++      path: Schema.optional(HtmlPath),
++      html: Schema.optional(Html),
++      title: Schema.String.check(
++        Schema.isMinLength(1),
++        Schema.isMaxLength(HTML_RENDER_MAX_TITLE_LENGTH),
++      ),
++      height: Schema.Int.annotate({
++        description: `Frame height in CSS pixels, ${HTML_RENDER_MIN_HEIGHT} to ${HTML_RENDER_MAX_HEIGHT}. Use the contentHeight from html_preview.`,
++      }),
+     }),
+-  }),
+-  success: Schema.Struct({
+-    htmlRender: Schema.Struct({
+-      attachmentId: Schema.String,
+-      title: Schema.String,
+-      height: Schema.Number,
+-      heights: Schema.optional(Schema.Array(Schema.Tuple([Schema.Int, Schema.Int]))),
++    success: Schema.Struct({
++      htmlRender: Schema.Struct({
++        attachmentId: Schema.String,
++        title: Schema.String,
++        height: Schema.Number,
++        heights: Schema.optional(Schema.Array(Schema.Tuple([Schema.Int, Schema.Int]))),
++      }),
++      message: Schema.String,
+     }),
+-    message: Schema.String,
+-  }),
+-  failure: OrchestratorMcpFailure,
+-  failureMode: "return",
+-  dependencies: [
+-    McpInvocationContext.McpInvocationContext,
+-    ThreadManagementService.ThreadManagementService,
+-    HtmlRender.HtmlRender,
+-  ],
+-})
+-  .annotate(Tool.Title, "Render HTML")
+-  .annotate(Tool.Readonly, true)
+-  .annotate(Tool.Destructive, false)
+-  .annotate(Tool.Idempotent, false)
+-  .annotate(Tool.OpenWorld, true)
+-  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
++    failure: OrchestratorMcpFailure,
++    failureMode: "return",
++    dependencies: [
++      McpInvocationContext.McpInvocationContext,
++      ThreadManagementService.ThreadManagementService,
++      HtmlRender.HtmlRender,
++    ],
++  })
++    .annotate(
++      Tool.Title,
++      name === DASHBOARD_PREVIEW_TOOL_NAME ? "Preview dashboard card" : "Render HTML",
++    )
++    .annotate(Tool.Readonly, true)
++    .annotate(Tool.Destructive, false)
++    .annotate(Tool.Idempotent, false)
++    .annotate(Tool.OpenWorld, true)
++    .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
++
++const HtmlRenderTool = makePageTool(HTML_RENDER_TOOL_NAME);
++const DashboardPreviewTool = makePageTool(DASHBOARD_PREVIEW_TOOL_NAME);
+
+ export const HtmlPreviewToolkit = Toolkit.make(HtmlPreviewTool);
+
+-export const HtmlRenderToolkit = Toolkit.make(HtmlRenderTool);
++export const HtmlRenderToolkit = Toolkit.make(HtmlRenderTool, DashboardPreviewTool);
+
+-export const HtmlToolkit = Toolkit.make(HtmlPreviewTool, HtmlRenderTool);
++export const HtmlToolkit = Toolkit.make(HtmlPreviewTool, HtmlRenderTool, DashboardPreviewTool);
+--- a/apps/server/src/observability/RpcInstrumentation.ts
++++ b/apps/server/src/observability/RpcInstrumentation.ts
+@@ -78,6 +78,8 @@
+   [WS_METHODS.peerLinksThreadItem]: "peerLinks",
+   [WS_METHODS.peerLinksPairClient]: "peerLinks",
+   [WS_METHODS.peerLinksPairLink]: "peerLinks",
++  [WS_METHODS.subscribeDashboard]: "server",
++  [WS_METHODS.changeDashboard]: "server",
+   [WS_METHODS.progressExchange]: "server",
+   [WS_METHODS.subscribeDraft]: "server",
+   [WS_METHODS.writeDraft]: "server",
+--- a/apps/server/src/persistence/Sqlite.ts
++++ b/apps/server/src/persistence/Sqlite.ts
+@@ -89,6 +89,11 @@
+       yield* sql.unsafe(`PRAGMA journal_size_limit = ${WAL_SIZE_LIMIT_BYTES};`);
+       yield* migrate;
+       // Keep existing text-only databases readable without changing upstream migration ids.
++      yield* sql`CREATE TABLE IF NOT EXISTS envy_project_dashboards (
++        environment_id TEXT NOT NULL, project_id TEXT NOT NULL,
++        version INTEGER NOT NULL, cards TEXT NOT NULL,
++        PRIMARY KEY (environment_id, project_id)
++      )`;
+       yield* sql`CREATE TABLE IF NOT EXISTS envy_shared_drafts (
+         environment_id TEXT NOT NULL, thread_id TEXT NOT NULL,
+         version INTEGER NOT NULL, text TEXT NOT NULL, edit_id TEXT NOT NULL,
+--- /dev/null
++++ b/apps/server/src/projectDashboard.test.ts
+@@ -0,0 +1,202 @@
++// @effect-diagnostics nodeBuiltinImport:off
++import * as NodeFS from "node:fs";
++import * as NodeOS from "node:os";
++import * as NodePath from "node:path";
++import { expect, it } from "@effect/vitest";
++import { ProjectId, ThreadId, type DashboardChange } from "@t3tools/contracts";
++import { Effect, Stream, Deferred, Fiber } from "effect";
++import * as SqlClient from "effect/sql/SqlClient";
++import * as Sqlite from "./persistence/Sqlite.ts";
++import { createAttachmentId } from "./attachmentStore.ts";
++import { makeProjectDashboards, fileContent, htmlCardPath } from "./projectDashboard.ts";
++
++const projectId = ProjectId.make("one");
++const second = ProjectId.make("two");
++const checks = { internal: () => Effect.succeed(false), published: () => Effect.succeed(false) };
++const setup = Effect.gen(function* () {
++  const sql = yield* SqlClient.SqlClient;
++  const temp = yield* Effect.acquireRelease(
++    Effect.sync(() => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-dashboard-"))),
++    (path) => Effect.sync(() => NodeFS.rmSync(path, { recursive: true, force: true })),
++  );
++  const root = NodePath.join(temp, "root");
++  NodeFS.mkdirSync(root);
++  for (const id of [projectId, second]) {
++    yield* sql`INSERT INTO projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at)
++      VALUES (${id}, 'Project', ${id === projectId ? root : temp}, '[]', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`;
++  }
++  const db = yield* makeProjectDashboards;
++  const read = () => db.read("dev", projectId).pipe(Effect.map((row) => row?.board));
++  const write = (action: DashboardChange["action"], id = "card") =>
++    db.change("dev", { projectId, action }, checks, id);
++  return { db, read, write, root, temp, sql };
++});
++
++it.effect("syncs two viewers and isolates environments, projects and stale edits", () =>
++  Effect.gen(function* () {
++    const { db, read, write, sql } = yield* setup;
++    const ready = yield* Deferred.make<void>();
++    const client = yield* db.subscribe("dev", projectId).pipe(
++      Stream.tap(() => Deferred.succeed(ready, undefined)),
++      Stream.take(2),
++      Stream.runCollect,
++      Effect.forkChild,
++    );
++    yield* Deferred.await(ready);
++    expect(
++      yield* write({ _tag: "add", title: "Notes", source: { _tag: "note", text: "# One" } }),
++    ).toBe("ok");
++    expect((yield* Fiber.join(client)).map((row) => row?.version)).toEqual([0, 1]);
++    expect((yield* db.read("other", projectId))?.board.cards).toEqual([]);
++    expect((yield* db.read("dev", second))?.board.cards).toEqual([]);
++    expect(
++      yield* write(
++        { _tag: "add", title: "Docs", source: { _tag: "link", url: "https://example.org" } },
++        "link",
++      ),
++    ).toBe("ok");
++    expect(yield* write({ _tag: "remove", id: "card", version: 1 })).toBe("conflict");
++    expect(yield* write({ _tag: "move", id: "link", to: 0, version: 2 })).toBe("ok");
++    expect(
++      yield* write({ _tag: "resize", id: "link", width: "half", height: "small", version: 3 }),
++    ).toBe("ok");
++    expect((yield* read())?.cards[0]).toMatchObject({ id: "link", width: "half", height: "small" });
++    expect(yield* write({ _tag: "remove", id: "link", version: 4 })).toBe("ok");
++    const restart = yield* makeProjectDashboards;
++    expect((yield* restart.read("dev", projectId))?.board).toEqual(yield* read());
++    yield* sql`UPDATE projection_projects SET deleted_at = '2026-03-03' WHERE project_id = ${projectId}`;
++    expect(yield* read()).toBeUndefined();
++    expect(yield* write({ _tag: "refresh" })).toBe("unavailable");
++  }).pipe(Effect.scoped, Effect.provide(Sqlite.layerMemory)),
++);
++
++it.effect("keeps last successful data on refresh failure and recovers in place", () =>
++  Effect.gen(function* () {
++    const { root, write, read } = yield* setup;
++    const file = NodePath.join(root, "values.json");
++    NodeFS.writeFileSync(file, '{"_tag":"line","values":[-1,0,4]}');
++    expect(
++      yield* write({ _tag: "add", title: "Series", source: { _tag: "file", path: "values.json" } }),
++    ).toBe("ok");
++    const card = (yield* read())?.cards[0];
++    expect(card?.content).toEqual({ _tag: "line", values: [-1, 0, 4] });
++    NodeFS.writeFileSync(file, '{"_tag":"table","columns":["a"],"rows":[["x","y"]]}');
++    expect(yield* write({ _tag: "refresh", id: "card" })).toBe("ok");
++    expect((yield* read())?.cards[0]).toEqual({ ...card, stale: true });
++    NodeFS.writeFileSync(file, '{"_tag":"status","value":"ok"}');
++    yield* write({ _tag: "refresh" });
++    expect((yield* read())?.cards[0]).toMatchObject({
++      stale: false,
++      content: { _tag: "status", value: "ok" },
++    });
++  }).pipe(Effect.scoped, Effect.provide(Sqlite.layerMemory)),
++);
++
++it.effect("syncs only changed file cards, including failures, and replaces a source in place", () =>
++  Effect.gen(function* () {
++    const { root, write, read } = yield* setup;
++    const path = NodePath.join(root, "state.json");
++    const source = { _tag: "file", path: "state.json" } as const;
++    NodeFS.writeFileSync(path, '{"_tag":"metric","value":"1"}');
++    yield* write({ _tag: "add", title: "Build", source });
++    yield* write({ _tag: "add", title: "Other", source: { _tag: "note", text: "Static" } }, "note");
++    const before = (yield* read())!;
++    expect(before.cards[0]).toMatchObject({ width: "half", height: "small" });
++    expect(yield* write({ _tag: "syncFiles" })).toBe("ok");
++    expect(yield* read()).toEqual(before);
++    NodeFS.writeFileSync(path, '{"_tag":"metric","value":"2"}');
++    yield* write({ _tag: "syncFiles" });
++    const after = (yield* read())!;
++    expect(after.version).toBe(3);
++    expect(after.cards[0]?.content).toMatchObject({ value: "2" });
++    expect(after.cards[1]).toEqual(before.cards[1]);
++    NodeFS.unlinkSync(path);
++    yield* write({ _tag: "syncFiles" });
++    yield* write({ _tag: "syncFiles" });
++    expect((yield* read())?.version).toBe(4);
++    expect((yield* read())?.cards[0]).toEqual({ ...after.cards[0], stale: true });
++    const edit = { _tag: "replace", id: "card", version: 4, title: "Next", source } as const;
++    expect(yield* write(edit)).toBe("invalid");
++    expect(yield* write({ ...edit, source: { _tag: "file", path: "../state.json" } })).toBe(
++      "invalid",
++    );
++    expect(yield* write({ ...edit, source: { _tag: "note", text: "New" } })).toBe("ok");
++    expect((yield* read())?.cards[0]).toMatchObject({
++      id: "card",
++      title: "Next",
++      width: "half",
++      height: "small",
++      stale: false,
++      content: { _tag: "markdown", text: "New" },
++    });
++    expect(yield* write(edit)).toBe("conflict");
++  }).pipe(Effect.scoped, Effect.provide(Sqlite.layerMemory)),
++);
++
++it.effect("only accepts bounded project content and approved source types", () =>
++  Effect.gen(function* () {
++    const { root, temp, write, read } = yield* setup;
++    NodeFS.writeFileSync(NodePath.join(temp, "outside"), "private");
++    NodeFS.symlinkSync(NodePath.join(temp, "outside"), NodePath.join(root, "link"));
++    NodeFS.writeFileSync(NodePath.join(root, "large"), Buffer.alloc(524289));
++    NodeFS.writeFileSync(NodePath.join(root, "image.png"), Buffer.from("89504e470d0a1a0a", "hex"));
++    NodeFS.writeFileSync(NodePath.join(root, "data.json"), '{"_tag":"html","attachmentId":"fake"}');
++    NodeFS.writeFileSync(NodePath.join(root, "text"), "abc");
++    expect(yield* fileContent(root, "text", () => Effect.succeed(true))).toBeNull();
++    expect((yield* fileContent(root, "image.png", checks.internal))?._tag).toBe("image");
++    for (const path of [
++      "large",
++      "../outside",
++      "/etc/passwd",
++      "link",
++      "data.json",
++      "~/.config/test",
++      "C:/outside",
++    ]) {
++      expect(yield* write({ _tag: "add", title: "File", source: { _tag: "file", path } })).toBe(
++        "invalid",
++      );
++    }
++    for (const url of ["javascript:alert(1)", "file:///etc/hosts", "https://a:b@example.org/"]) {
++      expect(yield* write({ _tag: "add", title: "URL", source: { _tag: "link", url } })).toBe(
++        "invalid",
++      );
++    }
++    const threadId = ThreadId.make("thread");
++    const attachmentId = createAttachmentId(threadId, "html")!;
++    const source = { _tag: "html", threadId, attachmentId, height: 250 } as const;
++    expect(htmlCardPath(root, source)).toBe(NodePath.join(root, attachmentId + ".html"));
++    expect(htmlCardPath(root, { ...source, threadId: ThreadId.make("other") })).toBeNull();
++    expect(yield* write({ _tag: "add", title: "Card", source })).toBe("invalid");
++    expect((yield* read())?.version).toBe(0);
++  }).pipe(Effect.scoped, Effect.provide(Sqlite.layerMemory)),
++);
++
++it.effect("a simultaneous resize cannot be lost to a slow refresh", () =>
++  Effect.gen(function* () {
++    const { root, db, write, read } = yield* setup;
++    NodeFS.writeFileSync(NodePath.join(root, "data.txt"), "initial");
++    yield* write({ _tag: "add", title: "Values", source: { _tag: "file", path: "data.txt" } });
++    const ready = yield* Deferred.make<void>();
++    const resume = yield* Deferred.make<boolean>();
++    const refresh = yield* db
++      .change(
++        "dev",
++        { projectId, action: { _tag: "refresh" } },
++        {
++          ...checks,
++          internal: () =>
++            Deferred.succeed(ready, undefined).pipe(Effect.andThen(Deferred.await(resume))),
++        },
++        "unused",
++      )
++      .pipe(Effect.forkChild);
++    yield* Deferred.await(ready);
++    expect(
++      yield* write({ _tag: "resize", id: "card", version: 1, height: "large", width: "half" }),
++    ).toBe("ok");
++    yield* Deferred.succeed(resume, false);
++    expect(yield* Fiber.join(refresh)).toBe("conflict");
++    expect((yield* read())?.cards[0]?.width).toBe("half");
++  }).pipe(Effect.scoped, Effect.provide(Sqlite.layerMemory)),
++);
+--- /dev/null
++++ b/apps/server/src/projectDashboard.ts
+@@ -0,0 +1,290 @@
++// @effect-diagnostics nodeBuiltinImport:off -- Non-blocking, bounded reads of local workspace files.
++import * as NodeFS from "node:fs";
++import * as NodeFSP from "node:fs/promises";
++import * as NodePath from "node:path";
++import {
++  DASHBOARD_LIMIT,
++  Dashboard,
++  DashboardData,
++  type DashboardChange,
++  type DashboardResult,
++  type BoardCard,
++  type BoardContent,
++  type BoardSource,
++  type ProjectId,
++} from "@t3tools/contracts";
++import { imageMimeTypeFromBytes } from "@t3tools/shared/image";
++import { isNetworkPath } from "@t3tools/shared/path";
++import { DateTime, Effect, Equal, PubSub, Schema, Stream } from "effect";
++import * as SqlClient from "effect/sql/SqlClient";
++import {
++  parseThreadSegmentFromAttachmentId,
++  toSafeThreadAttachmentSegment,
++} from "./attachmentStore.ts";
++import { resolveAttachmentRelativePath } from "./attachmentPaths.ts";
++
++const decodeData = Schema.decodeUnknownSync(Schema.fromJsonString(DashboardData));
++const cardsJson = Schema.fromJsonString(Dashboard.fields.cards);
++const decodeCards = Schema.decodeUnknownEffect(cardsJson);
++const encodeCards = Schema.encodeEffect(cardsJson);
++const maxBoardBytes = 2 * 1024 * 1024;
++const maxFileBytes = 512 * 1024;
++const maxTextBytes = 64 * 1024;
++
++type HtmlSource = Extract<BoardSource, { _tag: "html" }>;
++type Checks = {
++  readonly internal: (path: string) => Effect.Effect<boolean>;
++  readonly published: (projectId: ProjectId, source: HtmlSource) => Effect.Effect<boolean>;
++};
++
++export function htmlCardPath(attachmentsDir: string, source: HtmlSource) {
++  const segment = toSafeThreadAttachmentSegment(source.threadId);
++  if (!segment || parseThreadSegmentFromAttachmentId(source.attachmentId) !== segment) return null;
++  return resolveAttachmentRelativePath({
++    attachmentsDir,
++    relativePath: source.attachmentId + ".html",
++  });
++}
++
++async function resolveFile(root: string, path: string) {
++  if (
++    isNetworkPath(root) ||
++    !NodePath.isAbsolute(root) ||
++    path.startsWith("~") ||
++    /[\\:\x00-\x1f]/u.test(path) ||
++    path
++      .split("/")
++      .some((part) => !part || part === ".." || part === "." || part.toLowerCase() === ".git")
++  )
++    return null;
++  const realRoot = await NodeFSP.realpath(root);
++  const target = await NodeFSP.realpath(NodePath.join(realRoot, path));
++  const relative = NodePath.relative(realRoot, target);
++  if (
++    !relative ||
++    NodePath.isAbsolute(relative) ||
++    relative.split(NodePath.sep).some((part) => part === ".." || part.toLowerCase() === ".git")
++  )
++    return null;
++  return target;
++}
++
++async function readContent(path: string): Promise<BoardContent | null> {
++  const handle = await NodeFSP.open(
++    path,
++    NodeFS.constants.O_RDONLY |
++      (NodeFS.constants.O_NONBLOCK ?? 0) |
++      (NodeFS.constants.O_NOFOLLOW ?? 0),
++  );
++  try {
++    const stat = await handle.stat();
++    if (!stat.isFile() || stat.size > maxFileBytes) return null;
++    const bytes = Buffer.alloc(stat.size);
++    let offset = 0;
++    while (offset < stat.size) {
++      const { bytesRead } = await handle.read(bytes, offset, stat.size - offset, offset);
++      if (!bytesRead) return null;
++      offset += bytesRead;
++    }
++    const mime = imageMimeTypeFromBytes(bytes);
++    if (mime && ["image/png", "image/jpeg", "image/webp", "image/gif"].includes(mime)) {
++      return { _tag: "image", uri: "data:" + mime + ";base64," + bytes.toString("base64") };
++    }
++    if (mime || stat.size > maxTextBytes || bytes.includes(0)) return null;
++    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
++    if (!/\.json$/i.test(path)) return { _tag: "markdown", text };
++    const value = decodeData(text);
++    if (value._tag === "table" && value.rows.some((row) => row.length !== value.columns.length))
++      return null;
++    if (
++      "values" in value &&
++      ((value.labels && value.labels.length !== value.values.length) ||
++        value.values.some((n) => Math.abs(n) > Number.MAX_SAFE_INTEGER))
++    )
++      return null;
++    return value;
++  } finally {
++    await handle.close();
++  }
++}
++
++export const fileContent = Effect.fn("Dashboard.fileContent")(function* (
++  root: string,
++  path: string,
++  internal: Checks["internal"],
++) {
++  const resolved = yield* Effect.tryPromise({
++    try: () => resolveFile(root, path),
++    catch: () => "unavailable" as const,
++  }).pipe(Effect.orElseSucceed(() => null));
++  if (!resolved || (yield* internal(resolved))) return null;
++  return yield* Effect.tryPromise({
++    try: () => readContent(resolved),
++    catch: () => "invalid" as const,
++  }).pipe(Effect.orElseSucceed(() => null));
++});
++
++function load(
++  projectId: ProjectId,
++  root: string,
++  source: BoardSource,
++  checks: Checks,
++): Effect.Effect<BoardContent | null> {
++  switch (source._tag) {
++    case "note":
++      return Effect.succeed(source.text.trim() ? { _tag: "markdown", text: source.text } : null);
++    case "link": {
++      const url = URL.parse(source.url);
++      return Effect.succeed(
++        url &&
++          (url.protocol === "http:" || url.protocol === "https:") &&
++          !url.username &&
++          !url.password
++          ? source
++          : null,
++      );
++    }
++    case "html":
++      return checks.published(projectId, source).pipe(Effect.map((ok) => (ok ? source : null)));
++    case "file":
++      return fileContent(root, source.path, checks.internal);
++  }
++}
++
++export const makeProjectDashboards = Effect.gen(function* () {
++  const sql = yield* SqlClient.SqlClient;
++  const changes = yield* PubSub.unbounded<string>();
++  const key = (environment: string, project: ProjectId) => JSON.stringify([environment, project]);
++  const read = Effect.fn("Dashboard.read")(function* (environment: string, projectId: ProjectId) {
++    const [row] = yield* sql<{
++      root: string;
++      version: number | null;
++      cards: string | null;
++    }>`SELECT workspace_root AS root, b.version, b.cards
++        FROM projection_projects AS p LEFT JOIN envy_project_dashboards AS b
++        ON b.project_id = p.project_id AND b.environment_id = ${environment}
++        WHERE p.project_id = ${projectId} AND p.deleted_at IS NULL AND p.archived_at IS NULL`;
++    if (!row) return null;
++    const cards = row.cards === null ? [] : yield* decodeCards(row.cards);
++    const board: Dashboard = { version: row.version ?? 0, cards };
++    return { root: row.root, board };
++  });
++
++  const change = Effect.fn("Dashboard.change")(function* (
++    environment: string,
++    input: DashboardChange,
++    checks: Checks,
++    id: string,
++  ) {
++    const { projectId, action } = input;
++    const current = yield* read(environment, projectId);
++    if (!current) return "unavailable" as const;
++    const { root, board } = current;
++    if ("version" in action && action.version !== board.version) return "conflict" as const;
++    const cards: BoardCard[] = [...board.cards];
++    const now = (yield* DateTime.now).epochMilliseconds;
++    if (action._tag === "add") {
++      if (cards.length >= DASHBOARD_LIMIT) return "full" as const;
++      const content = yield* load(projectId, root, action.source, checks);
++      if (!content) return "invalid" as const;
++      const compact = content._tag === "metric" || content._tag === "status";
++      cards.push({
++        id,
++        title: action.title,
++        source: action.source,
++        width: compact ? "half" : "full",
++        height: compact ? "small" : "medium",
++        updatedAt: now,
++        stale: false,
++        content,
++      });
++    } else if (action._tag === "syncFiles" || action._tag === "refresh") {
++      const target = action._tag === "refresh" ? action.id : undefined;
++      if (target && !cards.some((card) => card.id === target)) return "conflict" as const;
++      let changed = false;
++      for (const [i, card] of cards.entries()) {
++        if (target && target !== card.id) continue;
++        if (action._tag === "syncFiles" && card.source._tag !== "file") continue;
++        const content = yield* load(projectId, root, card.source, checks);
++        if (
++          action._tag === "syncFiles" &&
++          (content ? !card.stale && Equal.equals(card.content, content) : card.stale)
++        )
++          continue;
++        changed = true;
++        cards[i] = content
++          ? { ...card, content, updatedAt: now, stale: false }
++          : { ...card, stale: true };
++      }
++      if (!changed) return "ok" as const;
++    } else {
++      const index = cards.findIndex((card) => card.id === action.id);
++      const card = cards[index];
++      if (!card) return "conflict" as const;
++      switch (action._tag) {
++        case "replace": {
++          const content = yield* load(projectId, root, action.source, checks);
++          if (!content) return "invalid" as const;
++          cards[index] = {
++            ...card,
++            title: action.title,
++            source: action.source,
++            content,
++            updatedAt: now,
++            stale: false,
++          };
++          break;
++        }
++        case "remove":
++          cards.splice(index, 1);
++          break;
++        case "move":
++          if (action.to >= cards.length) return "invalid" as const;
++          cards.splice(index, 1);
++          cards.splice(action.to, 0, card);
++          break;
++        case "resize":
++          cards[index] = { ...card, width: action.width, height: action.height };
++          break;
++      }
++    }
++    const encoded = yield* encodeCards(cards);
++    if (Buffer.byteLength(encoded) > maxBoardBytes) return "full" as const;
++    // Do not hold SQLite's writer lock across filesystem or thread reads.
++    return yield* Effect.gen(function* () {
++      const result: DashboardResult = yield* sql.withTransaction(
++        Effect.gen(function* () {
++          const latest = yield* read(environment, projectId);
++          if (!latest) return "unavailable" as const;
++          if (latest.root !== root || latest.board.version !== board.version)
++            return "conflict" as const;
++          yield* sql`INSERT INTO envy_project_dashboards (environment_id,project_id,version,cards)
++          VALUES (${environment},${projectId},${board.version + 1},${encoded})
++          ON CONFLICT(environment_id,project_id) DO UPDATE SET version=excluded.version,cards=excluded.cards`;
++          return "ok" as const;
++        }),
++      );
++      if (result === "ok") yield* PubSub.publish(changes, key(environment, projectId));
++      return result;
++    }).pipe(Effect.uninterruptible);
++  });
++  const subscribe = (environment: string, projectId: ProjectId) =>
++    Stream.unwrap(
++      Effect.gen(function* () {
++        const subscription = yield* PubSub.subscribe(changes);
++        const target = key(environment, projectId);
++        return Stream.concat(
++          Stream.succeed(target),
++          Stream.fromSubscription(subscription).pipe(Stream.filter((k) => k === target)),
++        ).pipe(
++          Stream.mapEffect(() =>
++            read(environment, projectId).pipe(
++              Effect.map((row) => row?.board ?? null),
++              Effect.orElseSucceed(() => null),
++            ),
++          ),
++        );
++      }),
++    );
++  return { change, subscribe, read };
++});
+--- a/apps/server/src/ws.ts
++++ b/apps/server/src/ws.ts
+@@ -212,6 +212,9 @@
+ import * as ManagedProviders from "./policy/managedProviders.ts";
+ import * as ServerSettings from "./serverSettings.ts";
+ import { makeSharedDrafts } from "./sharedDrafts.ts";
++import { makeProjectDashboards, htmlCardPath } from "./projectDashboard.ts";
++import { makeIsServerInternalPath } from "./auth/serverInternalPaths.ts";
++import { htmlRenderFromToolItem } from "@t3tools/shared/toolOutput";
+ import { answerPreview, noAnswer, makeLiveProgressExchange, makeProgressExchange, unavailable } from "./progressExchange.ts";
+ import { invalidateSettingsSecrets } from "./sourceControl/sourceControlHostSecrets.ts";
+ import * as DatabaseStorage from "./persistence/DatabaseStorage.ts";
+@@ -1495,6 +1498,7 @@
+   settingsClient: ServerSettings.SettingsClient,
+   exchangeProgress = makeProgressExchange(),
+   sharedDrafts?: Effect.Success<typeof makeSharedDrafts>,
++  projectDashboards?: Effect.Success<typeof makeProjectDashboards>,
+ ) =>
+   Layer.effectContext(
+     Effect.gen(function* () {
+@@ -1625,6 +1629,9 @@
+       const databaseStorage = yield* DatabaseStorage.DatabaseStorage;
+       const serverSettings = yield* ServerSettings.ServerSettingsService;
+       const drafts = sharedDrafts ?? (yield* makeSharedDrafts);
++      const dashboards = projectDashboards ?? (yield* makeProjectDashboards);
++      const internal = yield* makeIsServerInternalPath;
++      const boardFiles = yield* FileSystem.FileSystem;
+       const hostEnvironment = yield* HostProcess.Environment;
+       const secretResolver = yield* SecretResolver.SecretResolver;
+       const peerLinks = yield* PeerLinks.PeerLinks;
+@@ -3008,6 +3015,29 @@
+             Effect.andThen(threadHandoff.cancel(input)),
+             Effect.as({}),
+           ),
++        [WS_METHODS.subscribeDashboard]: ({ projectId }) => Stream.unwrap(
++          serverEnvironment.getEnvironmentId.pipe(
++            Effect.map((id) => dashboards.subscribe(id, projectId)),
++            Effect.orElseSucceed(() => Stream.succeed(null)),
++          ),
++        ),
++        [WS_METHODS.changeDashboard]: (input) => Effect.gen(function* () {
++          const environmentId = yield* serverEnvironment.getEnvironmentId;
++          return yield* dashboards.change(environmentId, input, {
++            internal,
++            published: Effect.fn("Dashboard.published")(function* (projectId, source) {
++              const path = htmlCardPath(config.attachmentsDir, source);
++              if (!path || !(yield* boardFiles.exists(path))) return false;
++              const shell = yield* threadManagement.getThreadShell(source.threadId);
++              if (shell?.projectId !== projectId) return false;
++              const { turnItems } = yield* threadManagement.getThreadRecords(source.threadId, ["turnItems"], {
++                turnItemTypes: ["dynamic_tool"],
++              });
++              return turnItems.some(item => item.type === "dynamic_tool" &&
++                htmlRenderFromToolItem(item)?.attachmentId === source.attachmentId);
++            }, Effect.orElseSucceed(() => false)),
++          }, yield* random.uuidV4());
++        }).pipe(Effect.orElseSucceed(() => "unavailable" as const)),
+         [WS_METHODS.subscribeDraft]: ({ threadId, includeAttachments }) => Stream.unwrap(Effect.gen(function* () {
+           const environmentId = yield* serverEnvironment.getEnvironmentId;
+           return drafts.watch(environmentId, threadId).pipe(Stream.mapEffect(() => Effect.gen(function* () {
+@@ -4083,6 +4113,7 @@
+     const sql = yield* SqlClient.SqlClient;
+     const exchangeProgress = yield* makeLiveProgressExchange;
+     const sharedDrafts = yield* makeSharedDrafts;
++    const projectDashboards = yield* makeProjectDashboards;
+     // The database must be open before expiring uploads held by drafts.
+     yield* sweepPendingUploads;
+     return HttpRouter.add(
+@@ -4161,6 +4192,7 @@
+               readSettingsClient(url.value),
+               exchangeProgress,
+               sharedDrafts,
++              projectDashboards,
+             ).pipe(
+               Layer.provideMerge(RpcSerialization.layerJson),
+               // Handler-context reporters see only request defects, not server-wide defects.
+--- /dev/null
++++ b/apps/web/src/DashboardContent.tsx
+@@ -0,0 +1,270 @@
++/* oxlint-disable react/no-array-index-key -- A chart or table is one ordered data snapshot. */
++import { scopeThreadRef } from "@t3tools/client-runtime/environment";
++import { T, useGT } from "gt-react";
++import { useState } from "react";
++import { ArrowDownIcon, ArrowUpIcon, ExternalLinkIcon } from "lucide-react";
++
++import { useOpenInSystemBrowser } from "./browser/useOpenInSystemBrowser";
++import { HtmlRenderFrame } from "./components/chat/HtmlRenderFrame";
++import { createMarkdownRenderer } from "./components/chat/markdownRenderer";
++import { SharedTooltipTrigger } from "./components/ui/shared-tooltip";
++import { toastManager } from "./components/ui/toast";
++import { cn } from "./lib/utils";
++import { chartGeometry, dashboardSource } from "./ProjectDashboard.logic";
++import type { BoardCard, BoardContent, BoardProject } from "./useDashboard";
++
++const markdown = createMarkdownRenderer({
++  markdown: {
++    extensions: { inert: true },
++    escapeHtml: true,
++    math: false,
++    insights: false,
++    breaks: true,
++  },
++  components: {},
++  urlTransform: () => "",
++});
++
++function NoData() {
++  return (
++    <p className="m-auto text-sm text-muted-foreground">
++      <T>No data</T>
++    </p>
++  );
++}
++
++function Chart({ data }: { data: Extract<BoardContent, { _tag: "line" | "bars" }> }) {
++  const gt = useGT();
++  const [cursor, setCursor] = useState<number | null>(null);
++  const chart = chartGeometry(data.values);
++  if (!chart) return <NoData />;
++  const { points, step, zero } = chart;
++  const line = data._tag === "line";
++  const describe = (i: number, value: number) => `${data.labels?.[i] || i + 1} · ${value}`;
++  const index = cursor !== null && cursor < points.length ? cursor : points.length - 1;
++  const current = points[index]!;
++  const label = describe(current.index, current.value);
++  const select = (event: React.PointerEvent<SVGSVGElement>) => {
++    const rect = event.currentTarget.getBoundingClientRect();
++    if (!rect.width) return;
++    const x = (event.clientX - rect.left) / rect.width;
++    setCursor(Math.max(0, Math.min(points.length - 1, Math.floor(x * points.length))));
++  };
++  return (
++    <figure className="flex h-full min-h-24 w-full flex-col gap-1 text-xs tabular-nums">
++      <svg
++        className="min-h-0 w-full flex-1 touch-pan-y cursor-crosshair text-info-foreground focus-visible:outline-2 focus-visible:outline-ring"
++        role="slider"
++        tabIndex={0}
++        aria-valuemin={1}
++        aria-valuemax={points.length}
++        aria-valuenow={index + 1}
++        aria-valuetext={label}
++        onPointerDown={(event) => {
++          if (event.isPrimary && event.button === 0) {
++            event.currentTarget.setPointerCapture(event.pointerId);
++            select(event);
++          }
++        }}
++        onPointerMove={(event) => {
++          if (event.isPrimary && (event.buttons === 1 || event.pointerType === "mouse"))
++            select(event);
++        }}
++        onKeyDown={(event) => {
++          const next =
++            event.key === "Home"
++              ? 0
++              : event.key === "End"
++                ? points.length - 1
++                : event.key === "ArrowLeft" || event.key === "ArrowDown"
++                  ? index - 1
++                  : event.key === "ArrowRight" || event.key === "ArrowUp"
++                    ? index + 1
++                    : null;
++          if (next === null) return;
++          event.preventDefault();
++          setCursor(Math.max(0, Math.min(points.length - 1, next)));
++        }}
++        viewBox="0 0 300 100"
++        preserveAspectRatio="none"
++        aria-label={line ? gt`Line chart` : gt`Bar chart`}
++      >
++        <desc>{points.map(({ index, value }) => describe(index, value)).join(", ")}</desc>
++        <line
++          x1="0"
++          x2="300"
++          y1={zero}
++          y2={zero}
++          stroke="currentColor"
++          opacity="0.4"
++          vectorEffect="non-scaling-stroke"
++        />
++        {line && (
++          <polyline
++            points={points.map(({ x, y }) => `${x},${y}`).join(" ")}
++            stroke="currentColor"
++            strokeWidth="2"
++            strokeLinejoin="round"
++            vectorEffect="non-scaling-stroke"
++            fill="none"
++          />
++        )}
++        {points.map(({ index, x, y, value }) => (
++          <g key={index} fill="currentColor" opacity={line || current.index === index ? 1 : 0.55}>
++            <title>{describe(index, value)}</title>
++            {line ? (
++              <circle cx={x} cy={y} r={Math.min(2, step / 3)} />
++            ) : (
++              <rect
++                x={x - step * 0.34}
++                width={step * 0.68}
++                y={Math.min(y, zero)}
++                height={Math.abs(y - zero)}
++                rx={Math.min(step / 8, 2)}
++                className={value < 0 ? "text-warning-foreground" : undefined}
++              />
++            )}
++            <rect
++              x={index * step}
++              y="0"
++              width={step}
++              height="100"
++              fill="transparent"
++              className="hover:fill-current/10"
++            />
++          </g>
++        ))}
++        <line
++          x1={current.x}
++          x2={current.x}
++          y1={0}
++          y2={100}
++          stroke="currentColor"
++          strokeOpacity={0.4}
++          vectorEffect="non-scaling-stroke"
++        />
++        <circle cx={current.x} cy={current.y} r={3} fill="currentColor" />
++      </svg>
++      <figcaption className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-muted-foreground">
++        <SharedTooltipTrigger
++          label={label}
++          render={
++            <strong className="me-auto flex min-w-0 max-w-full items-baseline gap-2 text-foreground" />
++          }
++        >
++          <span className="truncate">{data.labels?.[current.index] || current.index + 1}</span>
++          <span>{current.value}</span>
++        </SharedTooltipTrigger>
++        <span className="inline-flex items-center gap-1">
++          <ArrowDownIcon className="size-3" />
++          {Math.min(...data.values)}
++        </span>
++        <span className="inline-flex items-center gap-1">
++          <ArrowUpIcon className="size-3" />
++          {Math.max(...data.values)}
++        </span>
++      </figcaption>
++    </figure>
++  );
++}
++
++function CardLink({ environmentId, url }: Pick<BoardProject, "environmentId"> & { url: string }) {
++  const gt = useGT();
++  const open = useOpenInSystemBrowser(environmentId);
++  if (!dashboardSource("link", url)) return <NoData />;
++  return (
++    <button
++      type="button"
++      className="my-auto inline-flex cursor-pointer items-center gap-2 rounded-sm text-left text-sm text-info-foreground underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
++      onClick={() =>
++        void open(url).catch(() =>
++          toastManager.add({ type: "error", title: gt`Could not open link` }),
++        )
++      }
++    >
++      <ExternalLinkIcon className="size-4 shrink-0" aria-hidden />
++      <span className="wrap-anywhere">{url}</span>
++    </button>
++  );
++}
++
++export default function DashboardContent({
++  card,
++  environmentId,
++}: Pick<BoardProject, "environmentId"> & { card: BoardCard }) {
++  const data = card.content;
++  if (!data) return <NoData />;
++  switch (data._tag) {
++    case "html":
++      return (
++        <div className="w-full min-w-0">
++          <HtmlRenderFrame
++            key={`${data.attachmentId}:${card.updatedAt}`}
++            dashboard
++            environmentId={environmentId}
++            threadRef={scopeThreadRef(environmentId, data.threadId)}
++            htmlRender={{ title: card.title, attachmentId: data.attachmentId, height: data.height }}
++          />
++        </div>
++      );
++    case "markdown":
++      return data.text.trim() ? (
++        <div className="chat-markdown min-w-0 wrap-anywhere text-sm [&_pre]:overflow-x-auto [&_table]:w-full [&_td]:border [&_td]:p-1 [&_th]:border [&_th]:p-1">
++          {markdown.element(markdown.parse(data.text))}
++        </div>
++      ) : (
++        <NoData />
++      );
++    case "image":
++      return /^data:image\/(png|jpeg|webp|gif);base64,/i.test(data.uri) ? (
++        <img className="size-full object-contain" alt={card.title} src={data.uri} loading="lazy" />
++      ) : (
++        <NoData />
++      );
++    case "link":
++      return <CardLink environmentId={environmentId} url={data.url} />;
++    case "metric":
++    case "status":
++      return (
++        <div className="my-auto min-w-0 space-y-1 wrap-anywhere">
++          <p
++            className={cn(
++              "font-semibold tabular-nums",
++              data._tag === "metric" ? "text-3xl tracking-tight" : "text-xl",
++            )}
++          >
++            {data.value}
++          </p>
++          {data.detail && <p className="text-sm text-muted-foreground">{data.detail}</p>}
++        </div>
++      );
++    case "line":
++    case "bars":
++      return <Chart data={data} />;
++    case "table":
++      return (
++        <table className="w-full table-auto text-left text-sm tabular-nums" aria-label={card.title}>
++          <thead className="sticky top-0 bg-background text-muted-foreground">
++            <tr>
++              {data.columns.map((column, i) => (
++                <th scope="col" key={i} className="border-b px-2 py-1 font-medium">
++                  {column}
++                </th>
++              ))}
++            </tr>
++          </thead>
++          <tbody>
++            {data.rows.map((row, i) => (
++              <tr key={i} className="border-b border-border/50 last:border-b-0">
++                {row.map((cell, j) => (
++                  <td key={j} className="max-w-80 px-2 py-1 wrap-break-word">
++                    {cell}
++                  </td>
++                ))}
++              </tr>
++            ))}
++          </tbody>
++        </table>
++      );
++  }
++}
+--- /dev/null
++++ b/apps/web/src/DashboardPinButton.tsx
+@@ -0,0 +1,56 @@
++import type { ScopedThreadRef } from "@t3tools/contracts";
++import { useGT } from "gt-react";
++import { PinIcon } from "lucide-react";
++import { useState } from "react";
++
++import { Button } from "./components/ui/button";
++import { SharedTooltipTrigger } from "./components/ui/shared-tooltip";
++import { toastManager } from "./components/ui/toast";
++import { dashboardPinTitle, sourceLimit } from "./ProjectDashboard.logic";
++import { usePinDashboard, type BoardSource } from "./useDashboard";
++
++export function DashboardPinButton({
++  threadRef,
++  title,
++  source,
++}: {
++  threadRef: ScopedThreadRef;
++  title: string;
++  source: Extract<BoardSource, { _tag: "note" | "html" }>;
++}) {
++  const gt = useGT();
++  const pin = usePinDashboard(threadRef);
++  const [busy, setBusy] = useState(false);
++  if (
++    !pin ||
++    (source._tag === "note" && (!source.text.trim() || source.text.length > sourceLimit.note))
++  )
++    return null;
++  const label = gt`Pin to project dashboard`;
++  const preview = source._tag === "html";
++  return (
++    <SharedTooltipTrigger
++      label={label}
++      render={
++        <Button
++          aria-label={label}
++          size={preview ? "icon-xs" : "xs"}
++          variant={preview ? "glass" : "ghost-muted"}
++          disabled={busy}
++          onClick={async () => {
++            setBusy(true);
++            const ok = await pin(dashboardPinTitle(title) || gt`Note`, source).catch(() => false);
++            setBusy(false);
++            toastManager.add(
++              ok
++                ? { type: "success", title: gt`Pinned to project dashboard` }
++                : { type: "error", title: gt`Could not pin to project dashboard` },
++            );
++          }}
++        />
++      }
++    >
++      <PinIcon className={preview ? "size-3.5" : "size-3"} />
++    </SharedTooltipTrigger>
++  );
++}
+--- /dev/null
++++ b/apps/web/src/ProjectDashboard.browser.test.tsx
+@@ -0,0 +1,200 @@
++import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
++import { describe, expect, it, vi } from "vite-plus/test";
++import { page, userEvent } from "vite-plus/test/browser";
++import "./index.css";
++import { render } from "../test/render";
++import type { BoardCard, BoardContent } from "./useDashboard";
++import { DashboardEntry, ProjectDashboard } from "./ProjectDashboard";
++import DashboardContent from "./DashboardContent";
++import { HtmlRenderFrame } from "./components/chat/HtmlRenderFrame";
++
++const api = vi.hoisted(() => ({
++  access: false,
++  cards: [] as readonly BoardCard[],
++  pending: false,
++  pin: vi.fn(async () => true),
++  notify: vi.fn(),
++  add: vi.fn(async () => true),
++  remove: vi.fn(async () => true),
++  move: vi.fn(async () => true),
++  resize: vi.fn(async () => true),
++  refresh: vi.fn(async () => true),
++  subscribe: vi.fn(),
++  replace: vi.fn(async () => true),
++  syncFiles: vi.fn(async () => true),
++}));
++vi.mock("./useDashboard", () => ({
++  useDashboardAccess: () => api.access,
++  usePinDashboard: () => (api.access ? api.pin : null),
++  useDashboard: (project: unknown) => {
++    api.subscribe(project);
++    return { ...api, loading: api.pending, busy: false, error: null };
++  },
++}));
++vi.mock("./hooks/useSettings", () => ({ useClientSettings: () => "locale" }));
++vi.mock("./browser/useOpenInSystemBrowser", () => ({ useOpenInSystemBrowser: () => vi.fn() }));
++vi.mock("./components/ui/toast", () => ({ toastManager: { add: api.notify } }));
++vi.mock("./assets/longLivedAssetUrls", () => ({
++  useLongLivedAssetUrl: () => ({ _tag: "Success", url: "about:blank", expiresAt: 100 }),
++}));
++vi.mock("./assets/assetUrls", () => ({ useAssetUrlRefresh: () => vi.fn() }));
++vi.mock("./components/files/BrowserDocumentFrame", () => ({
++  HtmlRenderDocument: ({ title }: { title: string }) => <span>{title}</span>,
++}));
++vi.mock("./components/chat/HtmlRenderDialog", () => ({ HtmlRenderDialog: () => null }));
++
++const environmentId = EnvironmentId.make("local");
++const project = { environmentId, projectId: ProjectId.make("a") };
++const threadRef = { environmentId, threadId: ThreadId.make("thread") };
++const card = (id: string, content: BoardContent): BoardCard => ({
++  id,
++  title: id,
++  source: { _tag: "file", path: "report.md" },
++  width: "full",
++  height: "medium",
++  updatedAt: 100,
++  stale: true,
++  content,
++});
++
++function setup() {
++  vi.clearAllMocks();
++  api.access = true;
++  api.pending = false;
++  api.cards = [];
++}
++const button = (name: string) => page.getByRole("button", { name, exact: true });
++const panel = (ref = project) => (
++  <>
++    <DashboardEntry environmentId={ref.environmentId} name="Project" onOpen={() => {}} />
++    <ProjectDashboard
++      target={{ project: ref, name: "Project", environment: null }}
++      onClose={() => {}}
++    />
++  </>
++);
++
++describe("Project dashboard", () => {
++  it("gates subscriptions and keeps layout and cached content local to a project", async () => {
++    setup();
++    api.access = false;
++    await using screen = await render(panel());
++    expect(screen.container.querySelector("[data-open-dashboard]")).toBeNull();
++    expect(api.subscribe).not.toHaveBeenCalled();
++    api.access = true;
++    api.cards = [
++      card("Alpha", { _tag: "metric", value: "38" }),
++      card("Beta", { _tag: "status", value: "Ready" }),
++    ];
++    await screen.rerender(panel());
++    const alpha = page.getByRole("article", { name: "Alpha" });
++    await expect.element(alpha.getByText("38", { exact: true })).toBeVisible();
++    await expect.element(alpha.getByRole("status")).toHaveTextContent("Refresh failed");
++    expect(api.subscribe).toHaveBeenCalledWith(project);
++    await alpha.getByRole("button", { name: "Refresh card" }).click();
++    expect(api.refresh).toHaveBeenLastCalledWith("Alpha");
++    await button("Refresh all").click();
++    expect(api.refresh).toHaveBeenLastCalledWith();
++    await alpha.getByRole("button", { name: "Edit card" }).click();
++    await button("Half").click();
++    expect(api.resize).toHaveBeenCalledWith("Alpha", "half", "medium");
++    await button("Large").click();
++    expect(api.resize).toHaveBeenLastCalledWith("Alpha", "full", "large");
++    await button("Move later").click();
++    expect(api.move).toHaveBeenCalledWith("Alpha", 1);
++    await alpha.getByRole("button", { name: "Open full screen" }).click();
++    await expect.element(button("Exit full screen")).toBeVisible();
++    const other = { ...project, environmentId: EnvironmentId.make("other") };
++    await screen.rerender(panel(other));
++    await expect.element(button("Exit full screen")).not.toBeInTheDocument();
++    await expect.element(button("Move later")).not.toBeInTheDocument();
++    api.pending = true;
++    api.cards = [];
++    await screen.rerender(panel(other));
++    await expect.element(alpha.getByText("38", { exact: true })).toBeVisible();
++    await screen.rerender(panel({ ...other, projectId: ProjectId.make("other") }));
++    await expect.element(alpha).not.toBeInTheDocument();
++  });
++  it("refreshes files on demand and edits a file card without changing its identity", async () => {
++    setup();
++    api.cards = [card("Report", { _tag: "metric", value: "8" })];
++    await using screen = await render(panel());
++    expect(api.syncFiles).not.toHaveBeenCalled();
++    await button("Refresh files every minute").click();
++    await expect.poll(() => api.syncFiles.mock.calls.length).toBe(1);
++    await button("Stop automatic refresh").click();
++    await button("Edit card").click();
++    await button("Edit source").click();
++    const file = page.getByRole("textbox", { name: "Project file" });
++    await expect.element(file).toHaveValue("report.md");
++    await userEvent.fill(file, "out/metrics.json");
++    await button("Save").click();
++    expect(api.replace).toHaveBeenCalledWith(api.cards[0], "Report", {
++      _tag: "file",
++      path: "out/metrics.json",
++    });
++    expect(api.add).not.toHaveBeenCalled();
++    await expect.element(file).not.toBeInTheDocument();
++    await screen.unmount();
++  });
++  it("reads the selected sample with pointer and arrow keys for both chart types", async () => {
++    setup();
++    api.cards = [card("History", { _tag: "line", values: [10, -3, 22], labels: ["A", "B", "C"] })];
++    await using screen = await render(panel());
++    const plot = page.getByRole("slider", { name: "Line chart" });
++    await expect.element(plot).toHaveAttribute("aria-valuetext", "C · 22");
++    await plot.click();
++    await expect.element(plot).toHaveAttribute("aria-valuetext", "B · -3");
++    await userEvent.keyboard("{ArrowLeft}");
++    await expect.element(plot).toHaveAttribute("aria-valuetext", "A · 10");
++    await userEvent.keyboard("{End}");
++    await expect.element(plot).toHaveAttribute("aria-valuetext", "C · 22");
++    api.cards = [card("Counts", { _tag: "bars", values: [0, 1, 2] })];
++    await screen.rerender(panel());
++    const bars = page.getByRole("slider", { name: "Bar chart" });
++    await bars.click();
++    await expect.element(bars).toHaveAttribute("aria-valuetext", "2 · 1");
++  });
++  it("keeps drafts separate and offers no raw HTML source", async () => {
++    setup();
++    await using screen = await render(panel());
++    await button("Add card").click();
++    await userEvent.fill(page.getByRole("textbox", { name: "Title" }), "Weekly");
++    await button("Link").click();
++    await userEvent.fill(page.getByRole("textbox", { name: "URL" }), "file:///report");
++    await expect.element(button("Add")).toBeDisabled();
++    await button("File").click();
++    await expect.element(button("HTML")).not.toBeInTheDocument();
++    const file = page.getByRole("textbox", { name: "Project file" });
++    await expect.element(file).toHaveValue("");
++    await userEvent.fill(file, "out/weekly.json");
++    await button("Add").click();
++    await expect.element(file).not.toBeInTheDocument();
++    expect(api.add).toHaveBeenCalledWith("Weekly", { _tag: "file", path: "out/weekly.json" });
++    await screen.unmount();
++  });
++  it("pins only chat previews and keeps the thread and dimensions with the attachment", async () => {
++    setup();
++    const htmlRender = { title: "Plot", attachmentId: "chart", height: 345 };
++    const source = {
++      _tag: "html",
++      threadId: threadRef.threadId,
++      attachmentId: "chart",
++      height: 345,
++    } as const;
++    await using screen = await render(
++      <HtmlRenderFrame {...{ threadRef, htmlRender, environmentId }} />,
++    );
++    await button("Pin to project dashboard").click();
++    expect(api.pin).toHaveBeenCalledWith("Plot", source);
++    expect(api.notify).toHaveBeenCalledWith(expect.objectContaining({ type: "success" }));
++    api.pin.mockResolvedValueOnce(false);
++    await button("Pin to project dashboard").click();
++    expect(api.notify).toHaveBeenLastCalledWith(expect.objectContaining({ type: "error" }));
++    await screen.rerender(
++      <DashboardContent environmentId={environmentId} card={card("Plot", source)} />,
++    );
++    await expect.element(screen.getByText("Plot")).toBeVisible();
++    await expect.element(button("Pin to project dashboard")).not.toBeInTheDocument();
++  });
++});
+--- /dev/null
++++ b/apps/web/src/ProjectDashboard.logic.test.ts
+@@ -0,0 +1,64 @@
++import { describe, expect, it } from "vite-plus/test";
++import { chartGeometry, dashboardPinTitle, dashboardSource } from "./ProjectDashboard.logic";
++
++describe("dashboard input", () => {
++  it("keeps Markdown whitespace and trims the path without escaping the project", () => {
++    const text = "    code\n\n";
++    expect(dashboardSource("note", text)).toEqual({ _tag: "note", text });
++    expect(dashboardSource("note", "  ")).toBeNull();
++    expect(dashboardSource("note", "a".repeat(32769))).toBeNull();
++    expect(dashboardSource("file", " reports/last week.json ")).toEqual({
++      _tag: "file",
++      path: "reports/last week.json",
++    });
++    for (const value of [
++      "/report",
++      "../outside",
++      "./file",
++      "a/../outside",
++      "sub/.Git/HEAD",
++      "~/foo",
++      "C:\\report",
++      "a\0b",
++      "a".repeat(513),
++    ]) {
++      expect(dashboardSource("file", value)).toBeNull();
++    }
++  });
++  it("rejects credential-bearing, non-web and broken URLs", () => {
++    for (const url of [
++      "javascript:alert(1)",
++      "//test.invalid",
++      "data:text/plain,x",
++      "https://name@example.org",
++      "https://",
++      "https://x\ny",
++      "https://x/" + "a".repeat(2040),
++    ]) {
++      expect(dashboardSource("link", url)).toBeNull();
++    }
++    for (const url of ["http://localhost:9876", "https://example.org/docs"]) {
++      expect(dashboardSource("link", url)).toEqual({ _tag: "link", url });
++    }
++  });
++  it("pins the first line as a bounded title without splitting surrogate pairs", () => {
++    expect(dashboardPinTitle("  ## Winter ☃️\r\nBody")).toBe("Winter ☃️");
++    expect(dashboardPinTitle("x".repeat(119) + "🧭")).toBe("x".repeat(119));
++  });
++});
++
++describe("dashboard chart geometry", () => {
++  it("puts mixed signs on opposite sides of zero, even at numeric limits", () => {
++    const chart = chartGeometry([-Number.MAX_VALUE, 0, Number.MAX_VALUE])!;
++    expect(chart.points.map((p) => p.y)).toEqual([96, chart.zero, 4]);
++    expect(chart.zero).toBe(50);
++    expect(chartGeometry([-2, -1])!.zero).toBe(4);
++    expect(chartGeometry([2, 1])!.zero).toBe(96);
++    expect(chartGeometry([0])!.points).toEqual([{ value: 0, index: 0, x: 150, y: 50 }]);
++  });
++  it("ignores empty data and keeps label indices across missing samples", () => {
++    expect(chartGeometry([])).toBeNull();
++    expect(chartGeometry([NaN, Infinity])).toBeNull();
++    expect(chartGeometry([2, NaN, -1])!.points.map((p) => p.index)).toEqual([0, 2]);
++  });
++});
+--- /dev/null
++++ b/apps/web/src/ProjectDashboard.logic.ts
+@@ -0,0 +1,57 @@
++import type { BoardSource } from "./useDashboard";
++
++export type SourceKind = Exclude<BoardSource["_tag"], "html">;
++export const sourceLimit = { note: 32768, link: 2048, file: 512 };
++
++export function dashboardSource(kind: SourceKind, input: string): BoardSource | null {
++  const value = input.trim();
++  if (!value || input.length > sourceLimit[kind]) return null;
++  switch (kind) {
++    case "note":
++      return { _tag: kind, text: input };
++    case "link": {
++      if (!/^https?:\/\/[^/\s\\]/i.test(value) || /[\p{Cc}\\]/u.test(value) || !URL.canParse(value))
++        return null;
++      const url = new URL(value);
++      if (url.username || url.password) return null;
++      return { _tag: kind, url: value };
++    }
++    case "file": {
++      if (
++        /^~|[\p{Cc}\\:]/u.test(value) ||
++        value
++          .split("/")
++          .some((part) => !part || part === ".." || part === "." || part.toLowerCase() === ".git")
++      )
++        return null;
++      return { _tag: kind, path: value };
++    }
++  }
++}
++
++export function dashboardPinTitle(title: string) {
++  return title
++    .trim()
++    .split(/\r?\n/, 1)[0]!
++    .replace(/^#{1,6}\s+/, "")
++    .slice(0, 120)
++    .replace(/\p{Surrogate}$/u, "")
++    .trim();
++}
++
++// Normalize before subtracting so opposite extremes still have a finite span.
++export function chartGeometry(values: readonly number[]) {
++  const finite = values.filter(Number.isFinite);
++  if (!finite.length) return null;
++  const min = Math.min(0, ...finite);
++  const max = Math.max(0, ...finite);
++  const scale = Math.max(-min, max) || 1;
++  const top = max / scale;
++  const span = top - min / scale;
++  const y = (value: number) => (span ? 4 + (92 * (top - value / scale)) / span : 50);
++  const step = 300 / values.length;
++  const points = values.flatMap((value, index) =>
++    Number.isFinite(value) ? [{ index, value, x: step * (index + 0.5), y: y(value) }] : [],
++  );
++  return { points, step, zero: y(0) };
++}
+--- /dev/null
++++ b/apps/web/src/ProjectDashboard.test.tsx
+@@ -0,0 +1,49 @@
++import { EnvironmentId } from "@t3tools/contracts";
++import { GTProvider } from "gt-react";
++import { renderToStaticMarkup } from "react-dom/server";
++import { expect, it, vi } from "vite-plus/test";
++import type { BoardCard, BoardContent } from "./useDashboard";
++import { initializeI18n } from "./i18n/initializeI18n";
++import DashboardContent from "./DashboardContent";
++
++vi.mock("./components/chat/HtmlRenderFrame", () => ({ HtmlRenderFrame: () => null }));
++vi.mock("./components/ui/toast", () => ({ toastManager: { add: vi.fn() } }));
++vi.mock("./browser/useOpenInSystemBrowser", () => ({ useOpenInSystemBrowser: () => vi.fn() }));
++
++function renderData(content: BoardContent) {
++  initializeI18n();
++  const card: BoardCard = {
++    id: "1",
++    title: "Plot",
++    source: { _tag: "file", path: "report.md" },
++    width: "full",
++    height: "medium",
++    updatedAt: 123,
++    stale: true,
++    content,
++  };
++  return renderToStaticMarkup(
++    <GTProvider locale="en" translations={{}}>
++      <DashboardContent environmentId={EnvironmentId.make("local")} card={card} />
++    </GTProvider>,
++  );
++}
++
++it("preserves Markdown formatting and drops actionable or network-loading elements", () => {
++  const output = renderData({
++    _tag: "markdown",
++    text: "**Result** [docs](https://example.org) ![img](https://example.org/x)\n\n<script>alert(1)</script>\n\n<iframe src='https://example.org'></iframe>",
++  });
++  expect(output).toContain("<strong>Result</strong>");
++  expect(output).not.toMatch(/<(?:a|img|script|iframe|link)\b|https?:/i);
++});
++
++it("blocks remote images, SVG and links with non-web schemes in snapshots", () => {
++  for (const uri of ["https://example.org/x.png", "data:image/svg+xml;base64,AQ=="]) {
++    expect(renderData({ _tag: "image", uri })).not.toContain("<img");
++  }
++  expect(renderData({ _tag: "image", uri: "data:image/png;base64,AQ==" })).toContain(
++    'src="data:image/png;base64,AQ=="',
++  );
++  expect(renderData({ _tag: "link", url: "javascript:alert(1)" })).not.toContain("<button");
++});
+--- /dev/null
++++ b/apps/web/src/ProjectDashboard.tsx
+@@ -0,0 +1,726 @@
++import {
++  closestCenter,
++  DndContext,
++  KeyboardSensor,
++  PointerSensor,
++  useSensor,
++  useSensors,
++} from "@dnd-kit/core";
++import { SortableContext, sortableKeyboardCoordinates, useSortable } from "@dnd-kit/sortable";
++import { CSS } from "@dnd-kit/utilities";
++import { scopedProjectKey } from "@t3tools/client-runtime/environment";
++import { T, useGT } from "gt-react";
++import {
++  ArrowDownIcon,
++  ArrowUpIcon,
++  CheckIcon,
++  Columns2Icon,
++  RectangleHorizontalIcon,
++  GripVerticalIcon,
++  LayoutDashboardIcon,
++  Maximize2Icon,
++  Minimize2Icon,
++  PencilIcon,
++  PlusIcon,
++  Trash2Icon,
++  TriangleAlertIcon,
++  TimerIcon,
++  FilePenLineIcon,
++} from "lucide-react";
++import { lazy, Suspense, useRef, useState, type PointerEvent, type ComponentProps } from "react";
++
++import { Button } from "./components/ui/button";
++import {
++  Dialog,
++  DialogHeader,
++  DialogPanel,
++  DialogPopup,
++  DialogTitle,
++} from "./components/ui/dialog";
++import { Input } from "./components/ui/input";
++import { RefreshIcon } from "./components/ui/refresh-icon";
++import { SharedTooltipTrigger } from "./components/ui/shared-tooltip";
++import { Spinner } from "./components/ui/spinner";
++import { Textarea } from "./components/ui/textarea";
++import { requestConfirmDialog } from "./confirmDialog";
++import { RelativeTime } from "./components/RelativeTime";
++import { useLiveRefresh } from "./hooks/useLiveRefresh";
++import { useStableCallback } from "./hooks/useStableCallback";
++import { useClientSettings } from "./hooks/useSettings";
++import { cn } from "./lib/utils";
++import { dashboardSource, sourceLimit, type SourceKind } from "./ProjectDashboard.logic";
++import { formatDateTimeTimestamp } from "./timestampFormat";
++import {
++  useDashboard,
++  useDashboardAccess,
++  type BoardCard,
++  type BoardProject,
++} from "./useDashboard";
++
++const DashboardContent = lazy(() => import("./DashboardContent"));
++type Board = ReturnType<typeof useDashboard>;
++export interface DashboardTarget {
++  project: BoardProject;
++  name: string;
++  environment: string | null;
++}
++
++function IconButton({
++  label,
++  children,
++  ...props
++}: ComponentProps<typeof Button> & { label: string }) {
++  return (
++    <SharedTooltipTrigger
++      label={label}
++      render={<Button size="icon-sm" variant="ghost-muted" aria-label={label} {...props} />}
++    >
++      {children}
++    </SharedTooltipTrigger>
++  );
++}
++
++export function DashboardEntry({
++  environmentId,
++  name,
++  onOpen,
++}: {
++  environmentId: BoardProject["environmentId"] | null;
++  name: string;
++  onOpen: () => void;
++}) {
++  const gt = useGT();
++  if (!useDashboardAccess(environmentId)) return null;
++  const label = gt`Dashboard for ${{ name }}`;
++  return (
++    <Button
++      variant="ghost-muted"
++      size="icon-xs"
++      data-open-dashboard=""
++      tabIndex={-1}
++      aria-label={label}
++      aria-keyshortcuts="Alt+Enter"
++      title={gt`${{ label }} (${{ shortcut: "Alt+Enter" }})`}
++      onPointerDown={(event) => event.stopPropagation()}
++      onMouseDown={(event) => event.preventDefault()}
++      onClick={(event) => {
++        event.preventDefault();
++        event.stopPropagation();
++        onOpen();
++      }}
++    >
++      <LayoutDashboardIcon className="size-3.5" />
++    </Button>
++  );
++}
++
++type DashboardProps = { target: DashboardTarget; onClose: () => void };
++
++export function ProjectDashboard(props: DashboardProps) {
++  const { project } = props.target;
++  if (!useDashboardAccess(project.environmentId)) return null;
++  return <DashboardPanel key={scopedProjectKey(project)} {...props} />;
++}
++
++function BoardError({ error }: Pick<Board, "error">) {
++  const gt = useGT();
++  if (!error) return null;
++  const messages = {
++    unavailable: gt`Dashboard unavailable. Try refreshing.`,
++    conflict: gt`Dashboard changed on another device. Try again.`,
++    invalid: gt`Check the source and file format.`,
++    full: gt`Dashboard full. Remove a card or use a smaller file.`,
++  };
++  return (
++    <p role="alert" className="wrap-anywhere text-sm text-destructive-foreground">
++      {messages[error]}
++    </p>
++  );
++}
++
++function CardDialog({
++  board,
++  onClose,
++  card,
++}: {
++  board: Board;
++  onClose: () => void;
++  card?: BoardCard;
++}) {
++  const gt = useGT();
++  const [original] = useState(card);
++  const sourceAtOpen = original?.source;
++  const [kind, setKind] = useState<SourceKind>(
++    sourceAtOpen && sourceAtOpen._tag !== "html" ? sourceAtOpen._tag : "note",
++  );
++  const [title, setTitle] = useState(card?.title ?? "");
++  const [values, setValues] = useState({
++    note: sourceAtOpen?._tag === "note" ? sourceAtOpen.text : "",
++    file: sourceAtOpen?._tag === "file" ? sourceAtOpen.path : "",
++    link: sourceAtOpen?._tag === "link" ? sourceAtOpen.url : "",
++  });
++  const [submitted, setSubmitted] = useState(false);
++  const value = values[kind];
++  const source = dashboardSource(kind, value);
++  const kinds = { note: gt`Note`, link: gt`Link`, file: gt`File` };
++  const invalid = !!value && !source;
++  const control = {
++    value,
++    maxLength: sourceLimit[kind],
++    required: true,
++    "aria-invalid": invalid,
++    onChange: (event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
++      setValues({ ...values, [kind]: event.target.value });
++      setSubmitted(false);
++    },
++  };
++  return (
++    <Dialog
++      open
++      onOpenChange={(open) => {
++        if (!open) onClose();
++      }}
++    >
++      <DialogPopup>
++        <DialogHeader>
++          <DialogTitle>{card ? gt`Edit source` : gt`Add card`}</DialogTitle>
++        </DialogHeader>
++        <DialogPanel>
++          <form
++            className="flex min-w-0 flex-col gap-4 text-sm"
++            onSubmit={async (event) => {
++              event.preventDefault();
++              if (!source || !title.trim() || board.busy) return;
++              setSubmitted(true);
++              const saved = original
++                ? await board.replace(original, title.trim(), source)
++                : await board.add(title.trim(), source);
++              if (saved) onClose();
++            }}
++          >
++            <div role="group" aria-label={gt`Source`} className="flex flex-wrap gap-2">
++              {(["note", "link", "file"] as const).map((type) => (
++                <Button
++                  size="sm"
++                  key={type}
++                  aria-pressed={type === kind}
++                  variant={type === kind ? "secondary" : "ghost-muted"}
++                  onClick={() => {
++                    setKind(type);
++                    setSubmitted(false);
++                  }}
++                >
++                  {kinds[type]}
++                </Button>
++              ))}
++            </div>
++            <label className="grid gap-1.5">
++              <T>Title</T>
++              <Input
++                maxLength={120}
++                value={title}
++                required
++                onChange={(e) => {
++                  setTitle(e.target.value);
++                  setSubmitted(false);
++                }}
++              />
++            </label>
++            <label className="grid min-w-0 gap-1.5">
++              {kind === "note" ? gt`Markdown` : kind === "link" ? gt`URL` : gt`Project file`}
++              {kind === "note" ? (
++                <Textarea rows={4} {...control} />
++              ) : (
++                <Input
++                  {...control}
++                  type={kind === "link" ? "url" : "text"}
++                  spellCheck={false}
++                  placeholder={kind === "link" ? "https://" : "reports/summary.json"}
++                />
++              )}
++            </label>
++            {kind === "file" && (
++              <p className="text-xs text-muted-foreground">
++                <T>Use a relative path to text, Markdown, an image or dashboard JSON.</T>
++              </p>
++            )}
++            {invalid && (
++              <p role="alert" className="text-sm text-destructive-foreground">
++                {kind === "link"
++                  ? gt`Use an HTTP or HTTPS URL without credentials.`
++                  : kind === "file"
++                    ? gt`Enter a path inside the project.`
++                    : gt`Enter a note.`}
++              </p>
++            )}
++            {submitted && <BoardError error={board.error} />}
++            <div className="flex flex-wrap justify-end gap-2">
++              <Button variant="ghost" onClick={onClose}>
++                <T>Cancel</T>
++              </Button>
++              <Button type="submit" disabled={board.busy || !source || !title.trim()}>
++                {board.busy && <Spinner />}
++                {card ? gt`Save` : gt`Add`}
++              </Button>
++            </div>
++          </form>
++        </DialogPanel>
++      </DialogPopup>
++    </Dialog>
++  );
++}
++
++function DashboardPanel({ target, onClose }: DashboardProps) {
++  const gt = useGT();
++  const board = useDashboard(target.project);
++  const [adding, setAdding] = useState(false);
++  const [auto, setAuto] = useState(false);
++  const [expanded, setExpanded] = useState<string | null>(null);
++  const [lastCards, setLastCards] = useState(board.cards);
++  const offline = (board.loading || board.error === "unavailable") && board.cards.length === 0;
++  if (!offline && lastCards !== board.cards) setLastCards(board.cards);
++  const cards = offline ? lastCards : board.cards;
++  const full = cards.find((card) => card.id === expanded);
++  const files = cards.some((card) => card.source._tag === "file");
++  useLiveRefresh(
++    () => {
++      if (board.busy || board.loading || board.error || adding) return false;
++      void board.syncFiles();
++    },
++    { enabled: auto && files && !offline, intervalMs: 60000, refreshOnShow: true },
++  );
++  const sensors = useSensors(
++    useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
++    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
++  );
++  const refresh = gt`Refresh all`;
++  return (
++    <Dialog
++      open
++      onOpenChange={(open, details) => {
++        if (open) return;
++        if (full) {
++          details.cancel();
++          setExpanded(null);
++        } else onClose();
++      }}
++    >
++      <DialogPopup
++        className={cn(
++          "h-[calc(100dvh-4rem)] overflow-hidden",
++          full ? "max-w-none" : "sm:max-w-6xl",
++        )}
++        showCloseButton={!full}
++      >
++        {!full && (
++          <div className="flex shrink-0 flex-wrap items-center gap-2 border-b px-3 py-3 pe-12 sm:ps-5">
++            <div className="min-w-0 flex-1 basis-36">
++              <DialogTitle>
++                <T>Dashboard</T>
++              </DialogTitle>
++              <div className="flex gap-x-2 text-xs text-muted-foreground">
++                <span className="truncate">{target.name}</span>
++                {target.environment && (
++                  <span className="max-w-1/2 shrink-0 truncate">{target.environment}</span>
++                )}
++              </div>
++            </div>
++            <div className="flex flex-wrap items-center gap-2">
++              {files && (
++                <IconButton
++                  size="icon"
++                  label={auto ? gt`Stop automatic refresh` : gt`Refresh files every minute`}
++                  variant={auto ? "secondary" : "ghost-muted"}
++                  aria-pressed={auto}
++                  disabled={offline}
++                  onClick={() => setAuto(!auto)}
++                >
++                  <TimerIcon />
++                </IconButton>
++              )}
++              <IconButton
++                size="icon"
++                label={refresh}
++                disabled={board.loading || board.busy}
++                onClick={() => void board.refresh()}
++              >
++                <RefreshIcon refreshing={board.loading || board.busy} />
++              </IconButton>
++              <Button
++                size="sm-multiline"
++                disabled={board.busy || offline}
++                onClick={() => setAdding(true)}
++              >
++                <PlusIcon />
++                <T>Add card</T>
++              </Button>
++            </div>
++          </div>
++        )}
++        {full && <DialogTitle className="sr-only">{full.title}</DialogTitle>}
++        {board.error && !adding && (
++          <div className="px-4 pt-2">
++            <BoardError error={board.error} />
++          </div>
++        )}
++        {board.loading && !cards.length ? (
++          <div className="m-auto">
++            <Spinner size="lg" />
++          </div>
++        ) : null}
++        {!cards.length && !board.loading && !board.error && (
++          <div className="m-auto flex flex-col items-center gap-2 px-5 text-center text-sm text-muted-foreground">
++            <LayoutDashboardIcon className="size-8" aria-hidden />
++            <T>Add a card or pin a preview from chat.</T>
++          </div>
++        )}
++        <div
++          className={cn(
++            "min-h-0 overflow-auto overscroll-contain",
++            cards.length > 0 && "flex-1",
++            !full && "p-3 sm:p-5",
++          )}
++        >
++          <DndContext
++            sensors={sensors}
++            collisionDetection={closestCenter}
++            onDragEnd={({ active, over }) => {
++              if (!over || active.id === over.id || board.busy || offline) return;
++              const to = cards.findIndex((card) => card.id === over.id);
++              if (to >= 0 && cards.some((card) => card.id === active.id))
++                void board.move(String(active.id), to);
++            }}
++          >
++            <SortableContext items={cards.map((card) => card.id)}>
++              <ol
++                className={cn(
++                  "grid grid-cols-1 gap-3",
++                  full ? "h-full grid-rows-1" : "md:grid-cols-2",
++                )}
++              >
++                {cards.map((card, index) => (
++                  <DashboardCard
++                    key={card.id}
++                    card={card}
++                    board={board}
++                    index={index}
++                    environmentId={target.project.environmentId}
++                    offline={offline}
++                    expanded={full?.id ?? null}
++                    onExpand={setExpanded}
++                  />
++                ))}
++              </ol>
++            </SortableContext>
++          </DndContext>
++        </div>
++        {adding && <CardDialog board={board} onClose={() => setAdding(false)} />}
++      </DialogPopup>
++    </Dialog>
++  );
++}
++
++function CardEditor({ board, card, index }: { board: Board; card: BoardCard; index: number }) {
++  const gt = useGT();
++  const [changing, setChanging] = useState(false);
++  const labels = {
++    half: gt`Half`,
++    full: gt`Full`,
++    small: gt`Small`,
++    medium: gt`Medium`,
++    large: gt`Large`,
++  };
++  return (
++    <div className="flex flex-wrap items-center gap-2 border-y border-border/60 bg-muted/30 px-2 py-2 pointer-coarse:gap-4">
++      {card.source._tag === "file" && (
++        <code className="w-full wrap-anywhere text-xs text-muted-foreground">
++          {card.source.path}
++        </code>
++      )}
++      <div
++        role="group"
++        aria-label={gt`Card width`}
++        className="flex flex-wrap gap-1 pointer-coarse:gap-3"
++      >
++        {(["half", "full"] as const).map((width) => (
++          <IconButton
++            label={labels[width]}
++            key={width}
++            variant={width === card.width ? "default" : "ghost-muted"}
++            aria-pressed={width === card.width}
++            disabled={board.busy}
++            onClick={() => {
++              if (width !== card.width) void board.resize(card.id, width, card.height);
++            }}
++          >
++            {width === "half" ? <Columns2Icon /> : <RectangleHorizontalIcon />}
++          </IconButton>
++        ))}
++      </div>
++      <div
++        role="group"
++        aria-label={gt`Card height`}
++        className="flex flex-wrap gap-1 pointer-coarse:gap-3"
++      >
++        {(["small", "medium", "large"] as const).map((height) => (
++          <IconButton
++            label={labels[height]}
++            key={height}
++            variant={height === card.height ? "default" : "ghost-muted"}
++            aria-pressed={height === card.height}
++            disabled={board.busy}
++            onClick={() => {
++              if (height !== card.height) void board.resize(card.id, card.width, height);
++            }}
++          >
++            <span
++              aria-hidden
++              className={cn(
++                "w-4 rounded-xs border-2 border-current",
++                height === "small" ? "h-1.5" : height === "medium" ? "h-2.5" : "h-4",
++              )}
++            />
++          </IconButton>
++        ))}
++      </div>
++      <div className="ms-auto flex flex-wrap items-center gap-1 pointer-coarse:gap-4">
++        <IconButton label={gt`Edit source`} disabled={board.busy} onClick={() => setChanging(true)}>
++          <FilePenLineIcon />
++        </IconButton>
++        {changing && <CardDialog card={card} board={board} onClose={() => setChanging(false)} />}
++        <IconButton
++          variant="ghost"
++          label={gt`Move earlier`}
++          disabled={board.busy || index === 0}
++          onClick={() => void board.move(card.id, index - 1)}
++        >
++          <ArrowUpIcon />
++        </IconButton>
++        <IconButton
++          variant="ghost"
++          label={gt`Move later`}
++          disabled={board.busy || index === board.cards.length - 1}
++          onClick={() => void board.move(card.id, index + 1)}
++        >
++          <ArrowDownIcon />
++        </IconButton>
++        <IconButton
++          variant="ghost-destructive"
++          label={gt`Remove card`}
++          disabled={board.busy}
++          onClick={async () => {
++            if (
++              await requestConfirmDialog(gt`Remove “${{ name: card.title }}” from the dashboard?`, {
++                variant: "destructive",
++              })
++            )
++              await board.remove(card.id);
++          }}
++        >
++          <Trash2Icon />
++        </IconButton>
++      </div>
++    </div>
++  );
++}
++
++const heights = { small: "h-44", medium: "h-72", large: "h-[28rem]" };
++const metricHeights = { small: "min-h-12", medium: "min-h-20", large: "min-h-32" };
++
++function DashboardCard({
++  board,
++  card,
++  index,
++  environmentId,
++  expanded,
++  onExpand,
++  offline,
++}: {
++  board: Board;
++  card: BoardCard;
++  index: number;
++  environmentId: BoardProject["environmentId"];
++  expanded: string | null;
++  onExpand: (id: string | null) => void;
++  offline: boolean;
++}) {
++  const gt = useGT();
++  const timestamp = useClientSettings((settings) => settings.timestampFormat);
++  const [editing, setEditing] = useState(false);
++  const full = expanded === card.id;
++  const locked = offline || board.busy;
++  const draggable = !expanded && !locked && board.cards.length > 1;
++  const {
++    attributes,
++    listeners,
++    setNodeRef,
++    setActivatorNodeRef,
++    transform,
++    transition,
++    isDragging,
++  } = useSortable({ id: card.id, disabled: !draggable });
++  const press = useRef<{ timer: number; x: number; y: number } | null>(null);
++  function cancelPress() {
++    if (press.current) window.clearTimeout(press.current.timer);
++    press.current = null;
++  }
++  function startPress(event: PointerEvent<HTMLLIElement>) {
++    if (
++      !event.isPrimary ||
++      event.button !== 0 ||
++      full ||
++      offline ||
++      (event.target as Element).closest('button,a,input,textarea,iframe,[role="slider"]')
++    )
++      return;
++    cancelPress();
++    press.current = {
++      x: event.clientX,
++      y: event.clientY,
++      timer: window.setTimeout(() => {
++        press.current = null;
++        setEditing(true);
++      }, 500),
++    };
++  }
++  const setCardRef = useStableCallback((node: HTMLLIElement | null) => {
++    setNodeRef(node);
++    if (!node) cancelPress();
++  });
++  const edit = editing ? gt`Done` : gt`Edit card`;
++  const expand = full ? gt`Exit full screen` : gt`Open full screen`;
++  const refresh = gt`Refresh card`;
++  const date = new Date(card.updatedAt);
++  const iso = card.updatedAt > 0 && Number.isFinite(date.getTime()) ? date.toISOString() : null;
++  const updated = iso && formatDateTimeTimestamp(iso, timestamp);
++  return (
++    <li
++      ref={setCardRef}
++      style={{ transform: CSS.Translate.toString(transform), transition }}
++      className={cn(
++        "min-w-0 min-h-0",
++        !full && card.width === "full" && "md:col-span-2",
++        expanded && !full && "hidden",
++        isDragging && "relative z-10 shadow-lg",
++      )}
++      onPointerDown={startPress}
++      onPointerUp={cancelPress}
++      onPointerLeave={cancelPress}
++      onPointerCancel={cancelPress}
++      onPointerMove={(event) => {
++        const origin = press.current;
++        if (origin && Math.hypot(origin.x - event.clientX, origin.y - event.clientY) > 8)
++          cancelPress();
++      }}
++    >
++      <article
++        aria-label={card.title}
++        className={cn(
++          "flex min-w-0 flex-col overflow-hidden bg-background",
++          full ? "h-full" : "rounded-xl border shadow-xs",
++        )}
++      >
++        <header className="flex flex-wrap items-center gap-1 px-2 py-2 pointer-coarse:gap-y-3">
++          {board.cards.length > 1 && !full && (
++            <button
++              type="button"
++              ref={setActivatorNodeRef}
++              {...attributes}
++              {...listeners}
++              disabled={!draggable}
++              aria-label={gt`Reorder ${{ title: card.title }}, position ${{ position: index + 1 }}`}
++              className="flex size-8 shrink-0 cursor-grab touch-none items-center justify-center rounded-md text-muted-foreground hover:bg-muted focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring active:cursor-grabbing sm:size-6"
++            >
++              <GripVerticalIcon className="size-4" />
++            </button>
++          )}
++          <div className="min-w-0 flex-1 basis-24 px-1">
++            <SharedTooltipTrigger
++              label={card.title}
++              render={
++                <h3
++                  className={cn(
++                    "font-medium text-sm",
++                    full ? "line-clamp-2 wrap-anywhere" : "truncate",
++                  )}
++                />
++              }
++            >
++              {card.title}
++            </SharedTooltipTrigger>
++            <div className="flex min-w-0 flex-wrap items-center gap-x-1 text-xs text-muted-foreground">
++              {card.stale && (
++                <span
++                  role="status"
++                  className="inline-flex items-center gap-1 text-warning-foreground"
++                >
++                  <TriangleAlertIcon aria-hidden className="size-3" />
++                  <T>Refresh failed</T>
++                </span>
++              )}
++              {iso && updated && (
++                <SharedTooltipTrigger
++                  label={updated}
++                  render={
++                    <time
++                      className="truncate tabular-nums"
++                      aria-label={gt`Updated ${{ updated }}`}
++                      dateTime={iso}
++                    />
++                  }
++                >
++                  {full ? updated : <RelativeTime timestamp={iso} />}
++                </SharedTooltipTrigger>
++              )}
++            </div>
++          </div>
++          <div className="ms-auto flex flex-wrap items-center gap-1 pointer-coarse:gap-4">
++            {!full && (
++              <IconButton
++                variant={editing ? "secondary" : "ghost-muted"}
++                disabled={offline}
++
++                label={edit}
++                aria-expanded={editing}
++                onClick={() => setEditing(!editing)}
++              >
++                {editing ? <CheckIcon /> : <PencilIcon />}
++              </IconButton>
++            )}
++            <IconButton
++              label={refresh}
++              disabled={locked}
++              onClick={() => void board.refresh(card.id)}
++            >
++              <RefreshIcon />
++            </IconButton>
++            <IconButton label={expand} onClick={() => onExpand(full ? null : card.id)}>
++              {full ? <Minimize2Icon /> : <Maximize2Icon />}
++            </IconButton>
++          </div>
++        </header>
++        {editing && !full && !offline && <CardEditor board={board} card={card} index={index} />}
++        <div
++          className={cn(
++            "flex min-h-0 min-w-0 flex-col overflow-auto p-3 pt-1 [&>*]:shrink-0",
++            full
++              ? "flex-1"
++              : card.content?._tag === "metric" || card.content?._tag === "status"
++                ? metricHeights[card.height]
++                : heights[card.height],
++          )}
++        >
++          <Suspense
++            fallback={
++              <span className="m-auto">
++                <Spinner size="md" />
++              </span>
++            }
++          >
++            <DashboardContent card={card} environmentId={environmentId} />
++          </Suspense>
++        </div>
++      </article>
++    </li>
++  );
++}
+--- a/apps/web/src/components/ChatView.tsx
++++ b/apps/web/src/components/ChatView.tsx
+@@ -4482,6 +4482,7 @@
+                     contextWindow: activeContextWindow,
+                   }}
+                   piContext={piContext}
++                  piProjection={piContext ? serverProjection : null}
+                   taskList={detailsTaskList}
+                 />
+
+--- a/apps/web/src/components/Sidebar.tsx
++++ b/apps/web/src/components/Sidebar.tsx
+@@ -180,6 +180,7 @@
+ import { cn } from "~/lib/utils";
+ import { ProjectEnvironmentBadge } from "./ProjectEnvironmentBadge";
+ import { ProjectRowActions } from "./ProjectComboboxRow";
++import { DashboardEntry, ProjectDashboard, type DashboardTarget } from "../ProjectDashboard";
+ import {
+   buildDraftActionMenuItems,
+   buildThreadActionMenuItems,
+@@ -1333,16 +1334,30 @@
+       openProjectSettings(projectGroup);
+     },
+   );
+-  const startThreadInProjectFolder = useStableCallback((group: SidebarProjectSnapshot) => {
+-    if (isMobile) setOpenMobile(false);
+-    const [entry] = buildSidebarProjectPickerEntries({
+-      groups: [group],
++  const [dashboard, setDashboard] = useState<DashboardTarget | null>(null);
++  const projectTargets = new Map(
++    buildSidebarProjectPickerEntries({
++      groups: projectGroups,
+       preferredProjectRef: resolveThreadActionProjectRef({
+         ...newThreadContext,
+         activeThread: newThreadContext.activeThread ?? undefined,
+       }),
++    }).map(({ group, targetProject }) => [group.projectKey, targetProject] as const),
++  );
++  const openDashboard = useStableCallback((group: SidebarProjectSnapshot) => {
++    const target = projectTargets.get(group.projectKey);
++    if (!target) return;
++    suppressNextScopeChangeRef.current = true;
++    dispatchProjectScopeMenu({ type: "open-changed", open: false });
++    setDashboard({
++      project: scopeProjectRef(target.environmentId, target.id),
++      name: group.displayName,
++      environment: target.environmentLabel,
+     });
+-    const target = entry?.targetProject ?? group;
++  });
++  const startThreadInProjectFolder = useStableCallback((group: SidebarProjectSnapshot) => {
++    if (isMobile) setOpenMobile(false);
++    const target = projectTargets.get(group.projectKey) ?? group;
+     void handleNewThread(scopeProjectRef(target.environmentId, target.id));
+   });
+   const handleProjectFolderContextMenu = useStableCallback(
+@@ -1350,6 +1365,7 @@
+       group: SidebarProjectSnapshot,
+       position: { x: number; y: number },
+       source: ContextMenuSource,
++      canOpenDashboard: boolean,
+     ) => {
+       const api = readLocalApi();
+       if (!api) return;
+@@ -1358,6 +1374,7 @@
+           api.contextMenu.show(
+             [
+               { id: "new-thread", label: gt`New thread` },
++              ...(canOpenDashboard ? [{ id: "dashboard", label: gt`Dashboard` }] : []),
+               { id: "copy-path", label: gt`Copy path` },
+               ...(canPinProject(group)
+                 ? [
+@@ -1384,6 +1401,9 @@
+           case "unpin":
+             setProjectGroupPinned(group, clicked.value === "pin");
+             return;
++          case "dashboard":
++            openDashboard(group);
++            return;
+           case "project-settings":
+             openProjectSettings(group);
+             return;
+@@ -3253,6 +3273,7 @@
+   return (
+     <SidebarFolderDrop>
+       <SidebarChromeHeader isElectron={isElectron} />
++      {dashboard && <ProjectDashboard target={dashboard} onClose={() => setDashboard(null)} />}
+       <SidebarContent
+         ref={sidebarContentRef}
+         className="min-h-full"
+@@ -3371,6 +3392,20 @@
+                         }
+                         const scopeKey = highlightedProjectScopeKeyRef.current;
+                         const project = scopeKey ? projectGroupByScopeKey.get(scopeKey) : null;
++                        if (project && event.altKey && event.key === "Enter") {
++                          const row = event.currentTarget.getAttribute("aria-activedescendant");
++                          const action =
++                            row &&
++                            document
++                              .getElementById(row)
++                              ?.querySelector<HTMLButtonElement>("[data-open-dashboard]");
++                          if (action) {
++                            event.preventDefault();
++                            event.stopPropagation();
++                            action.click();
++                            return;
++                          }
++                        }
+                         // The thread pin shortcut pins the highlighted project here.
+                         if (
+                           project &&
+@@ -3473,19 +3508,31 @@
+                                   ) : null
+                                 }
+                                 settings={
+-                                  <Button
+-                                    size="icon-xs"
+-                                    variant="ghost-muted"
+-                                    tabIndex={-1}
+-                                    aria-hidden="true"
+-                                    title={gt`Project settings for ${{ project: project.displayName }}`}
+-                                    onPointerDown={(event) => event.stopPropagation()}
+-                                    onClick={(event) => {
+-                                      void handleProjectSettings(event, project);
+-                                    }}
+-                                  >
+-                                    <SettingsIcon className="size-3.5" />
+-                                  </Button>
++                                  <>
++                                    <span className="flex empty:hidden pointer-coarse:me-4">
++                                      <DashboardEntry
++                                        environmentId={
++                                          projectTargets.get(project.projectKey)?.environmentId ??
++                                          null
++                                        }
++                                        name={project.displayName}
++                                        onOpen={() => openDashboard(project)}
++                                      />
++                                    </span>
++                                    <Button
++                                      size="icon-xs"
++                                      variant="ghost-muted"
++                                      tabIndex={-1}
++                                      aria-hidden="true"
++                                      title={gt`Project settings for ${{ project: project.displayName }}`}
++                                      onPointerDown={(event) => event.stopPropagation()}
++                                      onClick={(event) => {
++                                        void handleProjectSettings(event, project);
++                                      }}
++                                    >
++                                      <SettingsIcon className="size-3.5" />
++                                    </Button>
++                                  </>
+                                 }
+                               />
+                             ) : (
+@@ -3854,6 +3901,9 @@
+                               hiddenThreads={folder.hiddenThreads}
+                               onToggle={toggleProjectFolder}
+                               onNewThread={startThreadInProjectFolder}
++                              dashboardEnvironmentId={
++                                projectTargets.get(folder.group.projectKey)?.environmentId ?? null
++                              }
+                               onContextMenu={handleProjectFolderContextMenu}
+                             />,
+                           );
+--- a/apps/web/src/components/chat/HtmlRenderFrame.tsx
++++ b/apps/web/src/components/chat/HtmlRenderFrame.tsx
+@@ -9,6 +9,7 @@
+ import { Maximize2Icon } from "lucide-react";
+ import { useEffect, useState } from "react";
+
++import { DashboardPinButton } from "~/DashboardPinButton";
+ import { useAssetUrlRefresh } from "~/assets/assetUrls";
+ import { useLongLivedAssetUrl } from "~/assets/longLivedAssetUrls";
+
+@@ -37,6 +38,7 @@
+ export function HtmlRenderFrame(props: {
+   readonly environmentId: EnvironmentId;
+   readonly htmlRender: HtmlRenderReference;
++  readonly dashboard?: boolean;
+   readonly threadRef: ScopedThreadRef | undefined;
+   readonly onFullscreenChange?: (fullscreen: boolean) => void;
+ }) {
+@@ -99,38 +101,52 @@
+             }}
+             onFullscreenChange={onFullscreenChange}
+           />
+-          <div className="absolute end-2 top-2 flex gap-1 opacity-0 transition-opacity duration-150 focus-within:opacity-100 group-hover/html-render:opacity-100 pointer-coarse:opacity-100">
+-            <SharedTooltipTrigger
+-              render={
+-                <Button
+-                  aria-label={gt`Open full screen`}
+-                  size="icon-xs"
+-                  variant="glass"
+-                  onClick={async () => {
+-                    const url =
+-                      loaded !== null && loaded.expiresAt - Date.now() > MIN_URL_LIFE_MS
+-                        ? src
+-                        : await refresh().catch(() => null);
+-                    if (url !== null) setExpandedSrc(url);
+-                    else
+-                      toastManager.add({
+-                        type: "error",
+-                        title: gt`Page unavailable`,
+-                        description: gt`Reconnect to the environment and try again.`,
+-                      });
++          {!props.dashboard && (
++            <div className="absolute end-2 top-2 flex gap-1 opacity-0 transition-opacity duration-150 focus-within:opacity-100 group-hover/html-render:opacity-100 pointer-coarse:gap-5 pointer-coarse:opacity-100">
++              {props.threadRef && (
++                <DashboardPinButton
++                  threadRef={props.threadRef}
++                  title={title}
++                  source={{
++                    _tag: "html",
++                    threadId: props.threadRef.threadId,
++                    attachmentId,
++                    height: props.htmlRender.height,
+                   }}
+                 />
+-              }
+-              label={
+-                <>
+-                  <T>Open full screen</T>
+-                </>
+-              }
+-              side="left"
+-            >
+-              <Maximize2Icon className="size-3.5" />
+-            </SharedTooltipTrigger>
+-          </div>
++              )}
++              <SharedTooltipTrigger
++                render={
++                  <Button
++                    aria-label={gt`Open full screen`}
++                    size="icon-xs"
++                    variant="glass"
++                    onClick={async () => {
++                      const url =
++                        loaded !== null && loaded.expiresAt - Date.now() > MIN_URL_LIFE_MS
++                          ? src
++                          : await refresh().catch(() => null);
++                      if (url !== null) setExpandedSrc(url);
++                      else
++                        toastManager.add({
++                          type: "error",
++                          title: gt`Page unavailable`,
++                          description: gt`Reconnect to the environment and try again.`,
++                        });
++                    }}
++                  />
++                }
++                label={
++                  <>
++                    <T>Open full screen</T>
++                  </>
++                }
++                side="left"
++              >
++                <Maximize2Icon className="size-3.5" />
++              </SharedTooltipTrigger>
++            </div>
++          )}
+           {expandedSrc !== null ? (
+             <HtmlRenderDialog
+               src={expandedSrc}
+--- /dev/null
++++ b/apps/web/src/components/chat/PiContextInspector.browser.test.tsx
+@@ -0,0 +1,65 @@
++import type { PiContextUsage } from "@t3tools/contracts";
++import { expect, it } from "vite-plus/test";
++import { page, userEvent } from "vite-plus/test/browser";
++import "../../index.css";
++import { render } from "../../../test/render";
++import { PiContextRow } from "./PiContextRow";
++
++const parts = { system: 20, tools: 10, history: 50, results: 15, summaries: 5, other: 0 };
++const usage: PiContextUsage = {
++  version: 1,
++  tokens: 100,
++  contextWindow: 200,
++  toolCount: 3,
++  parts,
++  active: 4,
++  history: 12,
++  autoCompact: true,
++  sources: [{ kind: "results", label: "Read", tokens: 15, file: "overview.ts" }],
++  snapshots: [
++    {
++      at: 1000,
++      tokens: 90,
++      contextWindow: 200,
++      parts: { ...parts, results: 5 },
++      sources: [{ kind: "results", label: "Search", tokens: 5 }],
++    },
++  ],
++};
++const button = (name: string) => page.getByRole("button", { name, exact: true });
++
++it("opens the Pi meter, drills into a source and replays it across snapshots", async () => {
++  await using view = await render(<PiContextRow usage={usage} />);
++  await page.getByRole("button", { name: /Inspect context/ }).click();
++  await button("Previous point").click();
++  await expect.element(page.getByText("Snapshot", { exact: true })).toBeVisible();
++  await button("Next point").click();
++  await button("Open context graph").click();
++  await page.getByRole("button", { name: /Tool results/ }).click();
++  await page.getByRole("button", { name: /Read/ }).click();
++  await expect.element(page.getByText("overview.ts", { exact: true })).toBeVisible();
++  await button("Zoom in").click();
++  await button("Reset view").click();
++  await button("Replay history").click();
++  await expect.element(page.getByRole("button", { name: /Search/ })).toBeVisible();
++  await expect.element(page.getByRole("button", { name: /Read/ })).toBeVisible();
++  await button("Back to details").click();
++  await button("Close").click();
++  await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
++  expect(view.container.querySelector("details")?.open).toBe(false);
++});
++
++it("prevents navigation to invalid ranges and supports a single-point inspection", async () => {
++  await using view = await render(<PiContextRow usage={usage} />);
++  await page.getByRole("button", { name: /Inspect context/ }).click();
++  await button("Range").click();
++  const first = page.getByLabelText("First point");
++  await userEvent.fill(first, "9");
++  await expect.element(button("Open context graph")).toBeDisabled();
++  await userEvent.fill(first, "2");
++  await button("Open context graph").click();
++  await expect.element(button("Replay history")).toBeDisabled();
++  await button("Close").click();
++  await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
++  expect(view.container.querySelector("details")?.open).toBe(false);
++});
+--- /dev/null
++++ b/apps/web/src/components/chat/PiContextInspector.tsx
+@@ -0,0 +1,567 @@
++import type { ThreadStructure } from "@t3tools/client-runtime/state/models";
++import type { MessageId, PiContextUsage } from "@t3tools/contracts";
++import { useGT, useLocale, useMessages } from "gt-react";
++import {
++  ArrowUpRightIcon,
++  ChevronLeftIcon,
++  ChevronRightIcon,
++  MinusIcon,
++  NetworkIcon,
++  PauseIcon,
++  PlayIcon,
++  PlusIcon,
++  ScanIcon,
++  XIcon,
++} from "lucide-react";
++import { useEffect, useMemo, useRef, useState } from "react";
++import {
++  contextGraph,
++  contextHistory,
++  contextKinds,
++  contextLabels,
++  contextNumber,
++  contextTime,
++  contextInterval,
++  contextView,
++  graphSize,
++  initialContextView,
++  pointTitle,
++  contextPercent,
++  editSummary,
++  partShare,
++  type ContextPoint,
++  type ContextFocus,
++  type ContextTurn,
++} from "@t3tools/client-runtime/state/context-inspector";
++import { Button } from "../ui/button";
++import { Dialog, DialogPopup, DialogTitle } from "../ui/dialog";
++import { Input } from "../ui/input";
++
++const tone = {
++  system: "bg-violet-500",
++  tools: "bg-amber-500",
++  history: "bg-sky-500",
++  results: "bg-emerald-500",
++  summaries: "bg-rose-500",
++  other: "bg-muted-foreground",
++};
++const home = { x: 0, y: 0, scale: 1 };
++
++type Jump = (id: MessageId) => void;
++function TurnLink({ turn, jump }: { turn: ContextTurn; jump: Jump }) {
++  const gt = useGT();
++  return (
++    <Button variant="ghost" size="xs" onClick={() => jump(turn.userMessageId)}>
++      {gt`Turn ${{ number: turn.ordinal }}`}
++      <ArrowUpRightIcon />
++    </Button>
++  );
++}
++
++function Graph({
++  point,
++  focus,
++  inspect,
++}: {
++  point: ContextPoint;
++  focus: ContextFocus;
++  inspect: (focus: ContextFocus) => void;
++}) {
++  const gt = useGT();
++  const m = useMessages();
++  const [view, setView] = useState(home);
++  const drag = useRef<{ x: number; y: number } | null>(null);
++  const pinch = useRef<number | null>(null);
++  const { nodes, active, page, pages, root, sourceCount } = contextGraph(point, focus, m);
++  const zoom = (factor: number) =>
++    setView((v) => ({ ...v, scale: Math.max(0.5, Math.min(3, v.scale * factor)) }));
++  return (
++    <>
++      <div className="relative min-h-32 flex-1 overflow-hidden bg-muted/25">
++        <div
++          className="absolute inset-0 flex touch-none items-center justify-center overflow-hidden select-none cursor-grab active:cursor-grabbing"
++          onTouchMove={(event) => {
++            const [a, b] = [event.touches[0], event.touches[1]];
++            if (!a || !b) return;
++            drag.current = null;
++            const distance = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
++            if (pinch.current) zoom(distance / pinch.current);
++            pinch.current = distance;
++          }}
++          onTouchEnd={() => {
++            pinch.current = null;
++          }}
++          onTouchCancel={() => {
++            pinch.current = null;
++          }}
++          onPointerDown={(e) => {
++            if (e.button !== 0 || (e.target instanceof Element && e.target.closest("button")))
++              return;
++            e.currentTarget.setPointerCapture(e.pointerId);
++            drag.current = { x: e.clientX - view.x, y: e.clientY - view.y };
++          }}
++          onPointerMove={(e) => {
++            if (!drag.current || !e.currentTarget.hasPointerCapture(e.pointerId)) return;
++            setView({ ...view, x: e.clientX - drag.current.x, y: e.clientY - drag.current.y });
++          }}
++          onLostPointerCapture={() => {
++            drag.current = null;
++          }}
++          onWheel={(e) => zoom(e.deltaY > 0 ? 0.9 : 1.1)}
++        >
++          <div
++            className="relative aspect-[360/290] w-[min(96%,56rem,76dvh)] shrink-0"
++            style={{
++              transform: "translate(" + view.x + "px," + view.y + "px) scale(" + view.scale + ")",
++            }}
++          >
++            <svg
++              viewBox="0 0 360 290"
++              aria-hidden
++              className="absolute inset-0 size-full stroke-muted-foreground/50"
++            >
++              {nodes.slice(1).map((node) => (
++                <line
++                  key={node.x + "," + node.y}
++                  x1="180"
++                  y1="145"
++                  x2={node.x}
++                  y2={node.y}
++                  vectorEffect="non-scaling-stroke"
++                />
++              ))}
++            </svg>
++            {nodes.map((node, index) => (
++              <button
++                type="button"
++                key={index}
++                className={
++                  "absolute flex min-h-12 w-[29%] -translate-x-1/2 -translate-y-1/2 cursor-pointer flex-col items-center justify-center rounded-xl border px-1 py-1.5 text-xs shadow-sm outline-none hover:border-foreground/60 focus-visible:ring-2 focus-visible:ring-ring sm:text-sm " +
++                  (active === node ? "border-primary bg-accent" : "bg-popover")
++                }
++                style={{
++                  left: (node.x * 100) / graphSize.width + "%",
++                  top: (node.y * 100) / graphSize.height + "%",
++                  width: 29 * node.size + "%",
++                }}
++                aria-pressed={active === node}
++                title={node.label}
++                onClick={() => inspect(node.focus)}
++              >
++                <span className="flex w-full items-center justify-center gap-1">
++                  {node.kind && (
++                    <span
++                      style={{ width: node.radius * 2, height: node.radius * 2 }}
++                      className={"shrink-0 rounded-full " + tone[node.kind]}
++                    />
++                  )}
++                  <span className="truncate">{node.label}</span>
++                </span>
++                <span className="font-medium tabular-nums">
++                  {node.kind && "≈"}
++                  {contextNumber(node.tokens)}
++                </span>
++              </button>
++            ))}
++          </div>
++        </div>
++      </div>
++      <div className="flex flex-wrap items-center gap-1 border-t px-3 py-2">
++        {root.kind && (
++          <Button variant="outline" size="sm" onClick={() => inspect({})}>
++            <ChevronLeftIcon />
++            {gt`Context`}
++          </Button>
++        )}
++        {pages > 1 && (
++          <>
++            <Button
++              variant="ghost"
++              size="icon-sm"
++              aria-label={gt`Previous sources`}
++              disabled={page === 0}
++              onClick={() => inspect({ ...root.focus, page: page - 1 })}
++            >
++              <ChevronLeftIcon />
++            </Button>
++            <span className="text-xs tabular-nums">
++              {page + 1} / {pages}
++            </span>
++            <Button
++              variant="ghost"
++              size="icon-sm"
++              aria-label={gt`Next sources`}
++              disabled={page + 1 === pages}
++              onClick={() => inspect({ ...root.focus, page: page + 1 })}
++            >
++              <ChevronRightIcon />
++            </Button>
++          </>
++        )}
++        <div className="flex-1" />
++        <Button variant="ghost" size="icon-sm" aria-label={gt`Zoom out`} onClick={() => zoom(0.8)}>
++          <MinusIcon />
++        </Button>
++        <Button variant="ghost" size="sm" aria-label={gt`Reset view`} onClick={() => setView(home)}>
++          <ScanIcon />
++          {Math.round(view.scale * 100)}%
++        </Button>
++        <Button variant="ghost" size="icon-sm" aria-label={gt`Zoom in`} onClick={() => zoom(1.25)}>
++          <PlusIcon />
++        </Button>
++      </div>
++      <div className="max-h-24 overflow-auto px-4 pb-3 text-sm wrap-anywhere" aria-live="polite">
++        <b>{active.label}</b> · {active.kind && "≈"}
++        {active.tokens?.toLocaleString() ?? "—"} {gt`tokens`}
++        {active.file && <span className="ms-2 font-mono text-xs">{active.file}</span>}
++        {!point.parts ? (
++          <span> · {gt`No breakdown recorded`}</span>
++        ) : root.kind && !sourceCount ? (
++          <span> · {gt`No sources recorded`}</span>
++        ) : null}
++      </div>
++    </>
++  );
++}
++
++export default function PiContextInspector({
++  usage,
++  projection,
++  onClose,
++  onJump,
++}: {
++  usage: PiContextUsage;
++  projection: ThreadStructure | null;
++  onClose: () => void;
++  onJump: Jump;
++}) {
++  const gt = useGT();
++  const m = useMessages();
++  const locale = useLocale();
++  const { points, edits } = useMemo(() => contextHistory(usage, projection), [usage, projection]);
++  const [state, set] = useState(initialContextView);
++  const timeline = contextView(points, state);
++  const { point, cursor, start, end } = timeline;
++  const labels = contextLabels(m);
++  const { graph, playing, range } = state;
++  const close = () => (graph ? set(timeline.showGraph(false)) : onClose());
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- advance only while the user is playing the graph
++  useEffect(() => {
++    if (!playing) return;
++    const timer = setTimeout(
++      () =>
++        set((current) => {
++          const frame = contextView(points, current);
++          return frame.select(frame.cursor + 1, true);
++        }),
++      1200,
++    );
++    return () => clearTimeout(timer);
++  }, [playing, points, cursor]);
++  const navigation = (
++    <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-xs tabular-nums">
++      <div className="flex flex-wrap items-center gap-2">
++        <span>{pointTitle(point, m)}</span>
++        {point.at !== null && (
++          <span className="text-muted-foreground">{contextTime(point.at, locale)}</span>
++        )}
++        {point.turn && <TurnLink turn={point.turn} jump={onJump} />}
++      </div>
++      <div className="flex items-center gap-1">
++        <Button
++          variant="ghost"
++          size="icon-sm"
++          disabled={cursor === start}
++          aria-label={gt`Previous point`}
++          onClick={() => set(timeline.select(cursor - 1))}
++        >
++          <ChevronLeftIcon />
++        </Button>
++        <span>
++          {cursor + 1} / {points.length}
++        </span>
++        <Button
++          variant="ghost"
++          size="icon-sm"
++          disabled={cursor === end}
++          aria-label={gt`Next point`}
++          onClick={() => set(timeline.select(cursor + 1))}
++        >
++          <ChevronRightIcon />
++        </Button>
++        {graph && (
++          <Button
++            variant="outline"
++            size="icon-sm"
++            aria-label={playing ? gt`Pause replay` : gt`Replay history`}
++            disabled={!timeline.canPlay}
++            onClick={() => set(timeline.play())}
++          >
++            {playing ? <PauseIcon /> : <PlayIcon />}
++          </Button>
++        )}
++      </div>
++    </div>
++  );
++  return (
++    <Dialog
++      open
++      onOpenChange={(open) => {
++        if (!open) close();
++      }}
++    >
++      <DialogPopup
++        showCloseButton={false}
++        bottomStickOnMobile={false}
++        className={
++          graph
++            ? "fixed inset-0 row-start-auto h-dvh max-h-none max-w-none overflow-auto rounded-none bg-background pt-[var(--native-titlebar-height,0px)]"
++            : "max-h-[90dvh] max-w-xl overflow-hidden"
++        }
++      >
++        <div className="flex items-center gap-2 border-b px-4 py-3">
++          {graph && (
++            <Button variant="ghost" size="icon-sm" aria-label={gt`Back to details`} onClick={close}>
++              <ChevronLeftIcon />
++            </Button>
++          )}
++          <DialogTitle className="min-w-0 flex-1 text-base">
++            {graph ? gt`Context graph` : gt`Pi context`}
++          </DialogTitle>
++          {!graph && (
++            <Button
++              variant="outline"
++              size="icon-sm"
++              disabled={!timeline.valid}
++              aria-label={gt`Open context graph`}
++              title={gt`Open context graph`}
++              onClick={() => set(timeline.showGraph(true))}
++            >
++              <NetworkIcon />
++            </Button>
++          )}
++          <Button variant="ghost" size="icon-sm" aria-label={gt`Close`} onClick={onClose}>
++            <XIcon />
++          </Button>
++        </div>
++        {graph ? (
++          <>
++            <div className="px-4 py-2">{navigation}</div>
++            <Graph
++              point={point}
++              focus={state.focus}
++              inspect={(focus) => set({ ...state, focus, playing: false })}
++            />
++          </>
++        ) : (
++          <div className="space-y-4 overflow-y-auto overscroll-contain p-4 text-sm">
++            <div className="flex flex-wrap items-center justify-between gap-2">
++              <div className="tabular-nums">
++                <b className="text-xl">{point.tokens?.toLocaleString(locale) ?? "—"}</b>
++                <span className="text-muted-foreground">
++                  {" "}
++                  / {contextNumber(point.contextWindow)} ·{" "}
++                  {contextPercent(point.tokens, point.contextWindow)}
++                </span>
++              </div>
++              <div className="flex gap-1">
++                <Button
++                  variant={range === "recent" ? "outline" : "ghost"}
++                  size="xs"
++                  aria-pressed={range === "recent"}
++                  onClick={() => set(timeline.setRange("recent"))}
++                >{gt`Recent`}</Button>
++                <Button
++                  variant={range === "all" ? "outline" : "ghost"}
++                  size="xs"
++                  aria-pressed={range === "all"}
++                  onClick={() => set(timeline.setRange("all"))}
++                >{gt`All`}</Button>
++                <Button
++                  variant={typeof range === "object" ? "outline" : "ghost"}
++                  size="xs"
++                  aria-pressed={typeof range === "object"}
++                  onClick={() =>
++                    set(timeline.setRange({ from: String(start + 1), to: String(end + 1) }))
++                  }
++                >{gt`Range`}</Button>
++              </div>
++            </div>
++            {typeof range === "object" && (
++              <div className="flex items-center gap-2 text-xs">
++                {gt`Points`}
++                {(["from", "to"] as const).map((key) => (
++                  <Input
++                    key={key}
++                    size="compact"
++                    type="number"
++                    min={1}
++                    max={points.length}
++                    aria-invalid={!timeline.valid}
++                    aria-label={key === "from" ? gt`First point` : gt`Last point`}
++                    value={range[key]}
++                    onChange={(e) => set(timeline.setRange({ ...range, [key]: e.target.value }))}
++                  />
++                ))}
++                <span className="whitespace-nowrap">1 – {points.length}</span>
++              </div>
++            )}
++            {typeof range === "object" && timeline.valid && (
++              <div className="text-xs text-muted-foreground">
++                {contextInterval(points, start, end, locale, m)}
++              </div>
++            )}
++            {timeline.valid ? (
++              <div>
++                <div
++                  role="slider"
++                  tabIndex={0}
++                  aria-label={gt`Context history`}
++                  aria-valuemin={start + 1}
++                  aria-valuemax={end + 1}
++                  aria-valuenow={cursor + 1}
++                  aria-valuetext={pointTitle(point, m) + " · " + contextNumber(point.tokens)}
++                  className="relative mb-1 h-28 cursor-crosshair touch-pan-y rounded-lg bg-muted/40 outline-none focus-visible:ring-2 focus-visible:ring-ring"
++                  onKeyDown={(event) => {
++                    const index = {
++                      ArrowLeft: cursor - 1,
++                      ArrowDown: cursor - 1,
++                      ArrowRight: cursor + 1,
++                      ArrowUp: cursor + 1,
++                      Home: start,
++                      End: end,
++                    }[event.key];
++                    if (index === undefined) return;
++                    event.preventDefault();
++                    set(timeline.select(index));
++                  }}
++                  onClick={(event) => {
++                    const box = event.currentTarget.getBoundingClientRect();
++                    set(timeline.select(timeline.indexAt((event.clientX - box.left) / box.width)));
++                  }}
++                >
++                  <svg
++                    className="absolute inset-0 size-full"
++                    viewBox="0 0 100 100"
++                    preserveAspectRatio="none"
++                    aria-hidden
++                  >
++                    <polyline
++                      points={timeline.line}
++                      fill="none"
++                      className="stroke-sky-500"
++                      strokeWidth="2"
++                      vectorEffect="non-scaling-stroke"
++                    />
++                  </svg>
++                  {timeline.dots.map((dot) => (
++                    <div
++                      key={dot.id}
++                      className="absolute size-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-sky-500"
++                      style={{ left: dot.x + "%", top: dot.y + "%" }}
++                    />
++                  ))}
++                  <div
++                    className="absolute inset-y-0 w-px bg-muted-foreground/50"
++                    style={{ left: timeline.x + "%" }}
++                  />
++                  {timeline.y !== null && (
++                    <div
++                      className="absolute size-3 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-background bg-sky-500"
++                      style={{ left: timeline.x + "%", top: timeline.y + "%" }}
++                    />
++                  )}
++                </div>
++                {navigation}
++                {points.length === 1 && (
++                  <p className="text-xs text-muted-foreground">{gt`No history recorded`}</p>
++                )}
++              </div>
++            ) : (
++              <p role="alert">{gt`Choose a valid range`}</p>
++            )}
++            {timeline.valid && (
++              <>
++                <div>
++                  <h3 className="mb-2 font-medium">{gt`Estimated tokens`}</h3>
++                  {point.parts ? (
++                    <div className="grid grid-cols-[auto_1fr_auto] items-center gap-x-3 gap-y-2 text-xs">
++                      {contextKinds.map((key) => {
++                        const value = point.parts![key];
++                        return (
++                          <div key={key} className="contents">
++                            <span className="flex items-center gap-2">
++                              <span className={"size-2 rounded-full " + tone[key]} />
++                              {labels[key]}
++                            </span>
++                            <div className="h-1.5 overflow-hidden rounded-full bg-muted">
++                              <div
++                                className={"h-full rounded-full " + tone[key]}
++                                style={{ width: partShare(point, key) + "%" }}
++                              />
++                            </div>
++                            <span className="text-end tabular-nums">
++                              ≈{value.toLocaleString(locale)}
++                              <span className="ms-1 inline-block min-w-10 text-muted-foreground">
++                                {contextPercent(value, point.tokens)}
++                              </span>
++                            </span>
++                          </div>
++                        );
++                      })}
++                    </div>
++                  ) : (
++                    <p className="text-xs text-muted-foreground">{gt`No breakdown recorded`}</p>
++                  )}
++                </div>
++                <div>
++                  <h3 className="mb-1 font-medium">{gt`Sources by size`}</h3>
++                  {point.sources.length === 0 && (
++                    <p className="text-xs text-muted-foreground">{gt`No sources recorded`}</p>
++                  )}
++                  {point.sources.map((source, i) => (
++                    <div
++                      key={i}
++                      className="flex items-center gap-2 border-b py-2 text-xs last:border-0"
++                    >
++                      <span
++                        aria-hidden
++                        className={"size-2 shrink-0 rounded-full " + tone[source.kind]}
++                      />
++                      <div className="min-w-0 flex-1 wrap-anywhere">
++                        {source.label}
++                        <div className="text-muted-foreground">
++                          {labels[source.kind]}
++                          {source.file && " · " + source.file}
++                        </div>
++                      </div>
++                      <span className="tabular-nums">≈{source.tokens.toLocaleString(locale)}</span>
++                    </div>
++                  ))}
++                </div>
++              </>
++            )}
++            <div>
++              <h3 className="mb-1 font-medium">FreeHand</h3>
++              {!edits.length && (
++                <p className="text-xs text-muted-foreground">{gt`No edits recorded`}</p>
++              )}
++              {edits.map((edit) => (
++                <div
++                  key={edit.id}
++                  className="flex flex-wrap items-center gap-2 border-b py-2 text-xs last:border-0"
++                >
++                  <div className="me-auto">
++                    {editSummary(edit, m)}
++                    <p className="text-muted-foreground">{contextTime(edit.at, locale)}</p>
++                  </div>
++                  {edit.turn && <TurnLink turn={edit.turn} jump={onJump} />}
++                </div>
++              ))}
++            </div>
++          </div>
++        )}
++      </DialogPopup>
++    </Dialog>
++  );
++}
+--- a/apps/web/src/components/chat/PiContextRow.test.tsx
++++ b/apps/web/src/components/chat/PiContextRow.test.tsx
+@@ -47,4 +47,5 @@
+   expect(summary.replace(/<[^>]+>/g, "")).not.toContain("%");
+   expect(html).toContain("System prompt");
+   expect(html).toContain("114k");
++  expect(html).toContain("Inspect context");
+ });
+--- a/apps/web/src/components/chat/PiContextRow.tsx
++++ b/apps/web/src/components/chat/PiContextRow.tsx
+@@ -1,11 +1,20 @@
+-import type { PiContextUsage } from "@t3tools/contracts";
+-import { ChartNoAxesColumnIcon } from "lucide-react";
++import type { MessageId, PiContextUsage } from "@t3tools/contracts";
++import type { ThreadStructure } from "@t3tools/client-runtime/state/models";
++import { lazy, Suspense, useState } from "react";
++import { ChartNoAxesColumnIcon, ChevronRightIcon } from "lucide-react";
+ import { formatContextWindowTokens } from "../../lib/contextWindow";
+-import { THREAD_DETAILS_PANEL_ICON_CLASS, THREAD_DETAILS_PANEL_ROW_CLASS } from "./threadDetailsPanelStyles";
++import {
++  THREAD_DETAILS_PANEL_ICON_CLASS,
++  THREAD_DETAILS_PANEL_ROW_CLASS,
++} from "./threadDetailsPanelStyles";
+
+ const categories = [
+-  ["system", "System prompt"], ["tools", "Tool definitions"], ["history", "Messages"],
+-  ["results", "Tool results"], ["summaries", "Summaries"], ["other", "Other"],
++  ["system", "System prompt"],
++  ["tools", "Tool definitions"],
++  ["history", "Messages"],
++  ["results", "Tool results"],
++  ["summaries", "Summaries"],
++  ["other", "Other"],
+ ] as const;
+
+ function tokens(value: number | null) {
+@@ -18,40 +27,101 @@
+   return "bg-red-500";
+ }
+
+-export function PiContextRow({ usage }: { readonly usage: PiContextUsage }) {
++const Inspector = lazy(() => import("./PiContextInspector"));
++
++export function PiContextRow({
++  usage,
++  projection,
++  onJump,
++}: {
++  readonly usage: PiContextUsage;
++  readonly projection?: ThreadStructure | null;
++  readonly onJump?: (id: MessageId) => void;
++}) {
++  const [open, setOpen] = useState(false);
+   const capacity = usage.contextWindow;
+-  const percent = usage.tokens !== null && capacity !== null && capacity > 0
+-    ? Math.min(100, 100 * usage.tokens / capacity) : null;
+-  const free = capacity === null || usage.tokens === null ? null : Math.max(0, capacity - usage.tokens);
++  const percent =
++    usage.tokens !== null && capacity !== null && capacity > 0
++      ? Math.min(100, (100 * usage.tokens) / capacity)
++      : null;
++  const free =
++    capacity === null || usage.tokens === null ? null : Math.max(0, capacity - usage.tokens);
+   return (
+-    <details className="px-2 py-1.5">
+-      <summary title="Context window" className={THREAD_DETAILS_PANEL_ROW_CLASS + " flex cursor-pointer list-none items-center focus-visible:outline-ring [&::-webkit-details-marker]:hidden"}>
+-        <span className="sr-only">Pi context window, tokens used / capacity </span>
+-        <ChartNoAxesColumnIcon aria-hidden className={THREAD_DETAILS_PANEL_ICON_CLASS} />
+-        <span aria-hidden className="relative h-[3px] min-w-0 flex-1 overflow-hidden rounded-full bg-muted-foreground/30 dark:bg-muted-foreground/20">
+-          {percent !== null && percent > 0 ? (
++    <>
++      <details className="group/context px-2 py-1.5">
++        <summary
++          title="Context window"
++          className={
++            THREAD_DETAILS_PANEL_ROW_CLASS +
++            " flex cursor-pointer list-none items-center focus-visible:outline-ring [&::-webkit-details-marker]:hidden"
++          }
++        >
++          <span className="sr-only">Context breakdown</span>
++          <button
++            type="button"
++            title="Inspect context"
++            aria-haspopup="dialog"
++            onClick={() => setOpen(true)}
++            className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 py-1 focus-visible:outline-ring"
++          >
++            <span className="sr-only">Inspect context, tokens used / capacity </span>
++            <ChartNoAxesColumnIcon aria-hidden className={THREAD_DETAILS_PANEL_ICON_CLASS} />
+             <span
+-              className={"absolute inset-y-0 left-0 rounded-full " + meterColor(percent)}
+-              style={{ width: `max(${percent}%, 6px)` }}
+-            />
+-          ) : null}
+-        </span>
+-        <span className="whitespace-nowrap text-end text-xs tabular-nums">{tokens(usage.tokens)} / {tokens(capacity)}</span>
+-      </summary>
+-      <div className="space-y-1.5 px-2.5 pt-1.5 pb-2 text-xs text-muted-foreground">
+-        <dl className="grid grid-cols-[1fr_auto_auto] items-baseline gap-x-2 gap-y-1 tabular-nums">
+-          {categories.map(([key, label]) => (
+-            <div key={key} className="col-span-3 grid grid-cols-subgrid">
+-              <dt>{label}{key === "tools" ? " (" + usage.toolCount + ")" : ""}</dt>
+-              <dd className="text-end">≈{tokens(usage.parts[key])}</dd>
+-              <dd className="text-end">{capacity ? Math.round(100 * usage.parts[key] / capacity) + "%" : "—"}</dd>
+-            </div>
+-          ))}
+-          <dt>Free</dt><dd className="text-end">{tokens(free)}</dd>
+-          <dd className="text-end">{free !== null && capacity ? Math.round(100 * free / capacity) + "%" : "—"}</dd>
+-        </dl>
+-        <p>Shares of window · {usage.active} active / {usage.history} entries · auto-compact {usage.autoCompact ? "on" : "off"}</p>
+-      </div>
+-    </details>
++              aria-hidden
++              className="relative h-[3px] min-w-0 flex-1 overflow-hidden rounded-full bg-muted-foreground/30 dark:bg-muted-foreground/20"
++            >
++              {percent !== null && percent > 0 ? (
++                <span
++                  className={"absolute inset-y-0 left-0 rounded-full " + meterColor(percent)}
++                  style={{ width: `max(${percent}%, 6px)` }}
++                />
++              ) : null}
++            </span>
++            <span className="whitespace-nowrap text-end text-xs tabular-nums">
++              {tokens(usage.tokens)} / {tokens(capacity)}
++            </span>
++          </button>
++          <ChevronRightIcon aria-hidden className="size-3.5 group-open/context:rotate-90" />
++        </summary>
++        <div className="space-y-1.5 px-2.5 pt-1.5 pb-2 text-xs text-muted-foreground">
++          <dl className="grid grid-cols-[1fr_auto_auto] items-baseline gap-x-2 gap-y-1 tabular-nums">
++            {categories.map(([key, label]) => (
++              <div key={key} className="col-span-3 grid grid-cols-subgrid">
++                <dt>
++                  {label}
++                  {key === "tools" ? " (" + usage.toolCount + ")" : ""}
++                </dt>
++                <dd className="text-end">≈{tokens(usage.parts[key])}</dd>
++                <dd className="text-end">
++                  {capacity ? Math.round((100 * usage.parts[key]) / capacity) + "%" : "—"}
++                </dd>
++              </div>
++            ))}
++            <dt>Free</dt>
++            <dd className="text-end">{tokens(free)}</dd>
++            <dd className="text-end">
++              {free !== null && capacity ? Math.round((100 * free) / capacity) + "%" : "—"}
++            </dd>
++          </dl>
++          <p>
++            Shares of window · {usage.active} active / {usage.history} entries · auto-compact{" "}
++            {usage.autoCompact ? "on" : "off"}
++          </p>
++        </div>
++      </details>
++      {open ? (
++        <Suspense fallback={null}>
++          <Inspector
++            usage={usage}
++            projection={projection ?? null}
++            onClose={() => setOpen(false)}
++            onJump={(id) => {
++              setOpen(false);
++              onJump?.(id);
++            }}
++          />
++        </Suspense>
++      ) : null}
++    </>
+   );
+ }
+--- a/apps/web/src/components/chat/ThreadDetailsPanel.tsx
++++ b/apps/web/src/components/chat/ThreadDetailsPanel.tsx
+@@ -32,6 +32,9 @@
+   type ThreadDetailsUsageInput,
+ } from "./ThreadDetailsUsage";
+ import { PiContextRow } from "./PiContextRow";
++import type { ThreadStructure } from "@t3tools/client-runtime/state/models";
++import { scopedThreadKey } from "@t3tools/client-runtime/environment";
++import { requestThreadMessageJump } from "../../threadMessageJump";
+ import { ThreadDetailsTasks } from "./ThreadDetailsTasks";
+ import type { TaskListPlan } from "../../session-logic";
+ import { ThreadDetailsItemsMenuItems } from "./ThreadDetailsItemsMenu";
+@@ -100,6 +103,7 @@
+   onDeleteProjectScript: (scriptId: string) => Promise<ProjectScriptActionResult>;
+   usage: ThreadDetailsUsageInput;
+   piContext: PiContextUsage | undefined;
++  piProjection?: ThreadStructure | null;
+   taskList: TaskListPlan | null;
+ }
+
+@@ -319,7 +323,15 @@
+           ) : null,
+           context:
+             visible.context && props.piContext ? (
+-              <PiContextRow key={`${props.environmentId}:${props.threadId}`} usage={props.piContext} />
++              <PiContextRow
++                key={scopedThreadKey(activeThreadRef)}
++                usage={props.piContext}
++                projection={props.piProjection ?? null}
++                onJump={(id) => {
++                  props.handle.close();
++                  requestThreadMessageJump(scopedThreadKey(activeThreadRef), id);
++                }}
++              />
+             ) : visible.context && props.usage.contextWindow ? (
+               <ThreadDetailsContext usage={props.usage.contextWindow} />
+             ) : null,
+--- a/apps/web/src/components/chat/TimelineAssistantRows.tsx
++++ b/apps/web/src/components/chat/TimelineAssistantRows.tsx
+@@ -14,6 +14,7 @@
+ import { HtmlRenderFrame } from "./HtmlRenderFrame";
+ import { McpAppFrame } from "./McpAppFrame";
+ import { readResponseSubagents, useAssistantMessageText } from "../../state/entities";
++import { DashboardPinButton } from "~/DashboardPinButton";
+ import { MessageCopyButton } from "./MessageCopyButton";
+ import { AssistantCitationSource } from "./AssistantCitationSource";
+ import { resolveAssistantMessageCopyState } from "./MessagesTimeline.logic";
+@@ -236,6 +237,13 @@
+       {projectedItem?.item.type === "assistant_message" ? (
+         <AssistantForkButton projectedItem={projectedItem} />
+       ) : null}
++      {ctx.threadRef && showCopyButton && !message.streaming && !copyStreaming ? (
++        <DashboardPinButton
++          threadRef={ctx.threadRef}
++          title={message.text}
++          source={{ _tag: "note", text: message.text }}
++        />
++      ) : null}
+       {!message.streaming && projectedItem ? (
+         <AssistantReplyButton message={message} itemId={projectedItem.sourceItemId} />
+       ) : null}
+--- a/apps/web/src/components/sidebar/SidebarProjectFolderHeader.tsx
++++ b/apps/web/src/components/sidebar/SidebarProjectFolderHeader.tsx
+@@ -1,7 +1,8 @@
+ import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
+ import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
+ import { groupIconFallbacks } from "@t3tools/client-runtime/state/project-grouping";
+-import type { ContextMenuSource } from "@t3tools/contracts";
++import type { ContextMenuSource, EnvironmentId } from "@t3tools/contracts";
++import { useDashboardAccess } from "../../useDashboard";
+ import { ChevronDownIcon, PlusIcon } from "lucide-react";
+ import { msg, T, useGT, useMessages, Var } from "gt-react";
+ import { memo } from "react";
+@@ -45,15 +46,18 @@
+   hiddenThreads: readonly EnvironmentThreadShell[];
+   onToggle: (group: SidebarProjectSnapshot) => void;
+   onNewThread: (group: SidebarProjectSnapshot) => void;
++  dashboardEnvironmentId: EnvironmentId | null;
+   onContextMenu: (
+     group: SidebarProjectSnapshot,
+     position: { x: number; y: number },
+     source: ContextMenuSource,
++    canOpenDashboard: boolean,
+   ) => void;
+ }) {
+   const gt = useGT();
+   const m = useMessages();
+   const { group, collapsed, hiddenThreads } = props;
++  const canOpenDashboard = useDashboardAccess(props.dashboardEnvironmentId);
+   const rowId = sidebarFolderRowId(group.projectKey);
+   const localLastVisitedAtById = useUiStateStore((state) => state.threadLastVisitedAtById);
+   const hasHiddenThreads = hiddenThreads.length > 0;
+@@ -87,6 +91,7 @@
+             group,
+             { x: event.clientX, y: event.clientY },
+             contextMenuSourceOf(event),
++            canOpenDashboard,
+           );
+         }}
+         className="flex h-8 w-full cursor-pointer items-center gap-2.5 rounded-(--control-radius) px-(--sidebar-row-content-inset) text-left outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+--- a/apps/web/src/i18n/translations/zh.json
++++ b/apps/web/src/i18n/translations/zh.json
+@@ -20905,5 +20905,49 @@
+         "other": ["此筛选之外还有 ", ["count"], " 个在等待。"]
+       }
+     ]
+-  ]
++  ],
++  "9c8ca94450893b87": "折线图",
++  "0e0e4ff7bcb6f72f": "柱状图",
++  "45befddbe5a8053c": "无法打开链接",
++  "4caf5e8637405e43": "暂无数据",
++  "fec0db53c89dcb9c": "固定到项目工作台",
++  "79486ea22aa64492": "已固定到项目工作台",
++  "8698de584e264f92": "无法固定到项目工作台",
++  "edd28e931bf39d62": [["name"], " 的工作台"],
++  "1652a452c69c3f19": "工作台暂不可用，请刷新。",
++  "72b3e1a4c9586f1e": "其他设备已更新工作台，请重试。",
++  "136e41884e1c83ab": "请检查来源和文件格式。",
++  "6c30df40a96720be": "工作台已满，请移除卡片或换用较小的文件。",
++  "83e7fe6401f0176f": "链接",
++  "191d679d77d4fa30": "文件",
++  "f8af8abf16e72946": "编辑来源",
++  "b05931f157569956": "添加卡片",
++  "180a160f89d51b43": "来源",
++  "7990e7f8e8200a0f": "Markdown",
++  "569f66e4150777d9": "项目文件",
++  "12f7ac83a4434c61": "请输入不含凭据的 HTTP 或 HTTPS 链接。",
++  "565ef07ad5f8b241": "请输入项目内路径。",
++  "9f2c64ee34fb1939": "请输入笔记内容。",
++  "e345d1c833a3fffb": "全部刷新",
++  "d78a505b3d1ea4bc": "停止自动刷新",
++  "f5ac54df86b3fd0e": "每分钟刷新文件",
++  "f7ef1988f514ae2b": "半宽",
++  "dbb9037afdecdce9": "全宽",
++  "1385dbf1d12edecf": "中",
++  "18f1dc77c9268cf9": "卡片宽度",
++  "ba99a2ea339c7e39": "卡片高度",
++  "fbdcbade7997e68a": "前移",
++  "bbcf66963cf420ae": "后移",
++  "02a33b4a1bea40a3": "移除卡片",
++  "9e8a8db10f613a37": ["从工作台移除“", ["name"], "”？"],
++  "59d0439589c194e4": "编辑卡片",
++  "cab4f6a504ca61c4": "刷新卡片",
++  "a5f85afb61530258": ["调整“", ["title"], "”的顺序，当前位置 ", ["position"]],
++  "2f37590fa418ce63": ["更新于 ", ["updated"]],
++  "3ac8ed47fe50bd34": "标题",
++  "fd8b9bcb1ec4e587": "请输入文本、Markdown、图片或工作台 JSON 文件的相对路径。",
++  "f2b4af56025672c8": "工作台",
++  "5c78ae20b9d5aedf": "添加卡片",
++  "e4cc671ff37fb803": "添加卡片或固定对话中的预览。",
++  "57832308816667b2": "刷新失败"
+ }

@@ -1,5 +1,4 @@
 import {
-  Fragment,
   type ReactNode,
   createContext,
   useEffect,
@@ -26,6 +25,7 @@ import {
   type ScopedThreadRef,
   type ThreadId,
 } from "@t3tools/contracts";
+import { activityCommandLabel } from "@t3tools/client-runtime/work-log/turn-activity";
 import { toServerClock } from "@t3tools/client-runtime/clock";
 import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import {
@@ -116,9 +116,12 @@ export function useSendProgress(ref: ScopedThreadRef | null) {
   const gt = useGT();
   const access = useAccess(ref?.environmentId ?? null);
   const exchange = useAtomCommand(serverEnvironment.progressExchange, { reportFailure: false });
+  const sending = useRef(false);
   return !ref || !access.transfer
     ? null
     : async (transfer: ProgressTransfer) => {
+        if (sending.current) return;
+        sending.current = true;
         const result = await exchange({
           environmentId: ref.environmentId,
           input: {
@@ -126,7 +129,11 @@ export function useSendProgress(ref: ScopedThreadRef | null) {
             threadId: ref.threadId,
             action: { _tag: "send", transfer, automatic: false },
           },
-        });
+        }).finally(() => { sending.current = false; });
+        if (result._tag === "Success" && result.value.full) {
+          notify(gt`Handoff full (8/8). Open or dismiss an item on the receiving device.`);
+          return;
+        }
         notify(result._tag === "Success" && result.value.accepted ? gt`Sent` : gt`Could not send`);
       };
 }
@@ -141,7 +148,7 @@ type ProgressProps = {
   setDraft: (text: string) => void;
   location?: ProgressLocation | null;
   openFile: (location: ProgressLocation) => void;
-  openDiff: (id: RunId, turn: number, path?: string) => void;
+  openDiff: (id: RunId, turn: number | null, path?: string) => void;
 };
 
 type DraftContextValue = {
@@ -249,7 +256,10 @@ function Handoff(props: ProgressProps & { viewing: boolean }) {
   const syncing = useRef(false);
   const queue = useRef(Promise.resolve());
   const [expanded, setExpanded] = useState(false);
-  const [opening, setOpening] = useState(false);
+  const [opening, setOpening] = useState<string | null>(null);
+  const openingRef = useRef(false);
+  const [sending, setSending] = useState(false);
+  const sendingRef = useRef(false);
   const download = useRef<AbortController | null>(null);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- discard staged bytes when the receiving thread is no longer active
   useLayoutEffect(() => () => download.current?.abort(), [environmentId, threadId, props.connected, props.viewing, auto]);
@@ -267,8 +277,12 @@ function Handoff(props: ProgressProps & { viewing: boolean }) {
       const result = await exchange({ environmentId, input: { threadId, device, action, ...(handoffFiles ? {includeAttachments: true} : {}) } });
       if (!latest.current?.connected || !latest.current.viewing) return null;
       if (result._tag === "Failure" || !result.value.accepted) {
-        setInbox(null);
-        if (action._tag !== "view") setNote(gt`Sync failed`);
+        if (action._tag !== "send") setInbox(null);
+        if (action._tag !== "view") {
+          setNote(result._tag === "Success" && result.value.full
+            ? gt`Handoff full (8/8). Open or dismiss an item on the receiving device.`
+            : gt`Sync failed`);
+        }
         return null;
       }
       setInbox(result.value);
@@ -299,9 +313,17 @@ function Handoff(props: ProgressProps & { viewing: boolean }) {
     void tick();
     const interval = setInterval(() => void tick(), 8000);
     return () => clearInterval(interval);
-  }, [props.viewing, props.connected]);
+  }, [props.viewing, props.connected, expanded]);
   const send = async (transfer: ProgressTransfer) => {
-    if (await request({ _tag: "send", transfer, automatic: false })) {
+    if (sendingRef.current) return;
+    sendingRef.current = true;
+    setSending(true);
+    setNote(gt`Sending…`);
+    const sent = await request({ _tag: "send", transfer, automatic: false }).finally(() => {
+      sendingRef.current = false;
+      setSending(false);
+    });
+    if (sent) {
       setNote(transfer._tag === "draft" && transfer.attachments?.length ? gt`Sent · Requires updated app` : gt`Sent`);
     }
   };
@@ -324,7 +346,7 @@ function Handoff(props: ProgressProps & { viewing: boolean }) {
   const shown = props.connected && props.viewing ? inbox : null;
   const remote = shown?.messageId;
   const incoming = shown?.incoming.filter((row) => !auto || row.transfer._tag !== "draft");
-  const count = incoming?.length ?? 0;
+  const count = incoming?.filter((row) => !row.received).length ?? 0;
   return (
     <Menu
       title={auto ? gt`Handoff` : device === "desktop" ? gt`Send to mobile` : gt`Send to desktop`}
@@ -355,6 +377,7 @@ function Handoff(props: ProgressProps & { viewing: boolean }) {
             {gt`Auto-sync draft`}
           </Toggle>
         )}
+        {shared && <Label>{gt`Applies to all chats in this environment`}</Label>}
         {auto && (
           <Label>
             {!props.connected || status?.state === "offline"
@@ -376,6 +399,10 @@ function Handoff(props: ProgressProps & { viewing: boolean }) {
               {gt`This device`} · {conflict.local.text.length} {gt`chars`}
               {!!conflict.local.attachments?.length && ` · ${conflict.local.attachments.length} ${gt`attachments`}`}
             </Label>
+            <Output>{[
+              replaceComposerContextReferences(conflict.local.text, ({ label }) => label),
+              ...(conflict.local.attachments ?? []).map((file) => file.name),
+            ].filter(Boolean).join("\n").slice(0, 280) || gt`Empty draft`}</Output>
             <Label>
               {gt`Other device`} · {conflict.remote.text.length} {gt`chars`}
               {!!conflict.remote.attachments?.length && ` · ${conflict.remote.attachments.length} ${gt`attachments`}`}
@@ -397,7 +424,7 @@ function Handoff(props: ProgressProps & { viewing: boolean }) {
         )}
         <Line>
           {!auto && (
-            <Action icon="draft" disabled={!props.connected} onPress={sendDraft}>
+            <Action icon="draft" disabled={!props.connected || sending} onPress={sendDraft}>
               {gt`Send draft`}
             </Action>
           )}
@@ -420,7 +447,7 @@ function Handoff(props: ProgressProps & { viewing: boolean }) {
           {location && (
             <Action
               icon={location.runId ? "diff" : "file"}
-              disabled={!props.connected}
+              disabled={!props.connected || sending}
               onPress={() => void send({ _tag: "location", location })}
             >
               {location.runId ? gt`Send diff` : gt`Send file location`}
@@ -442,14 +469,14 @@ function Handoff(props: ProgressProps & { viewing: boolean }) {
           <Label>{props.connected ? note : gt`Offline`}</Label>
         )}
       </Block>
-      {incoming?.map(({ id, transfer, at }) => {
+      {incoming?.map(({ id, transfer, at, received }) => {
+        const acknowledge = () => {
+          if (!received) void request({ _tag: "read", receivedId: id });
+        };
         const dismiss = () => void request({ _tag: "dismiss", id });
-        const open = async () => {
-          if (opening) return;
-          setOpening(true);
+        const receive = async () => {
           // Re-read before using an item that may have expired or been dismissed.
           const fresh = await request({ _tag: "read" });
-          setOpening(false);
           const current = latest.current;
           if (!fresh || !current?.connected || !current.viewing) return;
           const incoming = fresh.incoming.find((row) => row.id === id)?.transfer;
@@ -465,11 +492,10 @@ function Handoff(props: ProgressProps & { viewing: boolean }) {
             if (local === null || !sync || !handoffFiles) return setNote(gt`Draft unavailable`);
             const controller = new AbortController();
             download.current = controller;
-            setOpening(true);
             const status = await appendHandoff(sync.editor, incoming, controller);
             download.current = null;
             if (!latest.current) return;
-            setOpening(false);
+            if (status === "added" || status === "duplicate") acknowledge();
             const messages = {
               busy: gt`Draft changed. Retry`,
               duplicate: gt`Already in the composer`,
@@ -489,6 +515,7 @@ function Handoff(props: ProgressProps & { viewing: boolean }) {
               duplicate: gt`Already in the composer`,
               tooLong: gt`Combined draft exceeds 32,768 characters`,
             };
+            if (result.error === "duplicate") acknowledge();
             setNote(errors[result.error]);
           } else if (result.location) {
             const loc = result.location;
@@ -502,16 +529,28 @@ function Handoff(props: ProgressProps & { viewing: boolean }) {
                 setNote(gt`This diff is no longer available`);
                 return;
               }
+              acknowledge();
               setExpanded(false);
               current.openDiff(loc.runId, loc.turn, loc.path);
             } else {
+              acknowledge();
               setExpanded(false);
               current.openFile(loc);
             }
           } else {
             current.setDraft(result.text);
+            acknowledge();
             setNote(gt`Added to composer`);
           }
+        };
+        const open = async () => {
+          if (openingRef.current) return;
+          openingRef.current = true;
+          setOpening(id);
+          await receive().finally(() => {
+            openingRef.current = false;
+            setOpening(null);
+          });
         };
         return (
           <Block key={id}>
@@ -529,15 +568,20 @@ function Handoff(props: ProgressProps & { viewing: boolean }) {
               <Action
                 iconOnly
                 icon={transfer._tag === "location" ? "open" : "add"}
-                disabled={opening}
+                disabled={opening !== null}
                 onPress={() => void open()}
               >
                 {transfer._tag === "location" ? gt`Open` : gt`Append to composer`}
               </Action>
-              <Action iconOnly icon="dismiss" disabled={opening} onPress={dismiss}>
+              <Action iconOnly icon="dismiss" disabled={opening !== null} onPress={dismiss}>
                 {gt`Dismiss`}
               </Action>
             </Line>
+            {opening === id && transfer._tag === "draft" && !!transfer.attachments?.length ? (
+              <Label>{gt`Downloading attachments…`} · {transfer.attachments.length}</Label>
+            ) : received ? (
+              <Label>{transfer._tag === "location" ? gt`Opened` : gt`Added to composer`}</Label>
+            ) : null}
             {(transfer._tag === "location" || transfer.text) && <Output>
               {transfer._tag === "location"
                 ? transfer.location.path
@@ -647,7 +691,9 @@ function Preferences({
 function CommandLog({
   command,
   environmentId,
+  now,
 }: {
+  now: number;
   command: ReturnType<typeof report>["log"][number];
   environmentId: EnvironmentId;
 }) {
@@ -684,15 +730,15 @@ function CommandLog({
         status={status}
         detail={
           command.exitCode == null
-            ? status === "done"
-              ? ""
-              : command.status
+            ? status === "working" && command.startedAt
+              ? duration(Math.max(0, now - command.startedAt.epochMilliseconds))
+              : status === "done" ? "" : command.status
             : "exit " + command.exitCode
         }
         expanded={open}
         onPress={() => toggle(!open)}
       >
-        {command.input.slice(0, 180)}
+        {activityCommandLabel(command.input)}
       </Action>
       {open && (
         <CommandDetail
@@ -714,119 +760,17 @@ function progressStatus(state: string): Status {
   return "working";
 }
 
-type Edit = Extract<ThreadStructure["turnItems"][number], { type: "file_change" }>;
-
-function EditDetail({ edit, environmentId }: { edit: Edit; environmentId: EnvironmentId }) {
-  const gt = useGT();
-  const needsDetail =
-    edit.status !== "failed" &&
-    !edit.diffStr?.trim() &&
-    edit.oldStr === undefined &&
-    edit.newStr === undefined;
-  const detail = useEnvironmentQuery(
-    needsDetail
-      ? orchestrationEnvironment.turnItem({
-          environmentId,
-          input: {
-            threadId: edit.threadId,
-            itemId: edit.id,
-            revision: turnItemDetailRevision(edit),
-          },
-        })
-      : null,
-  );
-  if (needsDetail && detail.isPending) return <Label>{gt`Loading diff…`}</Label>;
-  if (needsDetail && detail.error) return <Label>{gt`Could not load diff`}</Label>;
-  const item = needsDetail ? detail.data?.item : edit;
-  if (item?.type !== "file_change" || item.id !== edit.id)
-    return <Label>{gt`No diff available`}</Label>;
-  if (item.status === "failed") return <Label>{gt`Edit failed`}</Label>;
-  if (item.diffStr?.trim()) return <Output>{item.diffStr}</Output>;
-  if (item.oldStr === undefined && item.newStr === undefined)
-    return <Label>{gt`No diff available`}</Label>;
-  return (
-    <>
-      {item.oldStr !== undefined && (
-        <>
-          <Label>{gt`Before`}</Label>
-          <Output>{item.oldStr || gt`Empty`}</Output>
-        </>
-      )}
-      {item.newStr !== undefined && (
-        <>
-          <Label>{gt`After`}</Label>
-          <Output>{item.newStr || gt`Empty`}</Output>
-        </>
-      )}
-    </>
-  );
-}
-
-function EditHistory({
-  projection,
-  environmentId,
-  runId,
-  path,
-}: {
-  projection: ThreadStructure;
-  environmentId: EnvironmentId;
-  runId: RunId;
-  path: string | null;
-}) {
-  const gt = useGT();
-  const [selected, select] = useState<Edit["id"] | null>(null);
-  const edits = projection.turnItems
-    .filter(
-      (item): item is Edit =>
-        item.type === "file_change" &&
-        item.runId === runId &&
-        !item.toolNonExecutionKind &&
-        (path === null || item.fileName === path),
-    )
-    .sort((a, b) => a.ordinal - b.ordinal);
-  const selectedIndex = edits.findIndex((item) => item.id === selected);
-  const index = selectedIndex < 0 ? 0 : selectedIndex;
-  const edit = edits[index];
-  if (!edit) return <Label>{gt`No diff available`}</Label>;
-  const prev = edits[index - 1];
-  const next = edits[index + 1];
-  return (
-    <>
-      <Label>{gt`Edit` + " " + (index + 1) + "/" + edits.length + " · " + edit.fileName}</Label>
-      {edits.length > 1 && (
-        <Line>
-          <Action
-            icon="prev"
-            disabled={!prev}
-            onPress={() => prev && select(prev.id)}
-          >{gt`Previous edit`}</Action>
-          <Action
-            icon="next"
-            disabled={!next}
-            onPress={() => next && select(next.id)}
-          >{gt`Next edit`}</Action>
-        </Line>
-      )}
-      <EditDetail key={edit.id} edit={edit} environmentId={environmentId} />
-    </>
-  );
-}
-
 function ReportChanges({
   result,
   projection,
-  environmentId,
   openDiff,
 }: {
   result: ReturnType<typeof report>;
   projection: ThreadStructure;
-  environmentId: EnvironmentId;
   openDiff: ProgressProps["openDiff"];
 }) {
   const gt = useGT();
   const [more, setMore] = useState(false);
-  // null selects all edits. A path selects only that file's edits.
-  const [history, setHistory] = useState<string | null | undefined>();
   const runId = result.run.id;
   const mobile = device === "mobile";
   // Review also covers tracked repositories inside a folder without a Git snapshot.
@@ -855,39 +799,19 @@ function ReportChanges({
       ]
     : result.files;
   if (!turn && !files.length) return null;
-  const inline = mobile && !turn;
   const row = (
     path: string | null,
     stats: Pick<ChangeProps, "count" | "additions" | "deletions">,
-  ) => {
-    const expanded = inline && history === path;
-    return (
-      <Fragment key={path ?? ""}>
-        <ChangeRow
-          {...(stats.count === undefined ? {} : { count: stats.count })}
-          additions={stats.additions}
-          deletions={stats.deletions}
-          {...(path === null ? {} : { path })}
-          {...(inline ? { expanded } : {})}
-          onPress={
-            turn
-              ? () => openDiff(runId, turn, path ?? undefined)
-              : inline
-                ? () => setHistory(expanded ? undefined : path)
-                : undefined
-          }
-        />
-        {expanded && (
-          <EditHistory
-            projection={projection}
-            environmentId={environmentId}
-            runId={runId}
-            path={path}
-          />
-        )}
-      </Fragment>
-    );
-  };
+  ) => (
+    <ChangeRow
+      key={path ?? ""}
+      {...(stats.count === undefined ? {} : { count: stats.count })}
+      additions={stats.additions}
+      deletions={stats.deletions}
+      {...(path === null ? {} : { path })}
+      onPress={turn || mobile ? () => openDiff(runId, turn ?? null, path ?? undefined) : undefined}
+    />
+  );
   return (
     <Block>
       {row(null, changes?.totals ?? result.totals ?? { count: files.length })}
@@ -1046,7 +970,6 @@ function Report(
         key={run.id}
         result={result}
         projection={projection}
-        environmentId={thread.environmentId}
         openDiff={(id, turn, path) => {
           setExpanded(false);
           openDiff(id, turn, path);
@@ -1064,7 +987,7 @@ function Report(
           </Action>
           {log &&
             result.log.map((command) => (
-              <CommandLog key={command.id} command={command} environmentId={thread.environmentId} />
+              <CommandLog now={now} key={command.id} command={command} environmentId={thread.environmentId} />
             ))}
         </Block>
       )}

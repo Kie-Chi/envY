@@ -1,0 +1,1003 @@
+--- a/packages/client-runtime/package.json
++++ b/packages/client-runtime/package.json
+@@ -239,6 +239,10 @@
+       "types": "./src/relay/index.ts",
+       "default": "./src/relay/index.ts"
+     },
++    "./state/context-inspector": {
++      "types": "./src/state/contextInspector.ts",
++      "default": "./src/state/contextInspector.ts"
++    },
+     "./state/revisionedQuery": {
+       "types": "./src/state/revisionedQuery.ts",
+       "default": "./src/state/revisionedQuery.ts"
+--- a/packages/client-runtime/src/rpc/client.ts
++++ b/packages/client-runtime/src/rpc/client.ts
+@@ -80,6 +80,7 @@
+   | typeof WS_METHODS.subscribeHtmlPreviewTheme
+   | typeof WS_METHODS.subscribeDiscoveredLocalServers
+   | typeof WS_METHODS.subscribeDeviceState
++  | typeof WS_METHODS.subscribeDashboard
+   | typeof WS_METHODS.subscribeDraft
+   | typeof WS_METHODS.subscribeResourceTelemetry
+   | typeof WS_METHODS.pullRequestsSubscribeRefreshes
+--- /dev/null
++++ b/packages/client-runtime/src/state/contextInspector.test.ts
+@@ -0,0 +1,194 @@
++import { expect, it } from "vite-plus/test";
++import {
++  MessageId,
++  NodeId,
++  ProviderThreadId,
++  ProviderTurnId,
++  RunId,
++  TurnItemId,
++  type PiContextUsage,
++} from "@t3tools/contracts";
++import * as DateTime from "effect/DateTime";
++import { v2MessageRow, v2Projection } from "./orchestrationV2TestFixtures.ts";
++import {
++  contextGraph,
++  contextHistory,
++  contextView,
++  initialContextView,
++} from "./contextInspector.ts";
++import type { ThreadStructure } from "./models.ts";
++
++const parts = { system: 10, tools: 5, history: 25, results: 7, summaries: 3, other: 0 };
++const usage: PiContextUsage = {
++  version: 1,
++  tokens: 50,
++  contextWindow: 100,
++  parts,
++  active: 3,
++  history: 10,
++  toolCount: 2,
++  autoCompact: true,
++};
++const providerThreadId = ProviderThreadId.make("pi");
++const runId = RunId.make("run");
++const nodeId = NodeId.make("root");
++const turnId = ProviderTurnId.make("turn");
++const userMessageId = MessageId.make("start");
++const at = Date.parse("2026-06-20T00:00:00Z");
++const turn = {
++  id: turnId,
++  providerThreadId,
++  nodeId,
++  runAttemptId: null,
++  nativeTurnRef: null,
++  ordinal: 1,
++  startedAt: DateTime.makeUnsafe(at - 5),
++  completedAt: DateTime.makeUnsafe(at + 5),
++  status: "completed" as const,
++  tokenUsage: {
++    usedTokens: 40,
++    maxTokens: 100,
++    updatedAt: DateTime.formatIso(DateTime.makeUnsafe(at + 5)),
++  },
++};
++const projection = {
++  ...v2Projection,
++  thread: { ...v2Projection.thread, activeProviderThreadId: providerThreadId },
++  providerTurns: [
++    turn,
++    { ...turn, id: ProviderTurnId.make("old"), providerThreadId: ProviderThreadId.make("retired") },
++  ],
++  nodes: [{ id: nodeId, kind: "root_turn", runId }],
++  runs: [{ id: runId, providerThreadId, userMessageId, ordinal: 8, status: "completed" }],
++} as unknown as ThreadStructure;
++
++it("keeps per-turn readings separate from snapshot estimates and links only unambiguous turns", () => {
++  const data = {
++    ...usage,
++    snapshots: [
++      { at: at + 10, tokens: 45, contextWindow: null, parts },
++      {
++        at,
++        tokens: 30,
++        contextWindow: 100,
++        parts,
++        sources: [{ kind: "system" as const, label: "Instructions", tokens: 10 }],
++      },
++    ],
++  };
++  const { points } = contextHistory(data, projection);
++  expect(points.map((point) => point.tokens)).toEqual([30, 40, 45, 50]);
++  expect(points[0]?.turn).toEqual({ userMessageId, ordinal: 8 });
++  expect(points[0]?.sources[0]?.label).toBe("Instructions");
++  expect(points[1]).toMatchObject({ parts: null, sources: [], turn: { ordinal: 8 } });
++  expect(points[2]).toMatchObject({ turn: null, contextWindow: null, sources: [] });
++  expect(points[3]).toMatchObject({ type: "current", at: null, turn: null });
++  const graph = contextView(points, { ...initialContextView, graph: true });
++  expect(graph.select(1, true).selected).toBe(points[2]?.id);
++  expect(graph.select(1).selected).toBe(points[1]?.id);
++  expect(contextHistory(data, { ...projection, thread: v2Projection.thread }).points).toHaveLength(
++    3,
++  );
++  const overlapping = contextHistory(data, {
++    ...projection,
++    providerTurns: [turn, { ...turn, id: ProviderTurnId.make("retry") }],
++  });
++  expect(overlapping.points[0]?.turn).toBeNull();
++});
++
++it("recognizes compact and legacy FreeHand notices and omits the rejection reason", () => {
++  const messages = [
++    "FreeHand · Edited · transcript ≈220k → 13k tokens (−206k, −93.9%)",
++    "FreeHand · Restored · 13k → 220k",
++    "FreeHand · 4.3k → 17",
++    "FreeHand · Previous context restored · transcript ≈9.1k → 1.2m tokens (+1.2m, +13087.0%)",
++    "FreeHand · Edit rejected · invalid JSON",
++    "FreeHand · 2 → 3 · untrusted",
++  ];
++  const visibleTurnItems = messages.map((message, index) => {
++    const row = v2MessageRow("row" + index, index);
++    return {
++      ...row,
++      item: {
++        ...row.item,
++        id: TurnItemId.make("row" + index),
++        type: "system_notice" as const,
++        message,
++        providerThreadId,
++        providerTurnId: turnId,
++        updatedAt: DateTime.makeUnsafe(at + index),
++      },
++    };
++  });
++  const { edits } = contextHistory(usage, { ...projection, visibleTurnItems });
++  expect(edits.map((e) => [e.action, e.before, e.after, e.turn?.ordinal])).toEqual([
++    ["rejected", "", "", 8],
++    ["restored", "9.1k", "1.2m", 8],
++    ["edited", "4.3k", "17", 8],
++    ["restored", "13k", "220k", 8],
++    ["edited", "220k", "13k", 8],
++  ]);
++});
++
++it("keeps unknown usage missing and keeps an identical historical reading distinct from the live point", () => {
++  const legacy = contextHistory({ ...usage, tokens: null, contextWindow: null });
++  expect(legacy.points).toHaveLength(1);
++  expect(contextView(legacy.points, initialContextView)).toMatchObject({
++    y: null,
++    line: "",
++    start: 0,
++    end: 0,
++  });
++  const data = { ...usage, snapshots: [{ at, tokens: 50, contextWindow: 100, parts }] };
++  expect(contextHistory(data).points).toMatchObject([
++    { type: "snapshot", at },
++    { type: "current", at: null },
++  ]);
++});
++
++it("sorts sources without mutating them, drills into categories and pages without mixing kinds", () => {
++  const sources = Array.from({ length: 7 }, (_, i) => ({
++    kind: "history" as const,
++    label: "Message " + i,
++    tokens: i + 1,
++  }));
++  const data = {
++    ...usage,
++    sources: [
++      ...sources,
++      { kind: "system" as const, label: "Instructions", tokens: 10, file: "AGENTS.md" },
++    ],
++  };
++  const point = contextHistory(data).points[0]!;
++  expect(point.sources[0]?.file).toBe("AGENTS.md");
++  expect(data.sources[0]?.label).toBe("Message 0");
++  const graph = contextGraph(point, {});
++  expect(graph.nodes).toHaveLength(7);
++  expect(contextGraph(point, { kind: "system", source: 0 }).active.file).toBe("AGENTS.md");
++  expect(contextGraph(point, { kind: "history", page: 1, source: 0 })).toMatchObject({
++    pages: 2,
++    active: { label: "Message 0" },
++  });
++  expect(
++    contextGraph({ ...point, parts: null, sources: [] }, { kind: "history" }).nodes,
++  ).toHaveLength(1);
++});
++
++it("selects, clamps, validates ranges, and stops replay at the chosen endpoint", () => {
++  const points = Array.from({ length: 24 }, (_, index) => ({
++    ...contextHistory(usage).points[0]!,
++    id: String(index),
++    tokens: index,
++  }));
++  const recent = contextView(points, initialContextView);
++  expect(recent.start).toBe(4);
++  expect(recent.indexAt(-1)).toBe(4);
++  expect(recent.indexAt(1)).toBe(23);
++  expect(contextView(points, recent.setRange("all")).start).toBe(0);
++  expect(contextView(points, recent.setRange({ from: "4", to: "2" })).valid).toBe(false);
++  const range = contextView(points, recent.setRange({ from: "4", to: "6" }));
++  expect(range.cursor).toBe(5);
++  expect(range.select(-1).selected).toBe("3");
++  expect(range.play()).toMatchObject({ selected: "3", playing: true });
++  expect(range.select(5, true)).toMatchObject({ selected: "5", playing: false });
++});
+--- /dev/null
++++ b/packages/client-runtime/src/state/contextInspector.ts
+@@ -0,0 +1,352 @@
++import type { MessageId, PiContextUsage } from "@t3tools/contracts";
++import { msg, mFallback, type M } from "gt-i18n";
++import type { ThreadStructure } from "./models.ts";
++
++export const contextKinds = [
++  "system",
++  "tools",
++  "history",
++  "results",
++  "summaries",
++  "other",
++] as const;
++type Kind = (typeof contextKinds)[number];
++type Source = NonNullable<PiContextUsage["sources"]>[number];
++export type ContextTurn = { readonly ordinal: number; readonly userMessageId: MessageId };
++export type ContextPoint = {
++  readonly id: string;
++  readonly type: "current" | "snapshot" | "turn";
++  readonly at: number | null;
++  readonly tokens: number | null;
++  readonly contextWindow: number | null;
++  readonly parts: PiContextUsage["parts"] | null;
++  readonly sources: readonly Source[];
++  readonly turn: ContextTurn | null;
++};
++type Edit = {
++  readonly id: string;
++  readonly at: number;
++  readonly action: "edited" | "restored" | "rejected";
++  readonly before: string;
++  readonly after: string;
++  readonly turn: ContextTurn | null;
++};
++
++const editNotice =
++  /^FreeHand · (?:(Restored|Edited|Previous context restored) · )?(?:transcript ≈)?(\d+(?:\.\d+)?[km]?) → (\d+(?:\.\d+)?[km]?)(?: tokens \([+−\d.,% km-]+\))?$/;
++
++function sortedSources(data: Pick<PiContextUsage, "sources">) {
++  return [...(data.sources ?? [])].sort((a, b) => b.tokens - a.tokens);
++}
++
++export function contextHistory(usage: PiContextUsage, projection?: ThreadStructure | null) {
++  const points: ContextPoint[] = [];
++  const edits: Edit[] = [];
++  const active = projection?.thread.activeProviderThreadId;
++  const runs = new Map(
++    projection?.runs
++      .filter(
++        (run) =>
++          run.status !== "rolled_back" &&
++          (!active || !run.providerThreadId || run.providerThreadId === active),
++      )
++      .map((run) => [run.id, run]),
++  );
++  const attempts = new Map(projection?.attempts.map((attempt) => [attempt.id, attempt.runId]));
++  const nodes = new Map(projection?.nodes.map((node) => [node.id, node]));
++  const byTurn = new Map<string, ContextTurn>();
++  const intervals: { start: number; end: number; turn: ContextTurn }[] = [];
++  for (const turn of projection?.providerTurns ?? []) {
++    if (!active || turn.providerThreadId !== active) continue;
++    const node = nodes.get(turn.nodeId);
++    if (node && node.kind !== "root_turn") continue;
++    const runId = node?.runId ?? (turn.runAttemptId && attempts.get(turn.runAttemptId));
++    const run = runId ? runs.get(runId) : null;
++    if (runId && !run) continue;
++    const target = run ? { ordinal: run.ordinal, userMessageId: run.userMessageId } : null;
++    if (target) {
++      byTurn.set(turn.id, target);
++      if (turn.startedAt)
++        intervals.push({
++          start: turn.startedAt.epochMilliseconds,
++          end: turn.completedAt?.epochMilliseconds ?? (turn.status === "running" ? Infinity : -1),
++          turn: target,
++        });
++    }
++    const report = turn.tokenUsage;
++    if (!report) continue;
++    const at = Date.parse(report.updatedAt);
++    if (!Number.isFinite(at)) continue;
++    points.push({
++      id: "turn:" + turn.id,
++      type: "turn",
++      at,
++      tokens: report.usedTokens,
++      contextWindow: report.maxTokens ?? null,
++      parts: null,
++      sources: [],
++      turn: target,
++    });
++  }
++  for (const { item, sourceThreadId } of projection?.visibleTurnItems ?? []) {
++    if (sourceThreadId !== projection?.thread.id || item.type !== "system_notice") continue;
++    if (item.providerThreadId && active !== item.providerThreadId) continue;
++    if (item.runId && !runs.has(item.runId)) continue;
++    const match = editNotice.exec(item.message);
++    if (!match && !item.message.startsWith("FreeHand · Edit rejected · ")) continue;
++    const run = item.runId ? runs.get(item.runId) : null;
++    const turn = run
++      ? { ordinal: run.ordinal, userMessageId: run.userMessageId }
++      : ((item.providerTurnId && byTurn.get(item.providerTurnId)) ?? null);
++    edits.push({
++      id: item.id,
++      at: item.updatedAt.epochMilliseconds,
++      turn,
++      action: !match
++        ? "rejected"
++        : match[1] === "Restored" || match[1] === "Previous context restored"
++          ? "restored"
++          : "edited",
++      before: match?.[2] ?? "",
++      after: match?.[3] ?? "",
++    });
++  }
++  edits.sort((a, b) => b.at - a.at);
++  const counts = new Map<number, number>();
++  for (const snapshot of usage.snapshots ?? []) {
++    const { at, tokens, contextWindow, parts } = snapshot;
++    if (!Number.isFinite(at) || at < 0 || at > 8.64e15) continue;
++    // Snapshots have no turn ID. Never guess across a gap or overlapping attempts.
++    const matches = intervals.filter(({ start, end }) => start <= at && at <= end);
++    const duplicate = counts.get(at) ?? 0;
++    counts.set(at, duplicate + 1);
++    points.push({
++      id: "snapshot:" + at + ":" + duplicate,
++      type: "snapshot",
++      at,
++      tokens,
++      contextWindow,
++      parts,
++      sources: sortedSources(snapshot),
++      turn: matches.length === 1 ? matches[0]!.turn : null,
++    });
++  }
++  points.sort((a, b) => a.at! - b.at!);
++  const { tokens, contextWindow, parts } = usage;
++  points.push({
++    id: "current",
++    type: "current",
++    at: null,
++    tokens,
++    contextWindow,
++    parts,
++    sources: sortedSources(usage),
++    turn: null,
++  });
++  return { points, edits };
++}
++
++export type ContextRange = "recent" | "all" | { readonly from: string; readonly to: string };
++export function contextTimeline(
++  points: readonly ContextPoint[],
++  range: ContextRange,
++  selected: string | null,
++) {
++  const count = points.length;
++  const from =
++    range === "recent" ? Math.max(1, count - 19) : range === "all" ? 1 : Number(range.from);
++  const to = typeof range === "string" ? count : Number(range.to);
++  const valid =
++    Number.isInteger(from) && Number.isInteger(to) && from >= 1 && from <= to && to <= count;
++  const start = valid ? from - 1 : 0;
++  const end = valid ? to - 1 : count - 1;
++  const index = selected === null ? -1 : points.findIndex((point) => point.id === selected);
++  const cursor = index < start || index > end ? end : index;
++  const peak = points.slice(start, end + 1).reduce((max, p) => Math.max(max, p.tokens ?? 0), 1);
++  const x = (i: number) => (end === start ? 50 : 2 + (96 * (i - start)) / (end - start));
++  const y = (point: ContextPoint) =>
++    point.tokens === null ? null : 92 - (84 * point.tokens) / peak;
++  const samples = points.slice(start, end + 1).flatMap((point, i) => {
++    const value = y(point);
++    return value === null ? [] : [{ x: x(start + i), y: value, id: point.id }];
++  });
++  const line = samples.map((p) => p.x + "," + p.y).join(" ");
++  return {
++    start,
++    end,
++    cursor,
++    valid,
++    point: points[cursor]!,
++    dots: samples.length <= 40 ? samples : [],
++    line,
++    x: x(cursor),
++    y: y(points[cursor]!),
++    indexAt(fraction: number) {
++      return Math.round(start + Math.max(0, Math.min(1, (fraction - 0.02) / 0.96)) * (end - start));
++    },
++  };
++}
++
++export const initialContextView = {
++  range: "recent" as ContextRange,
++  selected: null as string | null,
++  graph: false,
++  focus: {} as ContextFocus,
++  playing: false,
++};
++
++export function contextView(points: readonly ContextPoint[], state: typeof initialContextView) {
++  const timeline = contextTimeline(points, state.range, state.selected);
++  const { start, end, cursor } = timeline;
++  const snapshots =
++    state.graph && points.slice(start, end + 1).some((point) => point.type === "snapshot");
++  const nextFrame = (index: number) => {
++    if (!snapshots) return index;
++    let i = index;
++    while (i <= end && points[i]?.type === "turn") i++;
++    return i;
++  };
++  const select = (index: number, replay = false) => {
++    const frame = Math.max(start, Math.min(end, replay ? nextFrame(index) : index));
++    return {
++      ...state,
++      selected: points[frame]!.id,
++      focus: replay && state.focus.kind ? { kind: state.focus.kind } : {},
++      playing: replay && nextFrame(frame + 1) <= end,
++    };
++  };
++  return {
++    ...timeline,
++    select,
++    canPlay: nextFrame(nextFrame(start) + 1) <= end,
++    play: () =>
++      state.playing
++        ? { ...state, playing: false }
++        : select(nextFrame(cursor + 1) > end ? start : cursor, true),
++    showGraph: (graph: boolean) => ({ ...state, graph, focus: {}, playing: false }),
++    setRange: (range: ContextRange) => ({ ...initialContextView, range }),
++  };
++}
++
++export type ContextFocus = {
++  readonly kind?: Kind;
++  readonly page?: number;
++  readonly source?: number;
++};
++export const graphSize = { width: 360, height: 290, nodeWidth: 104, nodeHeight: 52 };
++export function contextGraph(point: ContextPoint, focus: ContextFocus, m: M = mFallback) {
++  const kinds = contextLabels(m);
++  const kind = point.parts && focus.kind;
++  const sources = kind ? point.sources.filter((s) => s.kind === kind) : [];
++  const pages = Math.max(1, Math.ceil(sources.length / 6));
++  const page = Math.min(focus.page ?? 0, pages - 1);
++  const root = {
++    label: kind ? kinds[kind] : m(msg("Context")),
++    tokens: kind ? point.parts![kind] : point.tokens,
++    kind: kind ?? null,
++    file: null,
++    focus: kind ? { kind, page } : {},
++  };
++  const children = kind
++    ? sources.slice(page * 6, page * 6 + 6).map((source, index) => ({
++        label: source.label,
++        tokens: source.tokens,
++        file: source.file ?? null,
++        kind,
++        focus: { kind, page, source: index },
++      }))
++    : point.parts
++      ? contextKinds.map((key) => ({
++          label: kinds[key],
++          tokens: point.parts![key],
++          file: null,
++          kind: key,
++          focus: { kind: key },
++        }))
++      : [];
++  const locations = [
++    [119, 42],
++    [241, 42],
++    [300, 145],
++    [241, 248],
++    [119, 248],
++    [60, 145],
++  ] as const;
++  const nodes = [root, ...children].map((node, i) => {
++    const [x, y] = i === 0 ? [180, 145] : locations[i - 1]!;
++    const weight = Math.min(1, (node.tokens ?? 0) / Math.max(1, root.tokens ?? 1));
++    return {
++      ...node,
++      x,
++      y,
++      size: 0.84 + 0.16 * Math.sqrt(weight),
++      radius: 3 + 6 * Math.sqrt(weight),
++    };
++  });
++  const active =
++    kind && focus.source !== undefined ? (nodes[focus.source + 1] ?? nodes[0]!) : nodes[0]!;
++  return { nodes, active, page, pages, root, sourceCount: sources.length };
++}
++
++export function contextNumber(value: number | null) {
++  if (value == null) return "—";
++  if (value < 1_000) return String(value);
++  if (value < 10_000) return +(value / 1_000).toFixed(1) + "k";
++  if (value < 999_500) return Math.round(value / 1_000) + "k";
++  return +(value / 1_000_000).toFixed(1) + "M";
++}
++
++export function contextInterval(
++  points: readonly ContextPoint[],
++  start: number,
++  end: number,
++  locale: string,
++  m: M = mFallback,
++) {
++  const label = (point: ContextPoint) =>
++    point.at === null ? pointTitle(point, m) : contextTime(point.at, locale);
++  return label(points[start]!) + (start === end ? "" : " – " + label(points[end]!));
++}
++
++export function contextTime(at: number, locale: string) {
++  return new Intl.DateTimeFormat(locale, {
++    month: "short",
++    day: "numeric",
++    hour: "2-digit",
++    minute: "2-digit",
++    second: "2-digit",
++  }).format(at);
++}
++
++export function pointTitle(point: ContextPoint, m: M = mFallback) {
++  if (point.type === "current") return m(msg("Current"));
++  if (point.type === "snapshot") return m(msg("Snapshot"));
++  return m(msg("Turn usage"));
++}
++
++export function editSummary(edit: Edit, m: M = mFallback) {
++  if (edit.action === "rejected") return m(msg("Edit rejected"));
++  const label = edit.action === "restored" ? m(msg("Restored")) : m(msg("Edited"));
++  return label + " · ≈" + edit.before + " → " + edit.after;
++}
++
++export function partShare(point: ContextPoint, kind: Kind) {
++  if (!point.parts) return 0;
++  const total = point.tokens ?? Object.values(point.parts).reduce((sum, value) => sum + value, 0);
++  return total > 0 ? Math.min(100, (point.parts[kind] * 100) / total) : 0;
++}
++
++export function contextPercent(value: number | null, total: number | null) {
++  return value === null || !total ? "—" : Math.round((value * 100) / total) + "%";
++}
++
++export function contextLabels(m: M = mFallback) {
++  return {
++    system: m(msg("System prompt")),
++    tools: m(msg("Tools")),
++    history: m(msg("Messages")),
++    results: m(msg("Tool results")),
++    summaries: m(msg("Summaries")),
++    other: m(msg("Other")),
++  };
++}
+--- a/packages/client-runtime/src/state/server.ts
++++ b/packages/client-runtime/src/state/server.ts
+@@ -1590,6 +1590,15 @@
+
+   return {
+     configValueAtom,
++    subscribeDashboard: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
++      label: "environment-data:server:subscribe-dashboard",
++      tag: WS_METHODS.subscribeDashboard,
++      idleTtlMs: 0,
++    }),
++    changeDashboard: createEnvironmentRpcCommand(runtime, {
++      label: "environment-data:server:change-dashboard",
++      tag: WS_METHODS.changeDashboard,
++    }),
+     subscribeDraft: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
+       label: "environment-data:server:subscribe-draft",
+       tag: WS_METHODS.subscribeDraft,
+--- a/packages/contracts/src/clientRpcPermissions.ts
++++ b/packages/contracts/src/clientRpcPermissions.ts
+@@ -2,6 +2,7 @@
+ import { GitPreparePullRequestThreadInput, GitRunStackedActionInput } from "./git.ts";
+ import {
+   AuthAccessWriteScope,
++  AuthFilesystemReadScope,
+   AuthEnvironmentMaintainScope,
+   AuthOrchestrationOperateScope,
+   AuthOrchestrationReadScope,
+@@ -27,6 +28,8 @@
+   [WS_METHODS.previewClose]: AuthPreviewOperateScope,
+   // Stopping a server signals its processes, as closing a terminal does.
+   [WS_METHODS.previewStopLocalServer]: AuthTerminalOperateScope,
++  [WS_METHODS.subscribeDashboard]: AuthSettingsWriteScope,
++  [WS_METHODS.changeDashboard]: AuthSettingsWriteScope,
+   [WS_METHODS.progressExchange]: AuthSettingsWriteScope,
+   [WS_METHODS.subscribeDraft]: AuthSettingsWriteScope,
+   [WS_METHODS.writeDraft]: AuthSettingsWriteScope,
+@@ -143,6 +146,9 @@
+     const held = mcpClientScopes(decodeLinkPairing(input).access);
+     return [AuthAccessWriteScope, ...held];
+   }
++  if (method === WS_METHODS.subscribeDashboard || method === WS_METHODS.changeDashboard) {
++    return [AuthSettingsWriteScope, AuthOrchestrationReadScope, AuthFilesystemReadScope];
++  }
+   if (method === WS_METHODS.guestShareCreate) {
+     return [AuthAccessWriteScope, AuthOrchestrationReadScope];
+   }
+--- a/packages/contracts/src/environment.ts
++++ b/packages/contracts/src/environment.ts
+@@ -226,6 +226,7 @@
+    */
+   shellThreadFamilies: Schema.optionalKey(Schema.Boolean),
+   shellOlderSettled: Schema.optionalKey(Schema.Boolean),
++  projectDashboard: Schema.optionalKey(Schema.Boolean),
+   progressExchange: Schema.optionalKey(Schema.Boolean),
+   sharedDrafts: Schema.optionalKey(Schema.Boolean),
+   draftAttachments: Schema.optionalKey(Schema.Boolean),
+--- a/packages/contracts/src/index.ts
++++ b/packages/contracts/src/index.ts
+@@ -1,4 +1,5 @@
+ export * from "./baseSchemas.ts";
++export * from "./projectDashboard.ts";
+ export * from "./assistantCitations.ts";
+ export * from "./composerContext.ts";
+ export * from "./composerContextClipboard.ts";
+--- a/packages/contracts/src/orchestrationV2.ts
++++ b/packages/contracts/src/orchestrationV2.ts
+@@ -1259,14 +1259,45 @@
+ });
+ export type OrchestrationV2QueueMessages = typeof OrchestrationV2QueueMessages.Type;
+
++const PiContextParts = Schema.Struct({
++  system: NonNegativeInt,
++  tools: NonNegativeInt,
++  history: NonNegativeInt,
++  results: NonNegativeInt,
++  summaries: NonNegativeInt,
++  other: NonNegativeInt,
++});
++
++const PiContextSource = Schema.Struct({
++  kind: Schema.Literals(["system", "tools", "history", "results", "summaries", "other"]),
++  label: TrimmedNonEmptyString.check(
++    Schema.isMaxLength(80),
++    Schema.isPattern(/^[\p{L}\p{N}_.# ·-]+$/u),
++  ),
++  tokens: NonNegativeInt,
++  file: Schema.optional(
++    TrimmedNonEmptyString.check(
++      Schema.isMaxLength(48),
++      Schema.isPattern(/^[\p{L}\p{N}_][\p{L}\p{N}_.-]*$/u),
++    ),
++  ),
++});
++
++const PiContextSnapshot = Schema.Struct({
++  at: NonNegativeInt,
++  tokens: NonNegativeInt,
++  contextWindow: Schema.NullOr(NonNegativeInt),
++  parts: PiContextParts,
++  sources: Schema.optional(Schema.Array(PiContextSource).check(Schema.isMaxLength(6))),
++});
++
+ export const PiContextUsage = Schema.Struct({
+   version: Schema.Literal(1),
+   tokens: Schema.NullOr(NonNegativeInt),
+   contextWindow: Schema.NullOr(NonNegativeInt),
+-  parts: Schema.Struct({
+-    system: NonNegativeInt, tools: NonNegativeInt, history: NonNegativeInt,
+-    results: NonNegativeInt, summaries: NonNegativeInt, other: NonNegativeInt,
+-  }),
++  parts: PiContextParts,
++  sources: Schema.optional(Schema.Array(PiContextSource).check(Schema.isMaxLength(32))),
++  snapshots: Schema.optional(Schema.Array(PiContextSnapshot).check(Schema.isMaxLength(12))),
+   toolCount: NonNegativeInt,
+   active: NonNegativeInt,
+   history: NonNegativeInt,
+--- /dev/null
++++ b/packages/contracts/src/projectDashboard.ts
+@@ -0,0 +1,88 @@
++import * as Schema from "effect/Schema";
++import { NonNegativeInt, ProjectId, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
++
++export const DASHBOARD_LIMIT = 24;
++const title = TrimmedNonEmptyString.check(Schema.isMaxLength(120));
++const id = TrimmedNonEmptyString.check(Schema.isMaxLength(64));
++const layout = {
++  width: Schema.Literals(["full", "half"]),
++  height: Schema.Literals(["small", "medium", "large"]),
++};
++const link = Schema.TaggedStruct("link", {
++  url: TrimmedNonEmptyString.check(Schema.isMaxLength(2048)),
++});
++const html = Schema.TaggedStruct("html", {
++  threadId: ThreadId,
++  attachmentId: TrimmedNonEmptyString.check(Schema.isMaxLength(256)),
++  height: Schema.Int.check(Schema.isBetween({ minimum: 80, maximum: 2000 })),
++});
++export const BoardSource = Schema.Union([
++  Schema.TaggedStruct("note", { text: Schema.NonEmptyString.check(Schema.isMaxLength(32768)) }),
++  Schema.TaggedStruct("file", { path: TrimmedNonEmptyString.check(Schema.isMaxLength(512)) }),
++  link,
++  html,
++]);
++export type BoardSource = typeof BoardSource.Type;
++const cell = Schema.String.check(Schema.isMaxLength(512));
++const cells = Schema.Array(cell).check(Schema.isMinLength(1), Schema.isMaxLength(16));
++// Only declarative, inert data can be loaded from a project file.
++export const DashboardData = Schema.Union([
++  Schema.Struct({
++    _tag: Schema.Literals(["metric", "status"]),
++    value: cell,
++    detail: Schema.optionalKey(cell),
++  }),
++  Schema.Struct({
++    _tag: Schema.Literals(["line", "bars"]),
++    values: Schema.Array(Schema.Finite).check(Schema.isMinLength(1), Schema.isMaxLength(512)),
++    labels: Schema.optionalKey(Schema.Array(cell).check(Schema.isMaxLength(512))),
++  }),
++  Schema.TaggedStruct("table", {
++    columns: cells,
++    rows: Schema.Array(cells).check(Schema.isMaxLength(200)),
++  }),
++  Schema.TaggedStruct("markdown", { text: Schema.String.check(Schema.isMaxLength(65536)) }),
++]);
++export const BoardContent = Schema.Union([
++  DashboardData,
++  link,
++  html,
++  Schema.TaggedStruct("image", { uri: Schema.String.check(Schema.isMaxLength(700000)) }),
++]);
++export type BoardContent = typeof BoardContent.Type;
++export const BoardCard = Schema.Struct({
++  id,
++  title,
++  ...layout,
++  updatedAt: NonNegativeInt,
++  stale: Schema.Boolean,
++  source: BoardSource,
++  content: Schema.NullOr(BoardContent),
++});
++export type BoardCard = typeof BoardCard.Type;
++export const Dashboard = Schema.Struct({
++  version: NonNegativeInt,
++  cards: Schema.Array(BoardCard).check(Schema.isMaxLength(DASHBOARD_LIMIT)),
++});
++export type Dashboard = typeof Dashboard.Type;
++export const DashboardChange = Schema.Struct({
++  projectId: ProjectId,
++  action: Schema.Union([
++    Schema.TaggedStruct("add", { title, source: BoardSource }),
++    Schema.TaggedStruct("replace", { id, version: NonNegativeInt, title, source: BoardSource }),
++    Schema.TaggedStruct("syncFiles", {}),
++    Schema.TaggedStruct("refresh", { id: Schema.optionalKey(id) }),
++    Schema.TaggedStruct("remove", { id, version: NonNegativeInt }),
++    Schema.TaggedStruct("move", { id, version: NonNegativeInt, to: NonNegativeInt }),
++    Schema.TaggedStruct("resize", { id, version: NonNegativeInt, ...layout }),
++  ]),
++});
++export type DashboardChange = typeof DashboardChange.Type;
++export const DashboardResult = Schema.Literals([
++  "ok",
++  "invalid",
++  "full",
++  "conflict",
++  "unavailable",
++]);
++export type DashboardResult = typeof DashboardResult.Type;
+--- a/packages/contracts/src/rpc.ts
++++ b/packages/contracts/src/rpc.ts
+@@ -7,6 +7,7 @@
+   OrchestrationV2SearchThreadsInput,
+   OrchestrationV2SearchThreadsResult,
+ } from "./orchestrationV2.ts";
++import { Dashboard, DashboardChange, DashboardResult } from "./projectDashboard.ts";
+ import { OrchestrationDispatchCommandError } from "./orchestrationDispatch.ts";
+ import { AgentToolsList, AgentToolsListError, AgentToolsListInput } from "./agentTools.ts";
+ import {
+@@ -642,6 +643,8 @@
+   peerLinksPairClient: "peerLinks.pairClient",
+   peerLinksPairLink: "peerLinks.pairLink",
+   serverGetSettings: "server.getSettings",
++  subscribeDashboard: "server.subscribeDashboard",
++  changeDashboard: "server.changeDashboard",
+   progressExchange: "server.progressExchange",
+   subscribeDraft: "server.subscribeDraft",
+   writeDraft: "server.writeDraft",
+@@ -1163,6 +1166,17 @@
+   afterEdit: Schema.optionalKey(DraftEditId),
+ });
+ export type DraftWrite = typeof DraftWrite.Type;
++const WsSubscribeDashboardRpc = Rpc.make(WS_METHODS.subscribeDashboard, {
++  payload: Schema.Struct({ projectId: ProjectId }),
++  success: Schema.NullOr(Dashboard),
++  error: EnvironmentAuthorizationError,
++  stream: true,
++});
++const WsChangeDashboardRpc = Rpc.make(WS_METHODS.changeDashboard, {
++  payload: DashboardChange,
++  success: DashboardResult,
++  error: EnvironmentAuthorizationError,
++});
+ const WsSubscribeDraftRpc = Rpc.make(WS_METHODS.subscribeDraft, {
+   payload: Schema.Struct({ threadId: ThreadId, includeAttachments: Schema.optionalKey(Schema.Boolean) }),
+   success: Schema.NullOr(SharedDraft),
+@@ -2754,6 +2768,8 @@
+   WsServerRunStorageCleanupRpc,
+   WsServerGetStorageCleanupReportRpc,
+   WsServerGetDatabaseStorageRpc,
++  WsSubscribeDashboardRpc,
++  WsChangeDashboardRpc,
+   WsProgressExchangeRpc,
+   WsSubscribeDraftRpc,
+   WsWriteDraftRpc,
+--- a/packages/provider-acp/src/server/adapter.ts
++++ b/packages/provider-acp/src/server/adapter.ts
+@@ -41,7 +41,7 @@
+ import { AgentScope, AgentScopeThreadId } from "@t3tools/shared/AgentScope";
+ import { parseGrepOutput } from "@t3tools/shared/grepOutput";
+ import * as HostProcess from "@t3tools/shared/HostProcess";
+-import { HTML_RENDER_TOOL_NAME } from "@t3tools/shared/htmlRender";
++import { isPageTool } from "@t3tools/shared/htmlRender";
+ import { modelSelectionsEqual } from "@t3tools/shared/model";
+ import { looksLikeInterimNarration } from "@t3tools/shared/orchestrationV2Timeline";
+ import { type SelfInvocation, selfInvocationArgs } from "@t3tools/shared/nodeRuntime";
+@@ -6266,7 +6266,7 @@
+               mcpIdentity.input ?? unknownRecord(rawInputRecord?.arguments) ?? rawInputRecord ?? {};
+             let output = rawOutput === undefined ? undefined : acpMcpToolCallOutput(rawOutput);
+             const resolvedT3Tool = resolveT3McpToolId(toolName);
+-            const isHtmlRender = resolvedT3Tool === HTML_RENDER_TOOL_NAME;
++            const isHtmlRender = isPageTool(resolvedT3Tool);
+             const isError =
+               compactDynamicToolOutput(output)?.isError === true ||
+               compactDynamicToolOutput(rawOutputRecord?.result)?.isError === true;
+--- a/packages/provider-opencode/src/server/toolItems.ts
++++ b/packages/provider-opencode/src/server/toolItems.ts
+@@ -1,7 +1,7 @@
+ import type { OrchestrationV2TurnItem } from "@t3tools/contracts";
+ import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
+ import { parseGrepOutput } from "@t3tools/shared/grepOutput";
+-import { HTML_RENDER_TOOL_NAME } from "@t3tools/shared/htmlRender";
++import { DASHBOARD_PREVIEW_TOOL_NAME, HTML_RENDER_TOOL_NAME } from "@t3tools/shared/htmlRender";
+ import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
+ import { formatReadToolLabel, formatSearchToolLabel } from "@t3tools/shared/toolActivity";
+ import {
+@@ -172,7 +172,10 @@
+   completedMetadata: unknown,
+   mcpServerName: string,
+ ): ReadonlyArray<{ readonly index: number; readonly input: Record<string, unknown> }> {
+-  return openCodeCodeModeToolCalls(completedMetadata, mcpServerName, HTML_RENDER_TOOL_NAME);
++  return [
++    ...openCodeCodeModeToolCalls(completedMetadata, mcpServerName, HTML_RENDER_TOOL_NAME),
++    ...openCodeCodeModeToolCalls(completedMetadata, mcpServerName, DASHBOARD_PREVIEW_TOOL_NAME),
++  ].sort((left, right) => left.index - right.index);
+ }
+
+ /** Code Mode reports nested calls with their input but no result, so sent messages are found by input. */
+--- a/packages/provider-pi/src/server/adapter.test.ts
++++ b/packages/provider-pi/src/server/adapter.test.ts
+@@ -707,6 +707,52 @@
+       yield* takeEvent(event => event.type === "provider_session.updated" && event.providerSession.extensionStatuses?.length === 0);
+     }).pipe(Effect.scoped, Effect.provide(layerTest)),
+   );
++  it.effect("bounds Pi context sources and history and suppresses duplicate snapshots", () =>
++    Effect.gen(function* () {
++      const fake = yield* makeFakePi;
++      const { runtime, takeEvent } = yield* openRuntime(fake);
++      const parts = { system: 20, tools: 5, history: 35, results: 30, summaries: 10, other: 0 };
++      const source = { kind: "results" as const, label: "read #3", file: "index.ts", tokens: 30 };
++      const sample = { at: 1_800_000_000_000, tokens: 100, contextWindow: null, parts, sources: [source] };
++      const usage = {
++        version: 1 as const, tokens: null, contextWindow: 272000, toolCount: 1, parts,
++        active: 5, history: 30, autoCompact: true, sources: [source],
++        snapshots: Array.from({ length: 12 }, (_, index) => ({ ...sample, at: sample.at + index })),
++      };
++      const emitContext = (value: unknown) => fake.emit({
++        type: "extension_ui_request", method: "setWidget", widgetKey: "envy-freehand-context",
++        widgetLines: [JSON.stringify(value)],
++      });
++      yield* emitContext(usage);
++      yield* takeEvent(event => event.type === "provider_session.updated" &&
++        event.providerSession.extensionStatuses?.[0]?.piContext !== undefined);
++      assert.deepEqual(runtime.providerSession.extensionStatuses?.[0]?.piContext, usage);
++      yield* emitContext(usage);
++      for (const invalid of [
++        { sources: Array(33).fill(source) },
++        { sources: [{ ...source, file: "/home/user/index.ts" }] },
++        { sources: [{ ...source, label: "x".repeat(81) }] },
++        { snapshots: [...usage.snapshots, sample] },
++        { snapshots: [{ ...sample, sources: Array(7).fill(source) }] },
++        { snapshots: [{ ...sample, sources: [{ ...source, file: "C:\\user\\index.ts" }] }] },
++        { snapshots: [{ ...sample, at: -1 }] },
++        { padding: "界".repeat(8192), sources: [] },
++      ]) yield* emitContext({ ...usage, ...invalid });
++      const next = { ...usage, sources: [{ ...source, file: "updated.ts" }] };
++      yield* emitContext(next);
++      const update = yield* takeEvent(event => event.type === "provider_session.updated");
++      assert.equal(update.type, "provider_session.updated");
++      if (update.type === "provider_session.updated") {
++        assert.deepEqual(update.providerSession.extensionStatuses?.[0]?.piContext, next);
++      }
++      const changed = { ...next, snapshots: [{ ...sample, sources: undefined }] };
++      yield* emitContext(changed);
++      yield* takeEvent(event => event.type === "provider_session.updated");
++      assert.deepEqual(runtime.providerSession.extensionStatuses?.[0]?.piContext?.snapshots, [
++        { at: sample.at, tokens: 100, contextWindow: null, parts },
++      ]);
++    }).pipe(Effect.scoped, Effect.provide(layerTest)),
++  );
+   for (const error of [null, "The delivery plan changed; try again"]) {
+     it.effect("waits for the queue control result: " + (error ?? "success"), () => Effect.gen(function* () {
+       const fake = yield* makeFakePi;
+--- a/packages/provider-pi/src/server/adapter.ts
++++ b/packages/provider-pi/src/server/adapter.ts
+@@ -110,6 +110,7 @@
+ const MAX_EXTENSION_STATUSES = 32;
+ const MAX_EXTENSION_STATUS_KEY_LENGTH = 256;
+ const MAX_EXTENSION_STATUS_TEXT_LENGTH = 4096;
++const MAX_CONTEXT_WIDGET_BYTES = 24 * 1024;
+ const PI_UNSOLICITED_ACTIVITY_ERROR =
+   "Pi started agent work outside an active T3 turn. The session was stopped to prevent invisible tool execution.";
+ const SETTLE_PROBE_MAX_ATTEMPTS = 3;
+@@ -1977,7 +1978,12 @@
+           const key = "envy-freehand";
+           if (lines === undefined) {
+             yield* updateExtensionStatus({ statusKey: key });
+-          } else if (Array.isArray(lines) && lines.length === 1 && typeof lines[0] === "string" && lines[0].length <= 2048) {
++          } else if (
++            Array.isArray(lines) &&
++            lines.length === 1 &&
++            typeof lines[0] === "string" &&
++            Buffer.byteLength(lines[0], "utf8") <= MAX_CONTEXT_WIDGET_BYTES
++          ) {
+             const usage = Option.getOrUndefined(decodePiContext(lines[0]));
+             if (usage) {
+               const current = sessionEntity.extensionStatuses?.find(status => status.key === key);
+--- a/packages/shared/src/htmlRender.ts
++++ b/packages/shared/src/htmlRender.ts
+@@ -7,6 +7,9 @@
+ import { EVENT_CODE_SHORTCUT_KEYS } from "./keybindings.ts";
+
+ export const HTML_RENDER_TOOL_NAME = "html_render";
++export const DASHBOARD_PREVIEW_TOOL_NAME = "dashboard_preview";
++export const isPageTool = (name: string | null) =>
++  name === HTML_RENDER_TOOL_NAME || name === DASHBOARD_PREVIEW_TOOL_NAME;
+ export const HTML_RENDER_MIN_HEIGHT = 80;
+ export const HTML_RENDER_MAX_HEIGHT = 2000;
+ // A client fits the frame to the live page up to this height. It only stops a
+--- a/packages/shared/src/t3McpToolPresentation.ts
++++ b/packages/shared/src/t3McpToolPresentation.ts
+@@ -454,6 +454,7 @@
+   ),
+   t3_thread_send_attachments: tool(["Send", "Sending", "Sent", "attachments"], "attachment-send"),
+   html_preview: tool(["Preview", "Previewing", "Previewed", "an HTML page"], "html-preview"),
++  dashboard_preview: tool(["Preview", "Previewing", "Previewed", "a dashboard card"], "html-render"),
+   html_render: tool(["Render", "Rendering", "Rendered", "an HTML page"], "html-render"),
+   send_to_user: tool(["Send", "Sending", "Sent", "a message"], "send-to-user"),
+ };
+--- a/packages/shared/src/t3McpToolPresentationCopy.ts
++++ b/packages/shared/src/t3McpToolPresentationCopy.ts
+@@ -119,6 +119,7 @@
+   ["Send attachments", msg("Send attachments")],
+   ["Preview an HTML page", msg("Preview an HTML page")],
+   ["Render an HTML page", msg("Render an HTML page")],
++  ["Preview a dashboard card", msg("Preview a dashboard card")],
+   ["Send a message", msg("Send a message")],
+ ]);
+
+--- a/packages/shared/src/toolOutput.ts
++++ b/packages/shared/src/toolOutput.ts
+@@ -6,7 +6,7 @@
+ import * as Predicate from "effect/Predicate";
+
+ import {
+-  HTML_RENDER_TOOL_NAME,
++  isPageTool,
+   readHtmlRenderReference,
+   type HtmlRenderReference,
+ } from "./htmlRender.ts";
+@@ -268,7 +268,7 @@
+ }): HtmlRenderReference | undefined {
+   if (
+     item.toolName !== OPENCODE_CODE_MODE_TOOL_NAME &&
+-    resolveT3McpToolId(item.toolName) !== HTML_RENDER_TOOL_NAME
++    !isPageTool(resolveT3McpToolId(item.toolName))
+   ) {
+     return undefined;
+   }

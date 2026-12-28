@@ -19,9 +19,29 @@ type ContextBreakdown = {
   toolCount: number;
 };
 
+type ContextSource = { kind: ContextPart; label: string; tokens: number; file?: string };
+type ContextSample = {
+  at: number;
+  tokens: number;
+  contextWindow: number | null;
+  parts: Record<ContextPart, number>;
+  sources: ContextSource[];
+};
+
+const MAX_SOURCES = 32;
+const MAX_SNAPSHOTS = 12;
+const contextParts: ContextPart[] = ["system", "tools", "history", "results", "summaries", "other"];
+
 type ContextWidgetState = {
   expanded: boolean;
   breakdown?: ContextBreakdown;
+  systemSources: ContextSource[];
+  hiddenTools: Set<string>;
+  snapshots: ContextSample[];
+  lastStatus?: string;
+  lastUsage?: string;
+  lastLeaf?: string | null;
+  edited?: boolean;
 };
 
 function formatTokens(value: number | null | undefined): string {
@@ -43,56 +63,126 @@ function estimateMessageTokens(message: Parameters<typeof estimateTokens>[0]): n
   }
 }
 
-function activeToolStats(pi: ExtensionAPI): { tokens: number; count: number } {
-  try {
-    const active = new Set(pi.getActiveTools());
-    const tools = pi.getAllTools().filter((tool) => active.has(tool.name));
-    const tokens = tools.reduce((total, tool) => {
-      const text = [
-        tool.name,
-        tool.description,
-        JSON.stringify(tool.parameters),
-      ].join("\n");
-      return total + estimateTextTokens(text);
-    }, 0);
-    return { tokens, count: tools.length };
-  } catch {
-    return { tokens: 0, count: 0 };
-  }
+// Only structured metadata can become a label. Never extract text from prompts or commands.
+function safeName(value: unknown): string | undefined {
+  if (typeof value !== "string" || value.length > 48) return;
+  if (!/^[\p{L}\p{N}_][\p{L}\p{N}_.-]{0,47}$/u.test(value) || Buffer.byteLength(value) > 48) return;
+  if (/^(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AKIA)|(?:secret|token|password|credential|id_rsa|id_ed25519)|\.(?:key|pem|p12)$|[a-z\d]{28}/i.test(value)) return;
+  return value;
 }
 
-function buildContextBreakdown(ctx: ExtensionContext, pi: ExtensionAPI): ContextBreakdown {
-  const usage = ctx.getContextUsage();
-  const projection = ctx.sessionManager.buildSessionProjection();
-  const toolStats = activeToolStats(pi);
-  let systemPromptTokens = 0;
-  try {
-    systemPromptTokens = typeof ctx.getSystemPrompt === "function" ? estimateTextTokens(ctx.getSystemPrompt()) : 0;
-  } catch {
-    systemPromptTokens = 0;
-  }
-  const estimates: Record<ContextPart, number> = {
-    system: systemPromptTokens,
-    tools: toolStats.tokens,
-    history: 0,
-    results: 0,
-    summaries: 0,
-    other: 0,
-  };
+function fileName(path: unknown): string | undefined {
+  if (typeof path !== "string" || /[?#\r\n]|:\/\//.test(path)) return;
+  if (/[\\/]pi-freehand-[^\\/]+[\\/]transcript\.json$/.test(path)) return;
+  return safeName(path.slice(Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1));
+}
 
-  for (const entry of projection.entries) {
-    for (const message of entry.messages) {
-      // The effective prompt and active declarations are already counted above.
-      if (message.role === "system") continue;
-      const tokens = estimateMessageTokens(message);
-      if (message.role === "compactionSummary" || message.role === "branchSummary") estimates.summaries += tokens;
-      else if (message.role === "toolResult" || message.role === "bashExecution") estimates.results += tokens;
-      else estimates.history += tokens;
+function toolFile(call: { name: string; arguments?: ToolCall["arguments"] }): string | undefined {
+  return ["read", "edit", "write"].includes(call.name) ? fileName(call.arguments?.path) : undefined;
+}
+
+// Keep the largest contributors per category while scanning, even on very long branches.
+function keepSource(sources: ContextSource[], source: ContextSource) {
+  if (source.tokens <= 0) return;
+  if (sources.length === MAX_SOURCES && sources[MAX_SOURCES - 1].tokens >= source.tokens) return;
+  const index = sources.findIndex(other => other.tokens < source.tokens);
+  sources.splice(index < 0 ? sources.length : index, 0, source);
+  if (sources.length > MAX_SOURCES) sources.pop();
+}
+
+function contextSources(groups: Record<ContextPart, ContextSource[]>, estimates: Record<ContextPart, number>,
+  parts: Record<ContextPart, number>) {
+  const sources: ContextSource[] = [];
+  const remainder: Record<ContextPart, string> = {
+    system: "Other instructions", tools: "Other tools", history: "Other messages",
+    results: "Other results", summaries: "Other summaries", other: "Unattributed",
+  };
+  // Reserve one aggregate row per category so truncated and scaled rows still add up.
+  const leaders = contextParts.flatMap(kind => groups[kind].slice(0, 1));
+  const others = contextParts.flatMap(kind => groups[kind].slice(1)).sort((a, b) => b.tokens - a.tokens);
+  const selected = new Set([...leaders, ...others].slice(0, MAX_SOURCES - contextParts.length));
+  for (const kind of contextParts) {
+    let measured = 0;
+    let allocated = 0;
+    for (const source of groups[kind]) {
+      if (!selected.has(source)) break;
+      measured += source.tokens;
+      const next = Math.round(measured / estimates[kind] * parts[kind]);
+      if (next > allocated) sources.push({ ...source, tokens: next - allocated });
+      allocated = next;
+    }
+    if (parts[kind] > allocated) sources.push({ kind, label: remainder[kind], tokens: parts[kind] - allocated });
+  }
+  return sources.sort((a, b) => b.tokens - a.tokens);
+}
+
+function buildContextBreakdown(ctx: ExtensionContext, pi: ExtensionAPI, state: ContextWidgetState,
+  projection: ReturnType<typeof buildSessionProjection>, tokens: number | null, contextWindow: number | null) {
+  const estimates: Record<ContextPart, number> = { system: 0, tools: 0, history: 0, results: 0, summaries: 0, other: 0 };
+  const groups: Record<ContextPart, ContextSource[]> = { system: [], tools: [], history: [], results: [], summaries: [], other: [] };
+  const rpc = ctx.mode === "rpc";
+  function add(kind: ContextPart, label: string, amount: number, file?: string) {
+    estimates[kind] += amount;
+    if (rpc) keepSource(groups[kind], { kind, label, tokens: amount, ...(file ? { file } : {}) });
+  }
+  let system = 0;
+  try { system = estimateTextTokens(ctx.getSystemPrompt()); } catch { /* Not available during startup. */ }
+  for (const source of state.systemSources) {
+    const amount = Math.min(source.tokens, system);
+    add("system", source.label, amount, source.file);
+    system -= amount;
+  }
+  add("system", "System prompt", system);
+  let toolCount = 0;
+  try {
+    const active = new Set(pi.getActiveTools());
+    for (const tool of pi.getAllTools()) {
+      if (!active.has(tool.name) || state.hiddenTools.has(tool.name)) continue;
+      const size = estimateTextTokens([tool.name, tool.description, JSON.stringify(tool.parameters)].join("\n"));
+      add("tools", safeName(tool.name) ?? "Tool", size);
+      toolCount++;
+    }
+  } catch { /* The tool registry may not be bound yet. */ }
+
+  const files = new Map<string, string>();
+  let index = 0;
+  for (const message of projection.messages) {
+    if (message.role === "system") continue;
+    const amount = estimateMessageTokens(message);
+    const number = " #" + (++index);
+    if (message.role === "compactionSummary" || message.role === "branchSummary") {
+      add("summaries", (message.role === "compactionSummary" ? "Compaction" : "Branch summary") + number, amount);
+    } else if (message.role === "bashExecution") {
+      add("results", "Bash" + number, amount);
+    } else if (!rpc) {
+      add(message.role === "toolResult" ? "results" : "history", "", amount);
+    } else if (message.role === "assistant") {
+      files.clear();
+      const calls = message.content.filter(block => block.type === "toolCall");
+      for (const call of calls) {
+        const file = toolFile(call);
+        if (file && files.size < MAX_SOURCES) files.set(call.id, file);
+      }
+      const tool = calls.length > 1 ? calls.length + " calls" : calls.length ? safeName(calls[0].name) : undefined;
+      add("history", "Assistant" + number + (tool ? " · " + tool : ""), amount,
+        calls.length === 1 ? files.get(calls[0].id) : undefined);
+    } else if (message.role === "toolResult" || message.role === "user" || message.role === "custom") {
+      const result = message.role === "toolResult";
+      const kind = result ? "results" : "history";
+      const name = result ? safeName(message.toolName) ?? "Tool result" : message.role === "user" ? "User" : "Custom";
+      const nested = result && message.nestedCalls?.complete && message.nestedCalls.calls.length === 1
+        ? message.nestedCalls.calls[0] : undefined;
+      const file = result ? files.get(message.toolCallId) ?? (nested && toolFile(nested)) : undefined;
+      const images = typeof message.content === "string" ? [] : message.content.filter(block => block.type === "image");
+      const attachmentTokens = images.length ? estimateMessageTokens({ role: "user", content: images, timestamp: 0 }) : 0;
+      if (attachmentTokens) add(kind, name + number + " · " + images.length + (images.length === 1 ? " image" : " images"), attachmentTokens, file);
+      add(kind, name + number, amount - attachmentTokens, file);
+    } else {
+      add("history", "Message" + number, amount);
     }
   }
 
   const estimatedTotal = Object.values(estimates).reduce((total, value) => total + value, 0);
-  const tokens = usage?.tokens ?? null;
   const total = tokens ?? estimatedTotal;
   const scale = tokens != null && estimatedTotal > tokens && estimatedTotal > 0
     ? tokens / estimatedTotal
@@ -100,7 +190,7 @@ function buildContextBreakdown(ctx: ExtensionContext, pi: ExtensionAPI): Context
   let measured = 0;
   let allocated = 0;
   const parts = { ...estimates };
-  for (const key of Object.keys(estimates) as ContextPart[]) {
+  for (const key of contextParts) {
     measured += estimates[key];
     const next = Math.round(measured * scale);
     parts[key] = next - allocated;
@@ -108,13 +198,13 @@ function buildContextBreakdown(ctx: ExtensionContext, pi: ExtensionAPI): Context
   }
   parts.other += total - allocated;
 
-  const contextWindow = usage?.contextWindow ?? ctx.model?.contextWindow ?? null;
   return {
     tokens,
     contextWindow,
     parts,
     free: contextWindow == null || tokens == null ? null : Math.max(0, contextWindow - tokens),
-    toolCount: toolStats.count,
+    toolCount,
+    sources: rpc ? contextSources(groups, estimates, parts) : [],
   };
 }
 
@@ -162,7 +252,7 @@ function renderContextBar(theme: Theme, breakdown: ContextBreakdown, width: numb
   ];
   const barWidth = Math.max(8, Math.min(32, width));
   const cells = allocateBarCells(values, barWidth);
-  const parts: ContextPart[] = ["system", "tools", "history", "results", "summaries", "other"];
+  const parts = contextParts;
   let bar = "";
   for (const [index, count] of cells.entries()) {
     if (count === 0) continue;
@@ -243,33 +333,42 @@ function usageLine(ctx: ExtensionContext, pi: ExtensionAPI, turn: number, items:
     + (results ? " | tool results ~" + formatTokens(results) : "");
 }
 
-function statusText(ctx: ExtensionContext, autoCompact: boolean): string {
+function refreshStatus(ctx: ExtensionContext, pi: ExtensionAPI, state: ContextWidgetState) {
+  const autoCompact = pi.getSettings().compaction?.enabled ?? true;
   const projection = ctx.sessionManager.buildSessionProjection();
   const usage = ctx.getContextUsage();
-  const percent = usage?.percent == null ? "?" : Math.round(usage.percent) + "%";
-  const tokens = usage?.tokens == null ? "?" : formatTokens(usage.tokens);
-  const window = formatTokens(usage?.contextWindow ?? ctx.model?.contextWindow);
-  const active = projection.entries.filter((entry) => entry.messages.length > 0).length;
+  const tokens = usage?.tokens ?? null;
+  const contextWindow = usage?.contextWindow ?? ctx.model?.contextWindow ?? null;
+  const active = projection.entries.filter(entry => entry.messages.length > 0).length;
   const history = ctx.sessionManager.getBranch().length;
-  return "ctx " + percent + " " + tokens + "/" + window + " · active " + active + " · history " + history + " · auto-threshold=" + (autoCompact ? "on" : "off");
-}
-
-function refreshStatus(ctx: ExtensionContext, pi: ExtensionAPI, state: ContextWidgetState): string {
-  const autoCompact = pi.getSettings().compaction?.enabled ?? true;
-  const status = statusText(ctx, autoCompact);
-  ctx.ui.setStatus("envy-freehand", status);
-  if (!ctx.hasUI || (ctx.mode !== "tui" && ctx.mode !== "rpc")) return status;
-  state.breakdown = buildContextBreakdown(ctx, pi);
+  const percent = usage?.percent == null ? "?" : Math.round(usage.percent) + "%";
+  const status = "ctx " + percent + " " + formatTokens(tokens) + "/" + formatTokens(contextWindow)
+    + " · active " + active + " · history " + history + " · auto-threshold=" + (autoCompact ? "on" : "off");
+  if (ctx.mode !== "rpc" || status !== state.lastStatus) ctx.ui.setStatus("envy-freehand", status);
+  if (!ctx.hasUI || (ctx.mode !== "tui" && ctx.mode !== "rpc")) return;
+  const breakdown = buildContextBreakdown(ctx, pi, state, projection, tokens, contextWindow);
+  state.breakdown = breakdown;
   if (ctx.mode === "rpc") {
-    const { tokens, contextWindow, parts, toolCount } = state.breakdown;
-    ctx.ui.setWidget(CONTEXT_WIDGET_KEY, [JSON.stringify({ version: 1, tokens, contextWindow, parts, toolCount,
-      active: ctx.sessionManager.buildSessionProjection().entries.filter(entry => entry.messages.length > 0).length,
-      history: ctx.sessionManager.getBranch().length, autoCompact,
-    })]);
+    state.lastStatus = status;
+    state.lastLeaf = ctx.sessionManager.getLeafId();
+    state.edited = false;
+    const { parts, toolCount, sources } = breakdown;
+    const current = { version: 1, tokens, contextWindow, parts, toolCount, active, history, autoCompact, sources };
+    const key = JSON.stringify(current);
+    if (state.lastUsage === key) return;
+    state.lastUsage = key;
+    // Only completed samples travel in history. The current point already has full source detail.
+    ctx.ui.setWidget(CONTEXT_WIDGET_KEY, [JSON.stringify({ ...current, snapshots: state.snapshots })]);
+    if (!active) return;
+    state.snapshots.push({
+      at: Date.now(),
+      tokens: tokens ?? Object.values(parts).reduce((sum, value) => sum + value, 0),
+      contextWindow, parts, sources: sources.slice(0, 6),
+    });
+    if (state.snapshots.length > MAX_SNAPSHOTS) state.snapshots.shift();
   } else {
     ctx.ui.setWidget(CONTEXT_WIDGET_KEY, (tui, theme) => renderContextWidget(tui, theme, state), { placement: "aboveEditor" });
   }
-  return status;
 }
 
 type Item = Exclude<Message, { role: "system" }>;
@@ -423,7 +522,10 @@ function itemTokens(items: Item[]) {
 }
 
 export default function (pi: ExtensionAPI) {
-  const widgetState: ContextWidgetState = { expanded: false };
+  function newWidgetState(): ContextWidgetState {
+    return { expanded: false, systemSources: [], hiddenTools: new Set(), snapshots: [] };
+  }
+  let widgetState = newWidgetState();
   let directory: string | undefined;
   let snapshot: { throughId: string; items: Item[]; raw: string; baseline: Item[] } | undefined;
   let notice = "";
@@ -470,7 +572,10 @@ export default function (pi: ExtensionAPI) {
 
   function report(ctx: ExtensionContext, before: number, items: Item[], restored = false): EditSummary {
     const summary = { before, after: itemTokens(items), restored };
-    if (ctx.mode === "rpc") ctx.ui.notify(editLabel(summary), restored ? "warning" : "info");
+    if (ctx.mode === "rpc") {
+      widgetState.edited = true;
+      ctx.ui.notify(editLabel(summary), restored ? "warning" : "info");
+    }
     return summary;
   }
 
@@ -479,7 +584,29 @@ export default function (pi: ExtensionAPI) {
     return join(directory, "transcript.json");
   }
 
-  pi.on("before_agent_start", event => {
+  pi.on("before_agent_start", (event, ctx) => {
+    if (ctx.mode === "rpc" && ctx.hasUI) {
+      const options = event.systemPromptOptions;
+      widgetState.hiddenTools = new Set(options.hiddenTools);
+      const sources: ContextSource[] = [];
+      if (options.forceSystemPrompt === undefined) {
+        for (const { path, content } of options.contextFiles ?? []) {
+          const file = fileName(path);
+          keepSource(sources, { kind: "system", label: "Project instructions", tokens: estimateTextTokens(content),
+            ...(file ? { file } : {}) });
+        }
+        if (options.selectedTools?.some(tool => tool === "read" || tool === "bash")) {
+          for (const skill of options.skills ?? []) {
+            if (skill.disableModelInvocation) continue;
+            const name = safeName(skill.name);
+            const file = fileName(skill.filePath);
+            keepSource(sources, { kind: "system", label: name ? "Skill · " + name : "Skill",
+              tokens: estimateTextTokens(skill.name + skill.description + skill.filePath), ...(file ? { file } : {}) });
+          }
+        }
+      }
+      widgetState.systemSources = sources;
+    }
     event.systemPromptOptions.sections.freehand =
       'Your editable context is ' + JSON.stringify(path()) + ' (JSON {"items":[...]}). '
       + 'Each item has role user, assistant or toolResult and content (text or Pi blocks). '
@@ -490,6 +617,8 @@ export default function (pi: ExtensionAPI) {
 
   // Mirror the canonical branch, excluding transient request-only extension messages.
   pi.on("context_with_system", (event, ctx) => {
+    // Pi commits turn_end drafts only after all handlers have returned.
+    if (widgetState.edited) refreshStatus(ctx, pi, widgetState);
     stopWatching(ctx);
     snapshot = undefined;
     const throughId = ctx.sessionManager.getLeafId();
@@ -560,6 +689,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("session_shutdown", (_event, ctx) => {
+    widgetState = newWidgetState();
     if (watcher || editing) stopWatching(ctx);
     snapshot = undefined;
     notice = "";
@@ -570,11 +700,24 @@ export default function (pi: ExtensionAPI) {
   const updateStatus = (_event: unknown, ctx: ExtensionContext) => {
     refreshStatus(ctx, pi, widgetState);
   };
-  pi.on("session_start", updateStatus);
-  pi.on("session_tree", updateStatus);
+  const resetStatus = (_event: unknown, ctx: ExtensionContext) => {
+    widgetState = newWidgetState();
+    refreshStatus(ctx, pi, widgetState);
+  };
+  pi.on("session_start", resetStatus);
+  pi.on("session_tree", resetStatus);
+  // Pi clears run-specific instructions before settling. Reuse the measured turn
+  // unless an edit, recovery, or queued message moved the branch after turn_end.
+  const refreshBranch = (_event: unknown, ctx: ExtensionContext) => {
+    if (ctx.mode === "rpc" && widgetState.lastLeaf === ctx.sessionManager.getLeafId()) return;
+    refreshStatus(ctx, pi, widgetState);
+  };
+  pi.on("session_before_compact", (event, ctx) => {
+    if (ctx.mode === "rpc" && ctx.hasUI) refreshBranch(event, ctx);
+  });
   pi.on("session_compact", updateStatus);
   pi.on("session_compact_failed", updateStatus);
   pi.on("agent_start", updateStatus);
   pi.on("model_select", updateStatus);
-  pi.on("agent_settled", updateStatus);
+  pi.on("agent_settled", refreshBranch);
 }

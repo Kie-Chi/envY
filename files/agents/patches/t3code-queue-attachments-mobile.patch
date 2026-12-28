@@ -1,0 +1,925 @@
+--- a/apps/mobile/src/features/threads/ComposerQueuedEdit.tsx
++++ b/apps/mobile/src/features/threads/ComposerQueuedEdit.tsx
+@@ -34,6 +34,10 @@
+ export function ComposerQueuedEditAttachments(props: {
+   readonly environmentId: EnvironmentId;
+   readonly attachments: ReadonlyArray<ChatAttachment>;
++  readonly onPreview: (
++    attachment: ChatAttachment,
++    attachments: ReadonlyArray<ChatAttachment>,
++  ) => void;
+   readonly disabled: boolean;
+   readonly onRemove: (attachmentId: string) => void;
+ }) {
+@@ -52,6 +56,7 @@
+           environmentId={props.environmentId}
+           attachment={attachment}
+           disabled={props.disabled}
++          onPress={() => props.onPreview(attachment, props.attachments)}
+           onRemove={props.onRemove}
+         />
+       ))}
+@@ -62,6 +67,7 @@
+ function QueuedEditAttachmentChip(props: {
+   readonly environmentId: EnvironmentId;
+   readonly attachment: ChatAttachment;
++  readonly onPress: () => void;
+   readonly disabled: boolean;
+   readonly onRemove: (attachmentId: string) => void;
+ }) {
+@@ -79,26 +85,33 @@
+ 
+   return (
+     <View className="max-w-[180px] flex-row items-center gap-2 rounded-xl border border-border bg-card py-1 pl-1 pr-2">
+-      {isImage && url !== null ? (
+-        <Image
+-          source={assetImageSource(props.environmentId, resource, url)}
+-          cachePolicy="memory-disk"
+-          contentFit="cover"
+-          style={{ width: 24, height: 24, borderRadius: 6 }}
+-          accessibilityIgnoresInvertColors
+-        />
+-      ) : (
+-        <View className="h-6 w-6 items-center justify-center rounded-md bg-subtle">
+-          <SymbolView
+-            name={isImage ? "photo" : "doc"}
+-            size={12}
+-            tintColorClassName="accent-icon-subtle"
++      <Pressable
++        accessibilityRole="button"
++        accessibilityLabel={gt`Open ${{ name: attachment.name }}`}
++        onPress={props.onPress}
++        className="min-h-8 min-w-0 shrink flex-row items-center gap-2 active:opacity-70"
++      >
++        {isImage && url !== null ? (
++          <Image
++            source={assetImageSource(props.environmentId, resource, url)}
++            cachePolicy="memory-disk"
++            contentFit="cover"
++            style={{ width: 24, height: 24, borderRadius: 6 }}
++            accessibilityIgnoresInvertColors
+           />
+-        </View>
+-      )}
+-      <Text className="min-w-0 shrink text-xs text-foreground" numberOfLines={1}>
+-        {attachment.name}
+-      </Text>
++        ) : (
++          <View className="h-6 w-6 items-center justify-center rounded-md bg-subtle">
++            <SymbolView
++              name={isImage ? "photo" : "doc"}
++              size={12}
++              tintColorClassName="accent-icon-subtle"
++            />
++          </View>
++        )}
++        <Text className="min-w-0 shrink text-xs text-foreground" numberOfLines={1}>
++          {attachment.name}
++        </Text>
++      </Pressable>
+       <Pressable
+         accessibilityRole="button"
+         accessibilityLabel={gt`Remove ${{ name: attachment.name }}`}
+--- a/apps/mobile/src/features/threads/piMobile.test.ts
++++ b/apps/mobile/src/features/threads/piMobile.test.ts
+@@ -4,6 +4,8 @@
+ import {
+   hasCompleteQueueId,
+   parsePiQueueComposerCommand,
++  piAttachmentCommand,
++  piQueueInput,
+   piQueueCompletions,
+   piQueueTrigger,
+ } from "./piQueueCommands";
+@@ -31,6 +33,27 @@
+   }
+   expect(piQueueCompletions("ed", queue).map((item) => item.command)).toEqual(["queue edit"]);
+ });
++it("routes only Pi message commands with files to the outbox", () => {
++  expect(piAttachmentCommand("/queue add")).toEqual({ action: "add", text: "" });
++  expect(piAttachmentCommand("/queue steer x\ny")).toEqual({ action: "steer", text: "x\ny" });
++  expect(piAttachmentCommand("/queue add [file](t3-context://v1/file/a)")?.text)
++    .toBe("[file](t3-context://v1/file/a)");
++  for (const text of ["/queue address", "/queue edit row", "/queue remove row", "/pause", "plain"])
++    expect(piAttachmentCommand(text)).toBeNull();
++});
++
++it("keeps leading attachment chips when a queue command is typed after picking files", () => {
++  const file = "[qa-note.txt](t3-context://v1/file/abc)";
++  const chips = file + " ![image](t3-context://v1/image/def)";
++  expect(piAttachmentCommand(file + " /queue add mobile-check")).toEqual({
++    action: "add", text: file + " mobile-check",
++  });
++  expect(piAttachmentCommand(chips + " /queue steer")).toEqual({ action: "steer", text: chips });
++  expect(piAttachmentCommand(file + " see /queue add later")).toBeNull();
++  expect(piAttachmentCommand("see " + file + " /queue add later")).toBeNull();
++  expect(piQueueInput(file + " /queue clear").command).toBe("/queue clear");
++});
++
+ it("uses exact message IDs and labels image-only entries", () => {
+   expect(hasCompleteQueueId("edit f-1", queue)).toBe(true);
+   expect(hasCompleteQueueId("edit f-", queue)).toBe(false);
+--- a/apps/mobile/src/features/threads/piQueueCommands.ts
++++ b/apps/mobile/src/features/threads/piQueueCommands.ts
+@@ -1,4 +1,5 @@
+ import type { OrchestrationV2QueueMessages, ProviderQueueControl } from "@t3tools/contracts";
++import { collectComposerContextReferences } from "@t3tools/shared/composerContextReferences";
+ import type { ComposerTrigger } from "@t3tools/shared/composerTrigger";
+ import type { ComposerCommandItem } from "./ComposerCommandPopover";
+ 
+@@ -69,6 +70,31 @@
+   | { readonly kind: "edit"; readonly id?: string }
+   | { readonly kind: "unsupported"; readonly message: string };
+ 
++// The picker can insert document chips before the first typed word. Move only
++// leading attachment references into the body, never interpret commands in prose.
++export function piQueueInput(prompt: string) {
++  if (!prompt.includes("/queue") && !prompt.includes("/pause")) return { command: prompt, prefix: "" };
++  let end = 0;
++  if (!prompt.startsWith("/")) {
++    for (const ref of collectComposerContextReferences(prompt)) {
++      if ((ref.kind !== "file" && ref.kind !== "image") || prompt.slice(end, ref.start).trim()) break;
++      end = ref.end;
++    }
++  }
++  return { command: prompt.slice(end).trimStart(), prefix: prompt.slice(0, end).trim() };
++}
++
++// Files use the ordinary T3 outbox. Only these two commands carry a message body.
++export function piAttachmentCommand(prompt: string) {
++  const { command, prefix } = piQueueInput(prompt);
++  const match = /^\/queue[ \t]+(add|steer)(?:[ \t]+([\s\S]*))?$/.exec(command);
++  if (!match) return null;
++  return {
++    action: match[1] === "add" ? "add" as const : "steer" as const,
++    text: [prefix, match[2]?.trim()].filter(Boolean).join(" "),
++  };
++}
++
+ export function parsePiQueueComposerCommand(prompt: string): PiQueueComposerCommand | null {
+   if (prompt.trimEnd() === "/pause")
+     return { kind: "control", control: { action: "pause", paused: true } };
+--- a/apps/mobile/src/features/threads/ThreadComposer.tsx
++++ b/apps/mobile/src/features/threads/ThreadComposer.tsx
+@@ -1,5 +1,6 @@
+ import type { OrchestrationV2QueueMessages } from "@t3tools/contracts";
+-import { parsePiQueueComposerCommand } from "./piQueueCommands";
++import { parsePiQueueComposerCommand, piAttachmentCommand, piQueueInput } from "./piQueueCommands";
++import { useQueueAttachmentPreview } from "./useQueueAttachmentPreview";
+ import { Button } from "../../components/ui/Button";
+ import * as Dialog from "../../components/ui/Dialog";
+ import type { ComposerTextPaste } from "../../native/T3ComposerEditor.types";
+@@ -184,6 +185,7 @@
+   readonly editorRef?: RefObject<ComposerEditorHandle | null>;
+   readonly piQueue?: OrchestrationV2QueueMessages | undefined;
+   readonly onPiCommand?: (text: string) => Promise<boolean>;
++  readonly piQueueBusy?: boolean;
+   readonly onChangeDraftMessage: (value: string) => void;
+   readonly onPickDraftMedia: () => Promise<void>;
+   readonly onPickDraftFiles: () => Promise<void>;
+@@ -566,6 +568,13 @@
+     );
+   };
+ 
++  const previewQueuedAttachment = useQueueAttachmentPreview(
++    props.environmentId, props.selectedThread.id, (source) => {
++      wasExpandedBeforePreviewRef.current = isFocused;
++      setPreviewFile(source);
++    },
++  );
++
+   const closePreview = () => {
+     setPreviewFile(null);
+     setPreviewVideo(null);
+@@ -620,28 +629,34 @@
+         )
+       );
+     };
+-    if (
+-      queuedEdit === null &&
+-      !props.redirectsApproval &&
+-      selectedProviderStatus?.driver === "pi" &&
+-      parsePiQueueComposerCommand(draftAtSend.text)
+-    ) {
++    const piCommand = queuedEdit === null && !props.redirectsApproval &&
++      selectedProviderStatus?.driver === "pi" && parsePiQueueComposerCommand(
++        draftAtSend.attachments.length ? piQueueInput(draftAtSend.text).command : draftAtSend.text,
++      );
++    if (piCommand) {
+       const submit = props.onPiCommand;
+-      if (
+-        !submit ||
+-        props.isDraft ||
+-        !props.canOperateThread ||
+-        draftAtSend.attachments.length ||
+-        draftAtSend.context?.records.length
+-      ) {
+-        Dialog.alert(
+-          "Pi queue",
+-          "Use a connected Pi thread without attachments or additional context.",
+-        );
++      const attachmentCommand = draftAtSend.attachments.length > 0
++        ? piAttachmentCommand(draftAtSend.text) : null;
++      if (!submit || props.isDraft || !props.canOperateThread) {
++        Dialog.alert(gt`Pi queue`, gt`Open a connected Pi session first.`);
++      } else if (attachmentCommand) {
++        if (props.piQueueBusy || props.piQueue?.paused || props.piQueue?.plan?.errorHold ||
++            props.piQueue?.plan?.state === "row-paused") {
++          Dialog.alert(gt`Pi queue`, gt`Finish the current edit or resume the queue before sending attachments.`);
++        } else if (stillSendable()) {
++          // T3 owns the files and message ID. Never submit a second, text-only Pi row.
++          const result = await settlePromise(() => onSendMessage(
++            attachmentCommand.action === "add" ? "queue" : "steer", stillSendable,
++          ));
++          if (AsyncResult.isFailure(result)) Dialog.alert(gt`Pi queue`, gt`Check delivery before retrying.`);
++          else if (result.value !== null) setLongEditor(false);
++        }
++      } else if (draftAtSend.attachments.length || draftAtSend.context?.records.length) {
++        Dialog.alert(gt`Pi queue`, gt`Use /queue add or /queue steer to send attachments.`);
+       } else if (stillSendable()) {
+         const result = await settlePromise(() => submit(draftAtSend.text));
+         if (AsyncResult.isFailure(result))
+-          Dialog.alert("Pi queue", "Check delivery before retrying.");
++          Dialog.alert(gt`Pi queue`, gt`Check delivery before retrying.`);
+         else if (result.value && stillSendable()) setComposerDraftText(composerDraftKey, "");
+       }
+       inFlightThreadIdsRef.current.delete(threadKey);
+@@ -732,6 +747,7 @@
+           <ComposerQueuedEditAttachments
+             environmentId={props.environmentId}
+             attachments={queuedEditAttachments}
++            onPreview={previewQueuedAttachment}
+             disabled={isSubmissionLocked}
+             onRemove={queuedEdit.onRemoveExistingAttachment}
+           />
+--- a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
++++ b/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
+@@ -12,6 +12,7 @@
+ import { piSummary } from "./piSummary";
+ import { AppText } from "../../components/ui/AppText";
+ import { PiSheet } from "./PiSheet";
++import { Button } from "../../components/ui/Button";
+ import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
+ import { prepareSharedComposer, readSharedComposer } from "../../state/sharedComposerDraft";
+ import { ProgressPanel, DraftSyncProvider } from "../../ProgressPanel";
+@@ -864,7 +865,10 @@
+   const context = props.extensionStatuses?.find((status) => status.piContext)?.piContext;
+   const pi = usePiQueue(props.selectedThread, queue, props.canOperateThread);
+   const freehand = props.extensionStatuses?.find((status) => status.key === "envy-freehand-edit")?.text;
+-  const extensionStatus = pi.draft || queue?.total || goalTasks || context || freehand
++  const piHasThreadQueue = queuedCount > 0 && props.serverConfig?.providers.some(
++    (provider) => provider.instanceId === props.selectedThread.modelSelection.instanceId && provider.driver === "pi",
++  );
++  const extensionStatus = piHasThreadQueue || pi.draft || queue?.total || goalTasks || context || freehand
+     ? {
+         ...piSummary(queue, goalTasks, context, pi.recovering, freehand),
+         onPress: pi.show,
+@@ -2171,6 +2175,7 @@
+                         queueCount={props.selectedThreadQueueCount}
+                         piQueue={queue}
+                         onPiCommand={pi.submit}
++                        piQueueBusy={pi.busy || pi.moving || !!pi.draft || !!queue?.plan?.editor}
+                         activeThreadBusy={props.activeThreadBusy}
+                         redirectsApproval={
+                           props.activePendingApprovals.length > 0 &&
+@@ -2238,6 +2243,19 @@
+           prioritizeQueue={!!pi.mine || !!pi.draft || !goalTasks?.currentTaskId}
+           dismissDisabled={pi.busy || pi.moving || (!!pi.mine && !pi.readOnly)}
+         >
++          {piHasThreadQueue ? (
++            <Button
++              label={gt`Thread queue (${{ count: queuedCount }})`}
++              disabled={pi.busy || pi.moving || !!pi.mine || !!pi.draft}
++              onPress={() => {
++                pi.close();
++                navigation.navigate("ThreadQueue", {
++                  environmentId: props.environmentId,
++                  threadId: props.selectedThread.id,
++                });
++              }}
++            />
++          ) : null}
+           <PiQueue model={pi} restore={(text) => {
+             if (!canCiteAssistantText || !props.composerDraftKey || props.queuedRunEdit ||
+                 props.activePendingUserInput || props.activePendingApproval) {
+--- a/apps/mobile/src/features/threads/ThreadQueueControl.tsx
++++ b/apps/mobile/src/features/threads/ThreadQueueControl.tsx
+@@ -26,6 +26,7 @@
+ import { useSafeAreaInsets } from "react-native-safe-area-context";
+ 
+ import { Button } from "../../components/ui/Button";
++import { useQueueAttachmentPreview } from "./useQueueAttachmentPreview";
+ import * as Dialog from "../../components/ui/Dialog";
+ import { FilePreviewModal, type FilePreviewSource } from "../../components/ui/FilePreviewModal";
+ import { SheetHeader } from "../../components/ui/SheetHeader";
+@@ -140,12 +141,14 @@
+   const threadKey = scopedThreadKey(target.environmentId, target.threadId);
+   const editing = useQueuedRunEdit(threadKey);
+   const pendingRequests = useAtomValue(environmentThreadDetails.pendingRequestsAtom(target));
+-  const editBlockedReason = queuedRunEditBlockedReason(
+-    {
+-      openQuestionCount: pendingRequests?.userInputs.length ?? 0,
+-    },
+-    m,
+-  );
++  const editBlockedReason = editing
++    ? gt`Save or cancel the current edit before editing another message.`
++    : queuedRunEditBlockedReason(
++        {
++          openQuestionCount: pendingRequests?.userInputs.length ?? 0,
++        },
++        m,
++      );
+   const promote = useAtomCommand(threadEnvironment.promoteQueuedRun, "promote queued message");
+   const cancel = useAtomCommand(threadEnvironment.cancelQueuedRun, "remove queued message");
+   const resume = useAtomCommand(threadEnvironment.resumeThreadQueue, "resume queue");
+@@ -156,6 +159,11 @@
+   const [resuming, setResuming] = useState(false);
+   const [busyRunId, setBusyRunId] = useState<RunId | null>(null);
+   const [previewFile, setPreviewFile] = useState<FilePreviewSource | null>(null);
++  const previewAttachment = useQueueAttachmentPreview(
++    target.environmentId,
++    target.threadId,
++    setPreviewFile,
++  );
+   const busyRef = useRef(false);
+   const queuedRuns = workflow?.queuedRuns ?? [];
+ 
+@@ -352,7 +360,7 @@
+                     <QueueAttachmentThumbnails
+                       environmentId={target.environmentId}
+                       attachments={attachments}
+-                      onPressPreview={setPreviewFile}
++                      onPressPreview={previewAttachment}
+                     />
+                     <View className="min-w-0 flex-1 gap-0.5">
+                       {message ? (
+@@ -478,11 +486,9 @@
+ function QueueAttachmentThumbnails(props: {
+   readonly environmentId: EnvironmentId;
+   readonly attachments: ReadonlyArray<ChatAttachment>;
+-  readonly onPressPreview: (source: FilePreviewSource) => void;
++  readonly onPressPreview: ReturnType<typeof useQueueAttachmentPreview>;
+ }) {
+-  const images = props.attachments.filter((attachment) => attachment.mimeType.startsWith("image/"));
+-  const gallery = images.map((attachment) => queueImagePreview(props.environmentId, attachment));
+-  const shown = images.slice(0, THUMBNAIL_LIMIT);
++  const shown = props.attachments.slice(0, THUMBNAIL_LIMIT);
+   const overflow = props.attachments.length - shown.length;
+   if (props.attachments.length === 0) return null;
+   return (
+@@ -492,12 +498,7 @@
+           key={attachment.id}
+           environmentId={props.environmentId}
+           attachment={attachment}
+-          onPress={() =>
+-            props.onPressPreview({
+-              ...queueImagePreview(props.environmentId, attachment),
+-              gallery,
+-            })
+-          }
++          onPress={() => props.onPressPreview(attachment, props.attachments)}
+         />
+       ))}
+       {overflow > 0 ? (
+@@ -521,30 +522,14 @@
+   } as const;
+ }
+ 
+-function queueImagePreview(environmentId: EnvironmentId, attachment: ChatAttachment) {
+-  const resource = queueAttachmentResource(attachment);
+-  return {
+-    kind: "image",
+-    environmentId,
+-    resource,
+-    name: attachment.name,
+-    mimeType: attachment.mimeType,
+-    actionsSource: {
+-      name: attachment.name,
+-      mimeType: attachment.mimeType,
+-      environmentId,
+-      resource,
+-    },
+-  } as const;
+-}
+-
+ function QueueAttachmentThumbnail(props: {
+   readonly environmentId: EnvironmentId;
+   readonly attachment: ChatAttachment;
+   readonly onPress: () => void;
+ }) {
+   const resource = queueAttachmentResource(props.attachment);
+-  const url = useAssetUrl(props.environmentId, resource);
++  const isImage = props.attachment.mimeType.startsWith("image/");
++  const url = useAssetUrl(props.environmentId, isImage ? resource : null);
+   const gt = useGT();
+   return (
+     // Its own press target, so tapping an image previews it instead of editing the message.
+@@ -555,7 +540,11 @@
+       onPress={props.onPress}
+       className="active:opacity-70"
+     >
+-      {url === null ? (
++      {!isImage ? (
++        <View className="h-6 w-6 items-center justify-center rounded bg-subtle">
++          <SymbolView name="doc" size={16} tintColorClassName="accent-icon-muted" />
++        </View>
++      ) : url === null ? (
+         <View className="h-6 w-6 rounded bg-subtle" />
+       ) : (
+         <Image
+--- /dev/null
++++ b/apps/mobile/src/features/threads/useQueueAttachmentPreview.ts
+@@ -0,0 +1,48 @@
++import { useNavigation } from "@react-navigation/native";
++import type { ChatAttachment, EnvironmentId, ThreadId } from "@t3tools/contracts";
++import { Keyboard } from "react-native";
++import type { FilePreviewSource } from "../../components/ui/FilePreviewModal.types";
++import { remoteAttachmentImageSource } from "../../lib/filePreviewGallery";
++import { isPdfFile } from "../../lib/filePreview";
++
++/** Server attachments stay remote even while new local files are being uploaded. */
++export function useQueueAttachmentPreview(
++  environmentId: EnvironmentId,
++  threadId: ThreadId,
++  show: (source: FilePreviewSource) => void,
++) {
++  const navigation = useNavigation();
++  return (attachment: ChatAttachment, attachments: readonly ChatAttachment[]) => {
++    Keyboard.dismiss();
++    const { id, name, mimeType, sizeBytes } = attachment;
++    if (mimeType.startsWith("image/")) {
++      show({
++        ...remoteAttachmentImageSource(environmentId, id, attachment),
++        gallery: attachments
++          .filter((entry) => entry.mimeType.startsWith("image/"))
++          .map((entry) => remoteAttachmentImageSource(environmentId, entry.id, entry)),
++      });
++    } else if (isPdfFile(attachment)) {
++      show({
++        kind: "pdf",
++        name,
++        environmentId,
++        resource: {
++          _tag: "attachment",
++          attachmentId: id,
++          fileName: name,
++          mimeType: "application/pdf",
++        },
++      });
++    } else {
++      navigation.navigate("ThreadAttachment", {
++        environmentId,
++        threadId,
++        attachmentId: id,
++        name,
++        mimeType,
++        sizeBytes: String(sizeBytes),
++      });
++    }
++  };
++}
+--- a/apps/mobile/src/state/edit-pending-thread-message.test.ts
++++ b/apps/mobile/src/state/edit-pending-thread-message.test.ts
+@@ -83,6 +83,15 @@
+   state.flush.mockResolvedValue(undefined);
+ });
+ describe("editing a pending message", () => {
++  it("keeps a Pi command separate from another draft and returns the original files", async () => {
++    const queued = { ...message, piQueueAction: "add" as const };
++    await expect(editPendingThreadMessage(queued)).rejects.toThrow(/current draft/);
++    expect(state.remove).not.toHaveBeenCalled();
++    state.draft.text = "";
++    expect(await editPendingThreadMessage(queued)).toBe(true);
++    expect(state.draft.text.trim()).toBe("/queue add Queued task");
++    expect(state.draft.attachments).toEqual(message.attachments);
++  });
+   it("locks delivery and persists text, attachments, and freshContext before removing the queued copy", async () => {
+     state.confirm.mockImplementationOnce(async () => {
+       expect(state.held[message.messageId]).toBe(true);
+--- a/apps/mobile/src/state/edit-pending-thread-message.ts
++++ b/apps/mobile/src/state/edit-pending-thread-message.ts
+@@ -2,6 +2,7 @@
+ import { msg } from "gt-react-native";
+ import { m } from "../i18n/messages";
+ import { scopedThreadKey } from "../lib/scopedEntities";
++import { queuedDraftText } from "./thread-outbox-model";
+ import { appAtomRegistry } from "./atom-registry";
+ import {
+   confirmThreadOutboxMessageQueued,
+@@ -44,13 +45,16 @@
+     const revision = threadOutboxRevision(message.messageId);
+     await waitForComposerDraftsLoaded();
+     const snapshot = getComposerDraftSnapshot(draftKey);
++    if (message.piQueueAction && (snapshot.text || snapshot.attachments.length)) {
++      throw new Error(m(msg("Finish the current draft before editing this queued command.")));
++    }
+     const attachmentIds = new Set(snapshot.attachments.map((attachment) => attachment.id));
+     for (const attachment of message.attachments) attachmentIds.add(attachment.id);
+     if (attachmentIds.size > PROVIDER_SEND_TURN_MAX_ATTACHMENTS) {
+       throw new Error(m(msg("Remove attachments from the composer before editing this message.")));
+     }
+     try {
+-      await mergeComposerDraftContent(draftKey, message);
++      await mergeComposerDraftContent(draftKey, { ...message, text: queuedDraftText(message) });
+     } finally {
+       rollback = { snapshot, merged: getComposerDraftSnapshot(draftKey) };
+     }
+--- a/apps/mobile/src/state/queued-run-edit.test.ts
++++ b/apps/mobile/src/state/queued-run-edit.test.ts
+@@ -26,6 +26,7 @@
+   startQueuedRunEditSave,
+   beginQueuedRunEdit,
+   getQueuedRunEdit,
++  endQueuedRunEdit,
+   queuedEditDraftKey,
+   removeQueuedRunEditAttachment,
+   resolveQueuedEditPayload,
+@@ -34,6 +35,8 @@
+ import { threadComposerErrorsAtom } from "./thread-composer-error";
+ import {
+   flushComposerDrafts,
++  replaceComposerDraftAttachments,
++  updateComposerDraftSettings,
+   getComposerDraftSnapshot,
+   setComposerDraftText,
+   waitForComposerDraftsLoaded,
+@@ -162,6 +165,53 @@
+ });
+ 
+ describe("beginQueuedRunEdit", () => {
++  it.each(["failed-save", "same-run", "different-run"])(
++    "preserves the editor, selected model, file and server removals on %s",
++    (mode) => {
++      const key = "queue:" + mode;
++      const entry = {
++        ...edit([image("drop"), image("keep"), file("doc")]),
++        modelSelection: { instanceId: ProviderInstanceId.make("pi"), model: "first" },
++      };
++      const draftKey = queuedEditDraftKey(key, entry.runId);
++      const other = RunId.make("run-2");
++      const runs = Atom.make([
++        { id: entry.runId, status: "queued" },
++        { id: other, status: "queued" },
++      ]);
++      setComposerDraftText(key, "original thread draft");
++      beginQueuedRunEdit(key, entry, runs);
++      removeQueuedRunEditAttachment(key, "drop");
++      setComposerDraftText(draftKey, "unsaved");
++      const local = {
++        type: "file" as const,
++        id: "local",
++        name: "note.txt",
++        mimeType: "text/plain",
++        sizeBytes: 5,
++        fileUri: "file:///documents/note.txt",
++        uploadedAttachmentId: "upload",
++        uploadEnvironmentId: EnvironmentId.make("env"),
++      };
++      replaceComposerDraftAttachments(draftKey, [local]);
++      const model = { ...entry.modelSelection, model: "selected" };
++      updateComposerDraftSettings(draftKey, { modelSelection: model });
++      if (mode === "failed-save") startQueuedRunEditSave(key)!(false);
++      else beginQueuedRunEdit(key, mode === "same-run" ? entry : { ...entry, runId: other }, runs);
++      expect(getComposerDraftSnapshot(draftKey)).toMatchObject({
++        text: "unsaved",
++        attachments: [local],
++        modelSelection: model,
++      });
++      expect(getQueuedRunEdit(key)).toMatchObject({
++        runId: entry.runId,
++        existingAttachments: [image("keep"), file("doc")],
++      });
++      endQueuedRunEdit(key);
++      expect(getComposerDraftSnapshot(key).text).toBe("original thread draft");
++      expect(getComposerDraftSnapshot(draftKey).attachments).toEqual([]);
++    },
++  );
+   it.each(["", "Ultrathink:\n"])(
+     "opens attachment-only edits without the placeholder and treats them as untouched (%j)",
+     (prefix) => {
+--- a/apps/mobile/src/state/queued-run-edit.ts
++++ b/apps/mobile/src/state/queued-run-edit.ts
+@@ -155,10 +155,8 @@
+   edit: QueuedRunEdit,
+   runs: QueuedRunsAtom,
+ ): void {
+-  const previous = getQueuedRunEdit(threadKey);
+-  if (previous !== null && previous.runId !== edit.runId) {
+-    clearComposerDraft(queuedEditDraftKey(threadKey, previous.runId));
+-  }
++  // The open editor owns its draft, pending picks and save until it exits explicitly.
++  if (getQueuedRunEdit(threadKey) !== null) return;
+   // The composer moves off the thread draft, so a paste or pick still running for it is dropped.
+   abortComposerDraftOperations(threadKey);
+   const draftKey = queuedEditDraftKey(threadKey, edit.runId);
+--- a/apps/mobile/src/state/threadOutboxDelivery.test.ts
++++ b/apps/mobile/src/state/threadOutboxDelivery.test.ts
+@@ -97,7 +97,12 @@
+ 
+ vi.mock("./server", async () => {
+   const { Atom } = await import("effect/reactivity");
+-  return { serverEnvironment: { configValueAtom: Atom.family(() => Atom.make(null)), writeDraft: { label: "draft", run: harness.clearShared } } };
++  return {
++    serverEnvironment: {
++      configValueAtom: Atom.family(() => Atom.make(null)),
++      writeDraft: { label: "draft", run: harness.clearShared },
++    },
++  };
+ });
+ 
+ vi.mock("./git", () => ({ gitEnvironment: {} }));
+@@ -374,17 +379,27 @@
+       const key = "environment-1:thread-1";
+       const syncStamp = { version: 8, digest: "sent" };
+       const message = { ...queuedMessage({ messageId: "sent", text: "message" }), syncStamp };
+-      harness.clearShared.mockReturnValueOnce(Effect.succeed({ text: "", version: 9, editId: "sent" }));
++      harness.clearShared.mockReturnValueOnce(
++        Effect.succeed({ text: "", version: 9, editId: "sent" }),
++      );
+       composerDrafts.saveSharedDraft(key, syncStamp, "message");
+       yield* Effect.promise(() => harness.manager.enqueue(message));
+       composerDrafts.clearComposerDraftContent(key);
+       composerDrafts.setComposerDraftText(key, "next");
+       expect(harness.clearShared).not.toHaveBeenCalled();
+-      yield* completeQueuedMessageDelivery(message, harness.manager.revisionOf(message.messageId), 1);
++      yield* completeQueuedMessageDelivery(
++        message,
++        harness.manager.revisionOf(message.messageId),
++        1,
++      );
+       expect(harness.clearShared).toHaveBeenCalledWith(appAtomRegistry, {
+-        environmentId: message.environmentId, input: { threadId: message.threadId, version: 8, text: "", editId: "sent" },
++        environmentId: message.environmentId,
++        input: { threadId: message.threadId, version: 8, text: "", editId: "sent" },
++      });
++      expect(composerDrafts.getComposerDraftSnapshot(key)).toMatchObject({
++        text: "next",
++        syncStamp: { version: 9 },
+       });
+-      expect(composerDrafts.getComposerDraftSnapshot(key)).toMatchObject({ text: "next", syncStamp: { version: 9 } });
+     }),
+   );
+   it.effect(
+@@ -1036,6 +1051,55 @@
+     }),
+   );
+ 
++  it.effect("restores a rejected Pi command with its image and uploaded file exactly once", () =>
++    Effect.gen(function* () {
++      const original = withReusedFileUpload(
++        queuedMessage({
++          messageId: "pi-file",
++          text: "inspect",
++          fileUri: "file:///documents/report.pdf",
++        }),
++        "upload-1",
++      );
++      const message: QueuedThreadMessage = {
++        ...original,
++        piQueueAction: "steer",
++        dispatchMode: "steer",
++        attachments: [
++          ...original.attachments,
++          {
++            type: "image",
++            id: "local",
++            mimeType: "image/png",
++            sizeBytes: 8,
++            name: "shot.png",
++            fileUri: "file:///documents/shot.png",
++            previewUri: "file:///documents/shot.png",
++          },
++        ],
++      };
++      const key = message.environmentId + ":" + message.threadId;
++      yield* Effect.promise(() => harness.manager.enqueue(message));
++      appAtomRegistry.set(composerDrafts.composerDraftsAtom, {
++        [key]: { text: "work", attachments: [] },
++      });
++      expect(yield* restoreRejectedQueuedMessage(message, "rejected")).toBe("blocked");
++      expect(remainingMessages()).toEqual([message]);
++      appAtomRegistry.set(composerDrafts.composerDraftsAtom, {});
++      harness.draftFile.setWriteError(new Error("disk full"));
++      expect(yield* restoreRejectedQueuedMessage(message, "rejected")).toBe("retry");
++      expect(composerDrafts.getComposerDraftSnapshot(key).attachments).toHaveLength(0);
++      expect(remainingMessages()).toEqual([message]);
++      harness.draftFile.setWriteError(null);
++      expect(yield* restoreRejectedQueuedMessage(message, "rejected")).toBe("restored");
++      expect(composerDrafts.getComposerDraftSnapshot(key)).toMatchObject({
++        text: "/queue steer inspect",
++        attachments: message.attachments,
++      });
++      expect(remainingMessages()).toEqual([]);
++    }),
++  );
++
+   it.effect("rolls a failed recovery merge back so the retry cannot duplicate the text", () =>
+     Effect.gen(function* () {
+       const message = queuedMessage({ messageId: "message-restore", text: "queued text" });
+--- a/apps/mobile/src/state/threadOutboxDelivery.ts
++++ b/apps/mobile/src/state/threadOutboxDelivery.ts
+@@ -25,6 +25,7 @@
+   type EnvironmentId,
+ } from "@t3tools/contracts";
+ import { buildTemporaryWorktreeBranchName } from "@t3tools/shared/git";
++import { restoreAttachmentOnlyBootstrapPrompt } from "@t3tools/shared/composerContextReferences";
+ import * as Cause from "effect/Cause";
+ import * as Clock from "effect/Clock";
+ import * as Effect from "effect/Effect";
+@@ -73,6 +74,7 @@
+ import { removeThreadOutboxMessage } from "./thread-outbox-removal";
+ import {
+   isQueuedThreadCreationSendable,
++  queuedDraftText,
+   resolveThreadOutboxDeliveryAction,
+   resolveThreadOutboxDispatchStep,
+   resolveThreadOutboxFailureAction,
+@@ -348,14 +350,24 @@
+     const { environmentId, threadId, messageId, syncStamp } = queuedMessage;
+     const key = scopedThreadKey(environmentId, threadId);
+     // Outbox persistence alone is not delivery. A draft retry never retries the turn.
+-    yield* Effect.promise(() => deliveredDraft(threadId, messageId, syncStamp,
+-      () => getComposerDraftSnapshot(key).syncStamp,
+-      (stamp) => saveSharedDraft(key, stamp),
+-      async (input) => {
+-        const result = await runAtomCommand(appAtomRegistry, serverEnvironment.writeDraft, { environmentId, input }, { reportFailure: false });
+-        return AsyncResult.isSuccess(result) ? result.value : null;
+-      },
+-    ));
++    yield* Effect.promise(() =>
++      deliveredDraft(
++        threadId,
++        messageId,
++        syncStamp,
++        () => getComposerDraftSnapshot(key).syncStamp,
++        (stamp) => saveSharedDraft(key, stamp),
++        async (input) => {
++          const result = await runAtomCommand(
++            appAtomRegistry,
++            serverEnvironment.writeDraft,
++            { environmentId, input },
++            { reportFailure: false },
++          );
++          return AsyncResult.isSuccess(result) ? result.value : null;
++        },
++      ),
++    );
+   }
+   yield* forgetCloudQueuedMessage(queuedMessage);
+   // Editors can acquire entries during startTurn without bumping revisions; CAS alone would lose unsaved edits.
+@@ -505,6 +517,14 @@
+       yield* storage("load-drafts", queuedMessage.messageId, () => waitForComposerDraftsLoaded());
+       if (editing()) return "deferred" as const;
+       const originalDraft = getComposerDraftSnapshot(draftKey);
++      if (queuedMessage.piQueueAction && (originalDraft.text || originalDraft.attachments.length)) {
++        setThreadComposerError(
++          threadKey,
++          m(msg("Finish the current draft to restore the queued command.")),
++          queuedMessage.messageId,
++        );
++        return "blocked" as const;
++      }
+       const existingAttachmentIds = new Set(
+         originalDraft.attachments.map((attachment) => attachment.id),
+       );
+@@ -534,7 +554,7 @@
+       // The merge publishes even when persisting it fails, so the rollback is captured either way.
+       yield* storage("restore-to-draft", queuedMessage.messageId, () =>
+         mergeComposerDraftContent(draftKey, {
+-          text: queuedMessage.text,
++          text: queuedDraftText(queuedMessage),
+           context: queuedMessage.context,
+           attachments: queuedMessage.attachments,
+         }),
+@@ -860,6 +880,8 @@
+       editorDraftKey === null ? undefined : currentDrafts[editorDraftKey]?.attachments;
+     const unsubscribe = appAtomRegistry.subscribe(composerDraftsAtom, (drafts) => {
+       if (
++        (!queuedMessage.piQueueAction ||
++          drafts[draftKey]?.text === currentDrafts[draftKey]?.text) &&
+         drafts[draftKey]?.attachments === blockedAttachments &&
+         (editorDraftKey === null || drafts[editorDraftKey]?.attachments === editorAttachments)
+       ) {
+@@ -1027,7 +1049,12 @@
+           messageId: queuedMessage.messageId,
+           role: "user",
+           ...serializeComposerMessageForServer(
+-            queuedMessage.text,
++            queuedMessage.piQueueAction
++              ? restoreAttachmentOnlyBootstrapPrompt(
++                  queuedMessage.text,
++                  prepared.attachments.length > 0,
++                )
++              : queuedMessage.text,
+             uploadedComposerContext(
+               queuedMessage.context,
+               queuedMessage.attachments,
+--- a/apps/mobile/src/state/thread-outbox-model.ts
++++ b/apps/mobile/src/state/thread-outbox-model.ts
+@@ -60,6 +60,7 @@
+   commandId: CommandId,
+   text: Schema.String,
+   restoreToDraft: Schema.optional(Schema.Boolean),
++  piQueueAction: Schema.optional(Schema.Literals(["add", "steer"])),
+   syncStamp: Schema.optional(DraftStamp),
+   context: Schema.optional(OrchestrationMessageContext),
+   attachments: Schema.Array(DraftComposerAttachmentSchema),
+@@ -98,6 +99,8 @@
+   readonly commandId: CommandId;
+   readonly text: string;
+   readonly restoreToDraft?: boolean;
++  /** Local only. Restore the command on edit or rejection, never include it in the prompt. */
++  readonly piQueueAction?: "add" | "steer";
+   readonly syncStamp?: DraftStamp | undefined;
+   readonly context?: OrchestrationMessageContext;
+   readonly attachments: ReadonlyArray<DraftComposerAttachment>;
+@@ -164,6 +167,12 @@
+   );
+ }
+ 
++export function queuedDraftText(message: QueuedThreadMessage): string {
++  return message.piQueueAction
++    ? ("/queue " + message.piQueueAction + " " + message.text).trimEnd()
++    : message.text;
++}
++
+ export function encodeQueuedThreadMessage(message: QueuedThreadMessage): unknown {
+   return encodeStoredQueuedThreadMessage({
+     schemaVersion: THREAD_OUTBOX_SCHEMA_VERSION,
+--- a/apps/mobile/src/state/thread-outbox.test.ts
++++ b/apps/mobile/src/state/thread-outbox.test.ts
+@@ -112,6 +112,27 @@
+ }
+ 
+ describe("thread outbox", () => {
++  it("persists the Pi command, message identity and local file across restart", () => {
++    const message: QueuedThreadMessage = {
++      ...queuedMessage({ messageId: "pi-file", createdAt: "2026-09-06T10:00:00.000Z" }),
++      piQueueAction: "add",
++      dispatchMode: "queue",
++      text: "",
++      attachments: [
++        {
++          type: "file",
++          name: "doc.txt",
++          id: "doc",
++          fileUri: "file:///documents/doc.txt",
++          sizeBytes: 8,
++          mimeType: "text/plain",
++        },
++      ],
++    };
++    expect(
++      decodeQueuedThreadMessage(JSON.parse(JSON.stringify(encodeQueuedThreadMessage(message)))),
++    ).toEqual(message);
++  });
+   it("retains structured context through a persisted offline queue round trip", () => {
+     const message: QueuedThreadMessage = {
+       ...queuedMessage({ messageId: "context-message", createdAt: "2026-09-06T12:00:00.000Z" }),
+--- a/apps/mobile/src/state/use-thread-composer-state.ts
++++ b/apps/mobile/src/state/use-thread-composer-state.ts
+@@ -139,6 +139,7 @@
+ } from "./use-thread-detail";
+ import { useThreadSelection } from "./use-thread-selection";
+ import { enqueueThreadOutboxMessage } from "./thread-outbox";
++import { piAttachmentCommand } from "../features/threads/piQueueCommands";
+ import { dispatchingQueuedMessageIdsAtom, useThreadOutboxMessages } from "./use-thread-outbox";
+ import { threadEnvironment } from "./threads";
+ import { useAtomCommand } from "./use-atom-command";
+@@ -874,11 +875,11 @@
+     const setupRunning = [selectedThreadActivityRun?.status, selectedThreadRuntime?.status].some(
+       (status) => status === "preparing" || status === "starting",
+     );
+-    const followUpDispatchMode = setupRunning
+-      ? "queue"
+-      : followUpAction === "auto"
+-        ? null
+-        : followUpAction;
++    const piCommand = beforeDispatch === undefined && attachments.length > 0 && provider?.driver === "pi"
++      ? piAttachmentCommand(draft.text) : null;
++    const followUpDispatchMode = piCommand
++      ? piCommand.action === "add" ? "queue" : "steer"
++      : setupRunning ? "queue" : followUpAction === "auto" ? null : followUpAction;
+ 
+     // A redirect belongs to the approval it answers; the armed session waits for the next message.
+     const freshContext = beforeDispatch === undefined && isFreshSessionPending(threadKey);
+@@ -901,7 +902,8 @@
+       threadId: selectedThreadShell.id,
+       messageId,
+       commandId: CommandId.make(metadata.commandId),
+-      text,
++      text: piCommand?.text ?? text,
++      ...(piCommand ? { piQueueAction: piCommand.action } : {}),
+       attachments,
+       context: draft.context,
+       modelSelection,
+@@ -925,7 +927,7 @@
+       (error: unknown) => {
+         // Restore with uncapped append; capped merge could drop attachments added during the failed write.
+         void mergeComposerDraftContent(threadKey, {
+-          text,
++          text: draft.text,
+           context: draft.context,
+           attachments: [],
+         });

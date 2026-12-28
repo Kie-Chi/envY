@@ -194,7 +194,8 @@ T3_MOBILE_TEST_PLATFORM=android pnpm exec vp test run --project react \
   src/features/files/ThreadFilesRouteScreen.test.tsx src/lib/filePreview.test.ts src/features/threads/ThreadMarkdownImage.test.tsx
 pnpm exec vp test run --project unit src/dependency-graph.test.ts app.config.test.ts src/features/updates/ src/features/agent-awareness/remoteRegistration.test.ts \
   src/lib/threadActivity.test.ts src/lib/layout.test.ts src/features/threads/thread-feed-scroll-position.test.ts \
-  src/features/review/turnEdits.test.ts \
+  src/features/review/turnEdits.test.ts src/features/threads/threadQueueControlPresentation.test.ts \
+  src/state/queued-run-edit.test.ts src/state/edit-pending-thread-message.test.ts src/state/thread-outbox.test.ts \
   src/features/threads/threadMessageJump.test.ts src/features/review/reviewModel.test.ts \
   src/lib/markdownDocument.test.ts src/lib/mobileThemeRuntime.test.ts src/lib/storage.test.ts \
   src/features/threads/pending-thread-feed.test.ts src/features/threads/piMobile.test.ts src/features/threads/goalTaskSnapshots.test.ts \
@@ -206,7 +207,7 @@ pnpm exec vp test run --project unit src/dependency-graph.test.ts app.config.tes
   src/ProjectDashboard.logic.test.ts src/features/sharing/ src/features/threads/incomingShareImport.test.ts src/features/threads/imageCanvas.test.ts \
   src/lib/filePreviewGallery.test.ts src/lib/composerImages.test.ts src/state/use-composer-drafts.test.ts src/state/threadOutboxDelivery.test.ts
 pnpm exec vp test run --project unit src/reactCompilerCoverage.test.ts \
-  -t 'ProgressPanel|ProgressClock|ProgressUI|Dashboard|HtmlRenderWebView|ImageEditor|IncomingShare|ShareImages|NewTaskDraftScreen|NewTaskRouteScreen|FilePreviewModal|FilePreviewSession|ReviewSheet|useReviewSections|Sheet.android|ThreadFilesRouteScreen|HomeScreen|ApkUpdateDialog|SettingsAboutRouteScreen|PiSheet|PiQueue|SettingsDragHandle|ComposerSurface|ChatOverview|ConversationNavigator|ThreadOutboxSection|ThreadNavigationSidebar|ThreadHeader|ThreadRouteScreen|floating-working-control|ControlPill|thread-command-output|ThreadComposer|ThreadDetailScreen|ThreadFeed|ThreadMarkdownImage|EnrichedMarkdownText|AppearancePreferencesProvider|TextAppearanceSection|thread-work-log|GoalTasksSheet|PiContext|use-composer-command-menu'
+  -t 'ProgressPanel|ProgressClock|ProgressUI|Dashboard|HtmlRenderWebView|ImageEditor|IncomingShare|ShareImages|NewTaskDraftScreen|NewTaskRouteScreen|FilePreviewModal|FilePreviewSession|ReviewSheet|useReviewSections|Sheet.android|ThreadQueueControl|ComposerQueuedEdit|useQueueAttachmentPreview|use-thread-composer-state|ThreadFilesRouteScreen|HomeScreen|ApkUpdateDialog|SettingsAboutRouteScreen|PiSheet|PiQueue|SettingsDragHandle|ComposerSurface|ChatOverview|ConversationNavigator|ThreadOutboxSection|ThreadNavigationSidebar|ThreadHeader|ThreadRouteScreen|floating-working-control|ControlPill|thread-command-output|ThreadComposer|ThreadDetailScreen|ThreadFeed|ThreadMarkdownImage|EnrichedMarkdownText|AppearancePreferencesProvider|TextAppearanceSection|thread-work-log|GoalTasksSheet|PiContext|use-composer-command-menu'
 export NODE_ENV=production
 if "$publish"; then
   python3 -I "$productionHelper" export "$reference" "$work" "$version"

@@ -42,5 +42,6 @@ in
     ../../../../files/agents/patches/t3code-command-viewer-mobile.patch
     ../../../../files/agents/patches/t3code-turn-review-mobile.patch
     ../../../../files/agents/patches/t3code-turn-sheet-mobile.patch
+    ../../../../files/agents/patches/t3code-queue-attachments-mobile.patch
   ];
 }

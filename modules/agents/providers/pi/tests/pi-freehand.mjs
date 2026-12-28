@@ -438,7 +438,11 @@ test("live RPC status and the native renderer describe a same-size edit without 
   const start = () => hook("context_with_system")({ messages: [] }, ctx);
   const finish = () => hook("turn_end")({ outcome: "completed", entries: [] }, ctx);
   await start();
-  readItems(file);
+  const raw = fs.readFileSync(file, "utf8");
+  // Replay the delayed rename event macOS can deliver for FreeHand's own snapshot.
+  fs.writeFileSync(file + ".new", raw);
+  fs.renameSync(file + ".new", file);
+  await new Promise(resolve => setTimeout(resolve, 100));
   assert.equal(await finish(), undefined);
   assert.deepEqual(events, []);
   await start();
@@ -447,7 +451,7 @@ test("live RPC status and the native renderer describe a same-size edit without 
   assert.ok(!events.some(event => event.level));
   events.length = 0;
   await start();
-  fs.writeFileSync(file + ".new", JSON.stringify({ items: [{ role: "user", content: "private summary" }] }));
+  fs.writeFileSync(file + ".new", raw.replace("private input", "private draft"));
   fs.renameSync(file + ".new", file);
   for (let i = 0; i < 100 && !events.length; i++) await new Promise(resolve => setTimeout(resolve, 10));
   assert.deepEqual(events, [{ key: "envy-freehand-edit", text: "FreeHand · Editing context…" }]);

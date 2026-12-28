@@ -396,6 +396,11 @@ function conversation(messages: Parameters<typeof convertToLlm>[0]) {
   return convertToLlm(messages).filter((message): message is Item => message.role !== "system");
 }
 
+function readSnapshot(path: string) {
+  if (!lstatSync(path).isFile()) throw new Error("expected a regular file");
+  return readFileSync(path, "utf8");
+}
+
 function writeSnapshot(path: string, raw: string) {
   const tmp = path + ".tmp";
   try {
@@ -451,7 +456,11 @@ export default function (pi: ExtensionAPI) {
     // at turn_end is authoritative even if the platform cannot watch files.
     try {
       const current = watch(directory, { persistent: false }, (_, name) => {
-        if (current !== watcher || editing || name !== "transcript.json") return;
+        if (current !== watcher || editing || name !== "transcript.json" || !snapshot) return;
+        // macOS can deliver our own snapshot rename after the watcher starts.
+        try {
+          if (readSnapshot(path()) === snapshot.raw) return;
+        } catch { return; } // The file may be mid-replacement. Retry at turn_end.
         showEditing(ctx, true);
       });
       watcher = current;
@@ -532,8 +541,7 @@ export default function (pi: ExtensionAPI) {
     if (event.outcome !== "completed") return;
     const file = path();
     try {
-      if (!lstatSync(file).isFile()) throw new Error("expected a regular file");
-      const raw = readFileSync(file, "utf8");
+      const raw = readSnapshot(file);
       if (raw === before.raw) return;
       const items = parseTranscript(raw, before.items, ctx);
       if (!items) return;

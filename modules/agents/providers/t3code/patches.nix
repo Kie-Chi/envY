@@ -39,5 +39,6 @@ in
     ../../../../files/agents/patches/t3code-draft-attachments-mobile.patch
     ../../../../files/agents/patches/t3code-interactions-mobile.patch
     ../../../../files/agents/patches/t3code-workbench-mobile.patch
+    ../../../../files/agents/patches/t3code-command-viewer-mobile.patch
   ];
 }

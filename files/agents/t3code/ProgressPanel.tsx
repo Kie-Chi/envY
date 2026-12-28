@@ -1,5 +1,4 @@
 import {
-  Fragment,
   type ReactNode,
   createContext,
   useEffect,
@@ -149,7 +148,7 @@ type ProgressProps = {
   setDraft: (text: string) => void;
   location?: ProgressLocation | null;
   openFile: (location: ProgressLocation) => void;
-  openDiff: (id: RunId, turn: number, path?: string) => void;
+  openDiff: (id: RunId, turn: number | null, path?: string) => void;
 };
 
 type DraftContextValue = {
@@ -761,119 +760,17 @@ function progressStatus(state: string): Status {
   return "working";
 }
 
-type Edit = Extract<ThreadStructure["turnItems"][number], { type: "file_change" }>;
-
-function EditDetail({ edit, environmentId }: { edit: Edit; environmentId: EnvironmentId }) {
-  const gt = useGT();
-  const needsDetail =
-    edit.status !== "failed" &&
-    !edit.diffStr?.trim() &&
-    edit.oldStr === undefined &&
-    edit.newStr === undefined;
-  const detail = useEnvironmentQuery(
-    needsDetail
-      ? orchestrationEnvironment.turnItem({
-          environmentId,
-          input: {
-            threadId: edit.threadId,
-            itemId: edit.id,
-            revision: turnItemDetailRevision(edit),
-          },
-        })
-      : null,
-  );
-  if (needsDetail && detail.isPending) return <Label>{gt`Loading diff…`}</Label>;
-  if (needsDetail && detail.error) return <Label>{gt`Could not load diff`}</Label>;
-  const item = needsDetail ? detail.data?.item : edit;
-  if (item?.type !== "file_change" || item.id !== edit.id)
-    return <Label>{gt`No diff available`}</Label>;
-  if (item.status === "failed") return <Label>{gt`Edit failed`}</Label>;
-  if (item.diffStr?.trim()) return <Output>{item.diffStr}</Output>;
-  if (item.oldStr === undefined && item.newStr === undefined)
-    return <Label>{gt`No diff available`}</Label>;
-  return (
-    <>
-      {item.oldStr !== undefined && (
-        <>
-          <Label>{gt`Before`}</Label>
-          <Output>{item.oldStr || gt`Empty`}</Output>
-        </>
-      )}
-      {item.newStr !== undefined && (
-        <>
-          <Label>{gt`After`}</Label>
-          <Output>{item.newStr || gt`Empty`}</Output>
-        </>
-      )}
-    </>
-  );
-}
-
-function EditHistory({
-  projection,
-  environmentId,
-  runId,
-  path,
-}: {
-  projection: ThreadStructure;
-  environmentId: EnvironmentId;
-  runId: RunId;
-  path: string | null;
-}) {
-  const gt = useGT();
-  const [selected, select] = useState<Edit["id"] | null>(null);
-  const edits = projection.turnItems
-    .filter(
-      (item): item is Edit =>
-        item.type === "file_change" &&
-        item.runId === runId &&
-        !item.toolNonExecutionKind &&
-        (path === null || item.fileName === path),
-    )
-    .sort((a, b) => a.ordinal - b.ordinal);
-  const selectedIndex = edits.findIndex((item) => item.id === selected);
-  const index = selectedIndex < 0 ? 0 : selectedIndex;
-  const edit = edits[index];
-  if (!edit) return <Label>{gt`No diff available`}</Label>;
-  const prev = edits[index - 1];
-  const next = edits[index + 1];
-  return (
-    <>
-      <Label>{gt`Edit` + " " + (index + 1) + "/" + edits.length + " · " + edit.fileName}</Label>
-      {edits.length > 1 && (
-        <Line>
-          <Action
-            icon="prev"
-            disabled={!prev}
-            onPress={() => prev && select(prev.id)}
-          >{gt`Previous edit`}</Action>
-          <Action
-            icon="next"
-            disabled={!next}
-            onPress={() => next && select(next.id)}
-          >{gt`Next edit`}</Action>
-        </Line>
-      )}
-      <EditDetail key={edit.id} edit={edit} environmentId={environmentId} />
-    </>
-  );
-}
-
 function ReportChanges({
   result,
   projection,
-  environmentId,
   openDiff,
 }: {
   result: ReturnType<typeof report>;
   projection: ThreadStructure;
-  environmentId: EnvironmentId;
   openDiff: ProgressProps["openDiff"];
 }) {
   const gt = useGT();
   const [more, setMore] = useState(false);
-  // null selects all edits. A path selects only that file's edits.
-  const [history, setHistory] = useState<string | null | undefined>();
   const runId = result.run.id;
   const mobile = device === "mobile";
   // Review also covers tracked repositories inside a folder without a Git snapshot.
@@ -902,39 +799,19 @@ function ReportChanges({
       ]
     : result.files;
   if (!turn && !files.length) return null;
-  const inline = mobile && !turn;
   const row = (
     path: string | null,
     stats: Pick<ChangeProps, "count" | "additions" | "deletions">,
-  ) => {
-    const expanded = inline && history === path;
-    return (
-      <Fragment key={path ?? ""}>
-        <ChangeRow
-          {...(stats.count === undefined ? {} : { count: stats.count })}
-          additions={stats.additions}
-          deletions={stats.deletions}
-          {...(path === null ? {} : { path })}
-          {...(inline ? { expanded } : {})}
-          onPress={
-            turn
-              ? () => openDiff(runId, turn, path ?? undefined)
-              : inline
-                ? () => setHistory(expanded ? undefined : path)
-                : undefined
-          }
-        />
-        {expanded && (
-          <EditHistory
-            projection={projection}
-            environmentId={environmentId}
-            runId={runId}
-            path={path}
-          />
-        )}
-      </Fragment>
-    );
-  };
+  ) => (
+    <ChangeRow
+      key={path ?? ""}
+      {...(stats.count === undefined ? {} : { count: stats.count })}
+      additions={stats.additions}
+      deletions={stats.deletions}
+      {...(path === null ? {} : { path })}
+      onPress={turn || mobile ? () => openDiff(runId, turn ?? null, path ?? undefined) : undefined}
+    />
+  );
   return (
     <Block>
       {row(null, changes?.totals ?? result.totals ?? { count: files.length })}
@@ -1093,7 +970,6 @@ function Report(
         key={run.id}
         result={result}
         projection={projection}
-        environmentId={thread.environmentId}
         openDiff={(id, turn, path) => {
           setExpanded(false);
           openDiff(id, turn, path);

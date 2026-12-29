@@ -14,6 +14,7 @@ in
   desktop = shared ++ [
     ../../../../files/agents/patches/t3code-desktop-name.patch
     ../../../../files/agents/patches/t3code-nix-service.patch
+    ../../../../files/agents/patches/t3code-magpie-quotas.patch
     ../../../../files/agents/patches/t3code-side-chat-notifications.patch
     ../../../../files/agents/patches/t3code-auth-qr.patch
     ../../../../files/agents/patches/t3code-turn-activity.patch

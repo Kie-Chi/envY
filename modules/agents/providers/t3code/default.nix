@@ -41,6 +41,16 @@ let
     instanceId = "codex";
     model = selections.default.selection.model;
   };
+  piSelections = import ../pi/models.nix { inherit lib; } {
+    agent = config.envy.agents.pi;
+    profiles = config.envy.agentProfiles;
+    inherit (config.envy.llm) endpoints credentials;
+  };
+  # A secondary Pi model can use Magpie even when the default uses another gateway.
+  piUsesMagpie = builtins.elem "pi" packages && lib.any (entry:
+    entry.selection.credential == "xikai"
+    && lib.removeSuffix "/" (entry.endpoint.baseUrl or "") == "https://api.xikai.site/v1"
+  ) piSelections.bindings;
   instances = lib.optionalAttrs codexSelected {
     codex = {
       driver = "codex";
@@ -144,6 +154,8 @@ in
               "/run/current-system/sw/bin" "/nix/var/nix/profiles/default/bin"
               "/usr/local/bin" "/usr/bin" "/bin" "/usr/sbin" "/sbin" ]
             ++ lib.optional (machinePlatform == "darwin") "${args.osConfig.homebrew.prefix}/bin");
+        } // lib.optionalAttrs piUsesMagpie {
+          ENVY_T3_MAGPIE_KEY_FILE = config.sops.secrets.llm-credential-xikai.path;
         };
       };
       envy.software.nix.packages = {

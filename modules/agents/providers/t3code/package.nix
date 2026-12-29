@@ -82,6 +82,7 @@ let
           exit 1
         fi
         echo "Unpatched Nix service regression failed as expected."
+        pnpm exec vp test run --config ../../vite.config.ts src/usage/UsageLimitSources.test.ts
         pnpm exec vp test run --config ../../vite.config.ts src/relay/AgentAwarenessRelay.test.ts src/progressExchange.test.ts src/projectDashboard.test.ts src/mcp/toolkits/core.test.ts \
           src/orchestration-v2/WireProjection.test.ts src/assets/AttachmentUpload.test.ts
         pnpm exec vp test run --config ../../vite.config.ts src/orchestration-v2/ProjectionStore.test.ts \

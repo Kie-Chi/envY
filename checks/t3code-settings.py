@@ -20,6 +20,8 @@ for fixture in fixtures:
     assert environment["T3CODE_HOME"] == fixture["serviceHome"]
     assert environment["T3CODE_NIX_PACKAGE"] == fixture["servicePackage"]
     assert environment["T3CODE_NIX_VERSION"]
+    if fixture["name"] in {"linux_desktop", "macbook_air", "jyxc_dz_0101541demacbook_pro"}:
+        assert environment["ENVY_T3_MAGPIE_KEY_FILE"].endswith("/llm-credential-xikai")
     assert environment["T3_BOOT_SERVICE_UNIT"] == expected_name + (".plist" if fixture["platform"] == "darwin" else "")
     runner = Path(fixture["serviceCommand"]).read_text()
     merge = next(shlex.split(line) for line in runner.splitlines() if " merge " in line)
@@ -32,6 +34,7 @@ for fixture in fixtures:
     server = json.loads(Path(files["t3code-server"]).read_text())
     client = json.loads(Path(files["t3code-client"]).read_text())
     theme = json.loads(Path(files["t3code-theme"]).read_text())
+    assert "ENVY_T3_MAGPIE_KEY_FILE" not in json.dumps(server)
     providers = server["providerInstances"]
     assert set(providers) == set(fixture["providers"]), fixture["name"]
     for key, command in (("pi", "pi"), ("claudeAgent", "claude")):

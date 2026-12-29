@@ -40,6 +40,9 @@ let
     modules = [{ envy.software.nix.packages.exclude = [ "t3code-nightly" ]; }];
   }).config;
   baseline = homeConfigurations.linux_desktop.config;
+  withoutMagpie = (homeConfigurations.linux_desktop.extendModules {
+    modules = [{ envy.llm.endpoints.xikai-openai.baseUrl = lib.mkForce "https://other.test/v1"; }];
+  }).config;
   changedNetwork = (homeConfigurations.linux_desktop.extendModules {
     modules = [{ envy.t3code.service.port = lib.mkForce 3774; }];
   }).config;
@@ -61,6 +64,7 @@ assert !(excluded.home.file ? ".local/bin/t3");
 assert !(excluded.home.file ? ".local/state/envy/t3code/package");
 assert !(excluded.home.file ? ".local/state/envy/t3code/service");
 assert !(excluded.systemd.user.services ? t3code);
+assert !(lib.any (lib.hasPrefix "ENVY_T3_MAGPIE_KEY_FILE=") withoutMagpie.systemd.user.services.t3code.Service.Environment);
 assert runnerOf baseline != runnerOf changedNetwork;
 assert runnerOf baseline != runnerOf changedPackage;
 assert builtins.head (lib.toList changedNetwork.systemd.user.services.t3code.Service.ExecStart) == runnerOf changedNetwork;

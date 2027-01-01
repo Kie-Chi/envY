@@ -136,6 +136,7 @@
     { profile = "xikai-magpie"; model = "gpt-6.3-astra";}
     { profile = "xikai-magpie"; model = "gpt-6-astra";}
     { profile = "xikai-magpie"; model = "qoder-cn/mmodel_latest";}
+    { profile = "xikai-magpie"; model = "zhipu/glm-5.4";}
     { profile = "nisl";}
     { profile = "deepseek";}
   ];

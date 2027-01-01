@@ -1,7 +1,7 @@
 import { RegistryContext } from "@effect/atom-react";
 import { completionVisit } from "@t3tools/client-runtime/progress";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
-import type { ScopedThreadRef } from "@t3tools/contracts";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { useContext } from "react";
 import { environmentThreadShells, threadEnvironment } from "./state/threads";
 

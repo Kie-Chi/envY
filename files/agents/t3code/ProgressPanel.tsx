@@ -8,23 +8,11 @@ import {
   useRef,
   useState,
 } from "react";
-import {
-  AuthFilesystemReadScope,
-  AuthOrchestrationOperateScope,
-  AuthOrchestrationReadScope,
-  AuthSettingsWriteScope,
-  defaultProgressPreferences,
-  type EnvironmentId,
-  type MessageId,
-  type ProgressLocation,
-  type ProgressPreferences,
-  type ProgressRequest,
-  type ProgressResponse,
-  type ProgressTransfer,
-  type RunId,
-  type ScopedThreadRef,
-  type ThreadId,
-} from "@t3tools/contracts";
+import { AuthFilesystemReadScope, AuthOrchestrationOperateScope, AuthOrchestrationReadScope, AuthSettingsWriteScope } from "@t3tools/contracts/auth";
+import { defaultProgressPreferences, type ProgressPreferences } from "@t3tools/contracts/settings";
+import { type EnvironmentId, type MessageId, type RunId, type ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type ProgressLocation, type ProgressRequest, type ProgressResponse, type ProgressTransfer } from "@t3tools/contracts/rpc";
+import { type ScopedThreadRef } from "@t3tools/contracts/environment";
 import { activityCommandLabel } from "@t3tools/client-runtime/work-log/turn-activity";
 import { toServerClock } from "@t3tools/client-runtime/clock";
 import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";

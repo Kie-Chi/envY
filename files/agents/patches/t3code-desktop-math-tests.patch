@@ -1,7 +1,16 @@
-diff --git a/apps/web/src/components/ChatMarkdown.browser.test.tsx b/apps/web/src/components/ChatMarkdown.browser.test.tsx
+--- a/apps/desktop/src/settings/DesktopClientSettings.test.ts
++++ b/apps/desktop/src/settings/DesktopClientSettings.test.ts
+@@ -18,6 +18,7 @@
+   notificationMode: "notifications-and-sound",
+   inAppNotificationsEnabled: true,
+   appearanceContrast: 100,
++  mathRenderingEnabled: true,
+   browserDefaultViewport: { _tag: "preset", width: 1024, height: 600, presetId: "nest-hub" },
+   browserDefaultZoomFactor: 1.25,
+   browserDefaultAppearance: "dark",
 --- a/apps/web/src/components/ChatMarkdown.browser.test.tsx
 +++ b/apps/web/src/components/ChatMarkdown.browser.test.tsx
-@@ -146,16 +146,7 @@
+@@ -195,16 +195,7 @@
    };
  });
 
@@ -17,19 +26,37 @@ diff --git a/apps/web/src/components/ChatMarkdown.browser.test.tsx b/apps/web/sr
 -});
 +import { __setClientSettingsForTests, getClientSettings, persistClientSettingsPatch } from "../hooks/useSettings";
 
- import ChatMarkdown from "./ChatMarkdown";
- import {
-@@ -189,7 +180,7 @@
- function setup() {
+ // Read aloud speaks through a playback that reports the words the test names.
+ const readAloudWords = vi.hoisted(() => ({
+@@ -500,7 +491,7 @@
+ });
+
+ it("finds a paragraph whose last word is a rendered formula, not an earlier heading that starts alike", async () => {
+-  settingsOverrides.mathRenderingEnabled = true;
++  __setClientSettingsForTests({ ...getClientSettings(), mathRenderingEnabled: true });
+   const spokenMath: Record<string, string> = {
+     "L = \\sum_{i=1}^{n} (y_i - \\hat{y}_i)^2":
+       "L equals the sum from i equals 1 to n of open paren y sub i minus y hat sub i close paren squared",
+@@ -548,7 +539,7 @@
+ });
+
+ it("tints a block formula while its words are spoken", async () => {
+-  settingsOverrides.mathRenderingEnabled = true;
++  __setClientSettingsForTests({ ...getClientSettings(), mathRenderingEnabled: true });
+   readAloudMath.words = (tex) =>
+     tex.includes("\\pi") ? "e to the i pi plus one equals zero" : undefined;
+   const markdown = "Euler wrote:\n\n$$\ne^{i\\pi} + 1 = 0\n$$\n\nAnd that was that.";
+@@ -581,7 +572,7 @@
    appearance.value = "light";
    parsedSources.length = 0;
+   resolvedFaviconUrls.clear();
 -  settingsOverrides.mathRenderingEnabled = false;
 +  __setClientSettingsForTests({ ...getClientSettings(), mathRenderingEnabled: false });
    nativeFileDrag.enabled = false;
    renderDiagram.mockReset();
    threadWorktrees.clear();
-@@ -349,6 +340,35 @@
-   expect(parsedSources.filter((source) => source.includes("Finished block"))).toHaveLength(1);
+@@ -659,6 +650,35 @@
+   });
  });
 
 +it("renders display math on the mounted message when the setting changes", async () => {
@@ -64,14 +91,21 @@ diff --git a/apps/web/src/components/ChatMarkdown.browser.test.tsx b/apps/web/sr
  it("reuses the parse of a remounted message that has stable extensions", async () => {
    setup();
    const extensions = { userMessage: true };
-diff --git a/apps/desktop/src/settings/DesktopClientSettings.test.ts b/apps/desktop/src/settings/DesktopClientSettings.test.ts
---- a/apps/desktop/src/settings/DesktopClientSettings.test.ts
-+++ b/apps/desktop/src/settings/DesktopClientSettings.test.ts
-@@ -22,6 +22,7 @@
-   notificationMode: "notifications-and-sound",
-   inAppNotificationsEnabled: true,
-   appearanceContrast: 100,
-+  mathRenderingEnabled: true,
-   browserDefaultViewport: { _tag: "preset", width: 1024, height: 600, presetId: "nest-hub" },
-   browserDefaultZoomFactor: 1.25,
-   browserDefaultAppearance: "dark",
+@@ -1585,7 +1605,7 @@
+     "See ![costs \\$a\\$ or \\$b\\$](missing.png) now.",
+   ])("copies an image's literal Markdown as text: %s", async (source) => {
+     setup();
+-    settingsOverrides.mathRenderingEnabled = true;
++    __setClientSettingsForTests({ ...getClientSettings(), mathRenderingEnabled: true });
+     await using screen = await renderText(source);
+     const paragraph = screen.container.querySelector("p")!;
+     const range = document.createRange();
+@@ -2028,7 +2048,7 @@
+ });
+
+ it("reads a list item's word from its text, not from a formula's TeX beside it", async () => {
+-  settingsOverrides.mathRenderingEnabled = true;
++  __setClientSettingsForTests({ ...getClientSettings(), mathRenderingEnabled: true });
+   const markdown = "- alpha $x$ x";
+   await using _screen = await render(
+     <div ref={readAloudHighlightRoot("reply")}>

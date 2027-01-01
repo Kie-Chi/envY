@@ -3,6 +3,10 @@ let
   inherit (pkgs) lib;
   inherit (pkgs.stdenv.hostPlatform) system;
   patches = (import ../patches.nix).android;
+  # Match the workspace engines and lockfile used by the pinned desktop build.
+  workspaceTool = name: lib.findSingle (input: (input.pname or null) == name)
+    (throw "Missing T3 Code ${name} input") (throw "Ambiguous T3 Code ${name} input")
+    package.unwrapped.nativeBuildInputs;
   ageKey = if pkgs.stdenv.hostPlatform.isDarwin
     then "Library/Application Support/sops/age/keys.txt" else ".config/sops/age/keys.txt";
   # Keep SDK evaluation and license checks out of the flake's normal outputs.
@@ -13,7 +17,7 @@ let
   build = pkgs.writeShellApplication {
     inherit name;
     runtimeInputs = with pkgs; [
-      coreutils findutils diffutils gnugrep gnused gnupatch git jdk17 nodejs_24 pnpm_12 jq openssl
+      coreutils findutils diffutils gnugrep gnused gnupatch git jdk17 (workspaceTool "nodejs") (workspaceTool "pnpm") jq openssl
       curl python3 sops openssh rsync
     ];
     text = ''

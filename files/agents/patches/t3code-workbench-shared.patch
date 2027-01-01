@@ -1,39 +1,30 @@
 --- a/packages/client-runtime/package.json
 +++ b/packages/client-runtime/package.json
-@@ -239,6 +239,10 @@
-       "types": "./src/relay/index.ts",
-       "default": "./src/relay/index.ts"
-     },
-+    "./state/context-inspector": {
-+      "types": "./src/state/contextInspector.ts",
-+      "default": "./src/state/contextInspector.ts"
-+    },
-     "./state/revisionedQuery": {
-       "types": "./src/state/revisionedQuery.ts",
-       "default": "./src/state/revisionedQuery.ts"
+@@ -3,6 +3,7 @@
+   "private": true,
+   "type": "module",
+   "exports": {
++    "./state/context-inspector": "./src/state/contextInspector.ts",
+     "./progress": "./src/progress.ts",
+     "./work-log/turn-activity": "./src/work-log/turnActivity.ts",
+     "./thread-message-jump": "./src/threadMessageJump.ts",
 --- a/packages/client-runtime/src/rpc/client.ts
 +++ b/packages/client-runtime/src/rpc/client.ts
-@@ -80,6 +80,7 @@
+@@ -85,6 +85,8 @@
    | typeof WS_METHODS.subscribeHtmlPreviewTheme
    | typeof WS_METHODS.subscribeDiscoveredLocalServers
    | typeof WS_METHODS.subscribeDeviceState
 +  | typeof WS_METHODS.subscribeDashboard
-   | typeof WS_METHODS.subscribeDraft
++  | typeof WS_METHODS.subscribeDraft
    | typeof WS_METHODS.subscribeResourceTelemetry
    | typeof WS_METHODS.pullRequestsSubscribeRefreshes
+   | typeof WS_METHODS.pullRequestsSubscribeLinkedThreadRefreshes
 --- /dev/null
 +++ b/packages/client-runtime/src/state/contextInspector.test.ts
-@@ -0,0 +1,194 @@
+@@ -0,0 +1,187 @@
 +import { expect, it } from "vite-plus/test";
-+import {
-+  MessageId,
-+  NodeId,
-+  ProviderThreadId,
-+  ProviderTurnId,
-+  RunId,
-+  TurnItemId,
-+  type PiContextUsage,
-+} from "@t3tools/contracts";
++import { MessageId, NodeId, ProviderThreadId, ProviderTurnId, RunId, TurnItemId } from "@t3tools/contracts/baseSchemas";
++import { type PiContextUsage } from "@t3tools/contracts/orchestrationV2";
 +import * as DateTime from "effect/DateTime";
 +import { v2MessageRow, v2Projection } from "./orchestrationV2TestFixtures.ts";
 +import {
@@ -220,9 +211,10 @@
 +});
 --- /dev/null
 +++ b/packages/client-runtime/src/state/contextInspector.ts
-@@ -0,0 +1,352 @@
-+import type { MessageId, PiContextUsage } from "@t3tools/contracts";
-+import { msg, mFallback, type M } from "gt-i18n";
+@@ -0,0 +1,353 @@
++import type { MessageId } from "@t3tools/contracts/baseSchemas";
++import type { PiContextUsage } from "@t3tools/contracts/orchestrationV2";
++import { msg, mSource, type M } from "gt-i18n";
 +import type { ThreadStructure } from "./models.ts";
 +
 +export const contextKinds = [
@@ -457,7 +449,7 @@
 +  readonly source?: number;
 +};
 +export const graphSize = { width: 360, height: 290, nodeWidth: 104, nodeHeight: 52 };
-+export function contextGraph(point: ContextPoint, focus: ContextFocus, m: M = mFallback) {
++export function contextGraph(point: ContextPoint, focus: ContextFocus, m: M = mSource) {
 +  const kinds = contextLabels(m);
 +  const kind = point.parts && focus.kind;
 +  const sources = kind ? point.sources.filter((s) => s.kind === kind) : [];
@@ -524,7 +516,7 @@
 +  start: number,
 +  end: number,
 +  locale: string,
-+  m: M = mFallback,
++  m: M = mSource,
 +) {
 +  const label = (point: ContextPoint) =>
 +    point.at === null ? pointTitle(point, m) : contextTime(point.at, locale);
@@ -541,13 +533,13 @@
 +  }).format(at);
 +}
 +
-+export function pointTitle(point: ContextPoint, m: M = mFallback) {
++export function pointTitle(point: ContextPoint, m: M = mSource) {
 +  if (point.type === "current") return m(msg("Current"));
 +  if (point.type === "snapshot") return m(msg("Snapshot"));
 +  return m(msg("Turn usage"));
 +}
 +
-+export function editSummary(edit: Edit, m: M = mFallback) {
++export function editSummary(edit: Edit, m: M = mSource) {
 +  if (edit.action === "rejected") return m(msg("Edit rejected"));
 +  const label = edit.action === "restored" ? m(msg("Restored")) : m(msg("Edited"));
 +  return label + " · ≈" + edit.before + " → " + edit.after;
@@ -563,7 +555,7 @@
 +  return value === null || !total ? "—" : Math.round((value * 100) / total) + "%";
 +}
 +
-+export function contextLabels(m: M = mFallback) {
++export function contextLabels(m: M = mSource) {
 +  return {
 +    system: m(msg("System prompt")),
 +    tools: m(msg("Tools")),
@@ -573,24 +565,16 @@
 +    other: m(msg("Other")),
 +  };
 +}
---- a/packages/client-runtime/src/state/server.ts
-+++ b/packages/client-runtime/src/state/server.ts
-@@ -1590,6 +1590,15 @@
-
-   return {
-     configValueAtom,
-+    subscribeDashboard: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
-+      label: "environment-data:server:subscribe-dashboard",
-+      tag: WS_METHODS.subscribeDashboard,
-+      idleTtlMs: 0,
-+    }),
-+    changeDashboard: createEnvironmentRpcCommand(runtime, {
-+      label: "environment-data:server:change-dashboard",
-+      tag: WS_METHODS.changeDashboard,
-+    }),
-     subscribeDraft: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
-       label: "environment-data:server:subscribe-draft",
-       tag: WS_METHODS.subscribeDraft,
+--- a/packages/contracts/package.json
++++ b/packages/contracts/package.json
+@@ -7,6 +7,7 @@
+   ],
+   "type": "module",
+   "exports": {
++    "./projectDashboard": "./src/projectDashboard.ts",
+     "./acpRegistry": "./src/acpRegistry.ts",
+     "./agentFeedback": "./src/agentFeedback.ts",
+     "./agentSessions": "./src/agentSessions.ts",
 --- a/packages/contracts/src/clientRpcPermissions.ts
 +++ b/packages/contracts/src/clientRpcPermissions.ts
 @@ -2,6 +2,7 @@
@@ -601,16 +585,7 @@
    AuthEnvironmentMaintainScope,
    AuthOrchestrationOperateScope,
    AuthOrchestrationReadScope,
-@@ -27,6 +28,8 @@
-   [WS_METHODS.previewClose]: AuthPreviewOperateScope,
-   // Stopping a server signals its processes, as closing a terminal does.
-   [WS_METHODS.previewStopLocalServer]: AuthTerminalOperateScope,
-+  [WS_METHODS.subscribeDashboard]: AuthSettingsWriteScope,
-+  [WS_METHODS.changeDashboard]: AuthSettingsWriteScope,
-   [WS_METHODS.progressExchange]: AuthSettingsWriteScope,
-   [WS_METHODS.subscribeDraft]: AuthSettingsWriteScope,
-   [WS_METHODS.writeDraft]: AuthSettingsWriteScope,
-@@ -143,6 +146,9 @@
+@@ -153,6 +154,9 @@
      const held = mcpClientScopes(decodeLinkPairing(input).access);
      return [AuthAccessWriteScope, ...held];
    }
@@ -620,76 +595,6 @@
    if (method === WS_METHODS.guestShareCreate) {
      return [AuthAccessWriteScope, AuthOrchestrationReadScope];
    }
---- a/packages/contracts/src/environment.ts
-+++ b/packages/contracts/src/environment.ts
-@@ -226,6 +226,7 @@
-    */
-   shellThreadFamilies: Schema.optionalKey(Schema.Boolean),
-   shellOlderSettled: Schema.optionalKey(Schema.Boolean),
-+  projectDashboard: Schema.optionalKey(Schema.Boolean),
-   progressExchange: Schema.optionalKey(Schema.Boolean),
-   sharedDrafts: Schema.optionalKey(Schema.Boolean),
-   draftAttachments: Schema.optionalKey(Schema.Boolean),
---- a/packages/contracts/src/index.ts
-+++ b/packages/contracts/src/index.ts
-@@ -1,4 +1,5 @@
- export * from "./baseSchemas.ts";
-+export * from "./projectDashboard.ts";
- export * from "./assistantCitations.ts";
- export * from "./composerContext.ts";
- export * from "./composerContextClipboard.ts";
---- a/packages/contracts/src/orchestrationV2.ts
-+++ b/packages/contracts/src/orchestrationV2.ts
-@@ -1259,14 +1259,45 @@
- });
- export type OrchestrationV2QueueMessages = typeof OrchestrationV2QueueMessages.Type;
-
-+const PiContextParts = Schema.Struct({
-+  system: NonNegativeInt,
-+  tools: NonNegativeInt,
-+  history: NonNegativeInt,
-+  results: NonNegativeInt,
-+  summaries: NonNegativeInt,
-+  other: NonNegativeInt,
-+});
-+
-+const PiContextSource = Schema.Struct({
-+  kind: Schema.Literals(["system", "tools", "history", "results", "summaries", "other"]),
-+  label: TrimmedNonEmptyString.check(
-+    Schema.isMaxLength(80),
-+    Schema.isPattern(/^[\p{L}\p{N}_.# ·-]+$/u),
-+  ),
-+  tokens: NonNegativeInt,
-+  file: Schema.optional(
-+    TrimmedNonEmptyString.check(
-+      Schema.isMaxLength(48),
-+      Schema.isPattern(/^[\p{L}\p{N}_][\p{L}\p{N}_.-]*$/u),
-+    ),
-+  ),
-+});
-+
-+const PiContextSnapshot = Schema.Struct({
-+  at: NonNegativeInt,
-+  tokens: NonNegativeInt,
-+  contextWindow: Schema.NullOr(NonNegativeInt),
-+  parts: PiContextParts,
-+  sources: Schema.optional(Schema.Array(PiContextSource).check(Schema.isMaxLength(6))),
-+});
-+
- export const PiContextUsage = Schema.Struct({
-   version: Schema.Literal(1),
-   tokens: Schema.NullOr(NonNegativeInt),
-   contextWindow: Schema.NullOr(NonNegativeInt),
--  parts: Schema.Struct({
--    system: NonNegativeInt, tools: NonNegativeInt, history: NonNegativeInt,
--    results: NonNegativeInt, summaries: NonNegativeInt, other: NonNegativeInt,
--  }),
-+  parts: PiContextParts,
-+  sources: Schema.optional(Schema.Array(PiContextSource).check(Schema.isMaxLength(32))),
-+  snapshots: Schema.optional(Schema.Array(PiContextSnapshot).check(Schema.isMaxLength(12))),
-   toolCount: NonNegativeInt,
-   active: NonNegativeInt,
-   history: NonNegativeInt,
 --- /dev/null
 +++ b/packages/contracts/src/projectDashboard.ts
 @@ -0,0 +1,88 @@
@@ -783,62 +688,32 @@
 +export type DashboardResult = typeof DashboardResult.Type;
 --- a/packages/contracts/src/rpc.ts
 +++ b/packages/contracts/src/rpc.ts
-@@ -7,6 +7,7 @@
+@@ -1,10 +1,13 @@
+ import {
+   OrchestrationV2SearchThreadError,
++  ProviderQueueControlInput,
++  ProviderQueueControlError,
+   OrchestrationV2SearchThreadInput,
+   OrchestrationV2SearchThreadResult,
    OrchestrationV2SearchThreadsInput,
    OrchestrationV2SearchThreadsResult,
  } from "./orchestrationV2.ts";
 +import { Dashboard, DashboardChange, DashboardResult } from "./projectDashboard.ts";
  import { OrchestrationDispatchCommandError } from "./orchestrationDispatch.ts";
- import { AgentToolsList, AgentToolsListError, AgentToolsListInput } from "./agentTools.ts";
  import {
-@@ -642,6 +643,8 @@
-   peerLinksPairClient: "peerLinks.pairClient",
-   peerLinksPairLink: "peerLinks.pairLink",
-   serverGetSettings: "server.getSettings",
-+  subscribeDashboard: "server.subscribeDashboard",
-+  changeDashboard: "server.changeDashboard",
-   progressExchange: "server.progressExchange",
-   subscribeDraft: "server.subscribeDraft",
-   writeDraft: "server.writeDraft",
-@@ -1163,6 +1166,17 @@
-   afterEdit: Schema.optionalKey(DraftEditId),
- });
- export type DraftWrite = typeof DraftWrite.Type;
-+const WsSubscribeDashboardRpc = Rpc.make(WS_METHODS.subscribeDashboard, {
-+  payload: Schema.Struct({ projectId: ProjectId }),
-+  success: Schema.NullOr(Dashboard),
-+  error: EnvironmentAuthorizationError,
-+  stream: true,
-+});
-+const WsChangeDashboardRpc = Rpc.make(WS_METHODS.changeDashboard, {
-+  payload: DashboardChange,
-+  success: DashboardResult,
-+  error: EnvironmentAuthorizationError,
-+});
- const WsSubscribeDraftRpc = Rpc.make(WS_METHODS.subscribeDraft, {
-   payload: Schema.Struct({ threadId: ThreadId, includeAttachments: Schema.optionalKey(Schema.Boolean) }),
-   success: Schema.NullOr(SharedDraft),
-@@ -2754,6 +2768,8 @@
-   WsServerRunStorageCleanupRpc,
-   WsServerGetStorageCleanupReportRpc,
-   WsServerGetDatabaseStorageRpc,
-+  WsSubscribeDashboardRpc,
-+  WsChangeDashboardRpc,
-   WsProgressExchangeRpc,
-   WsSubscribeDraftRpc,
-   WsWriteDraftRpc,
+   AgentMcpServers,
 --- a/packages/provider-acp/src/server/adapter.ts
 +++ b/packages/provider-acp/src/server/adapter.ts
-@@ -41,7 +41,7 @@
+@@ -49,7 +49,7 @@
  import { AgentScope, AgentScopeThreadId } from "@t3tools/shared/AgentScope";
  import { parseGrepOutput } from "@t3tools/shared/grepOutput";
  import * as HostProcess from "@t3tools/shared/HostProcess";
 -import { HTML_RENDER_TOOL_NAME } from "@t3tools/shared/htmlRender";
 +import { isPageTool } from "@t3tools/shared/htmlRender";
- import { modelSelectionsEqual } from "@t3tools/shared/model";
- import { looksLikeInterimNarration } from "@t3tools/shared/orchestrationV2Timeline";
- import { type SelfInvocation, selfInvocationArgs } from "@t3tools/shared/nodeRuntime";
-@@ -6266,7 +6266,7 @@
+ import {
+   modelSelectionsEqual,
+   SLASH_COMMAND_PATTERN,
+@@ -7273,7 +7273,7 @@
                mcpIdentity.input ?? unknownRecord(rawInputRecord?.arguments) ?? rawInputRecord ?? {};
              let output = rawOutput === undefined ? undefined : acpMcpToolCallOutput(rawOutput);
              const resolvedT3Tool = resolveT3McpToolId(toolName);
@@ -850,15 +725,15 @@
 --- a/packages/provider-opencode/src/server/toolItems.ts
 +++ b/packages/provider-opencode/src/server/toolItems.ts
 @@ -1,7 +1,7 @@
- import type { OrchestrationV2TurnItem } from "@t3tools/contracts";
+ import type { OrchestrationV2TurnItem } from "@t3tools/contracts/orchestrationV2";
  import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
  import { parseGrepOutput } from "@t3tools/shared/grepOutput";
 -import { HTML_RENDER_TOOL_NAME } from "@t3tools/shared/htmlRender";
 +import { DASHBOARD_PREVIEW_TOOL_NAME, HTML_RENDER_TOOL_NAME } from "@t3tools/shared/htmlRender";
  import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
- import { formatReadToolLabel, formatSearchToolLabel } from "@t3tools/shared/toolActivity";
  import {
-@@ -172,7 +172,10 @@
+   commandDescription,
+@@ -240,7 +240,10 @@
    completedMetadata: unknown,
    mcpServerName: string,
  ): ReadonlyArray<{ readonly index: number; readonly input: Record<string, unknown> }> {
@@ -870,89 +745,10 @@
  }
 
  /** Code Mode reports nested calls with their input but no result, so sent messages are found by input. */
---- a/packages/provider-pi/src/server/adapter.test.ts
-+++ b/packages/provider-pi/src/server/adapter.test.ts
-@@ -707,6 +707,52 @@
-       yield* takeEvent(event => event.type === "provider_session.updated" && event.providerSession.extensionStatuses?.length === 0);
-     }).pipe(Effect.scoped, Effect.provide(layerTest)),
-   );
-+  it.effect("bounds Pi context sources and history and suppresses duplicate snapshots", () =>
-+    Effect.gen(function* () {
-+      const fake = yield* makeFakePi;
-+      const { runtime, takeEvent } = yield* openRuntime(fake);
-+      const parts = { system: 20, tools: 5, history: 35, results: 30, summaries: 10, other: 0 };
-+      const source = { kind: "results" as const, label: "read #3", file: "index.ts", tokens: 30 };
-+      const sample = { at: 1_800_000_000_000, tokens: 100, contextWindow: null, parts, sources: [source] };
-+      const usage = {
-+        version: 1 as const, tokens: null, contextWindow: 272000, toolCount: 1, parts,
-+        active: 5, history: 30, autoCompact: true, sources: [source],
-+        snapshots: Array.from({ length: 12 }, (_, index) => ({ ...sample, at: sample.at + index })),
-+      };
-+      const emitContext = (value: unknown) => fake.emit({
-+        type: "extension_ui_request", method: "setWidget", widgetKey: "envy-freehand-context",
-+        widgetLines: [JSON.stringify(value)],
-+      });
-+      yield* emitContext(usage);
-+      yield* takeEvent(event => event.type === "provider_session.updated" &&
-+        event.providerSession.extensionStatuses?.[0]?.piContext !== undefined);
-+      assert.deepEqual(runtime.providerSession.extensionStatuses?.[0]?.piContext, usage);
-+      yield* emitContext(usage);
-+      for (const invalid of [
-+        { sources: Array(33).fill(source) },
-+        { sources: [{ ...source, file: "/home/user/index.ts" }] },
-+        { sources: [{ ...source, label: "x".repeat(81) }] },
-+        { snapshots: [...usage.snapshots, sample] },
-+        { snapshots: [{ ...sample, sources: Array(7).fill(source) }] },
-+        { snapshots: [{ ...sample, sources: [{ ...source, file: "C:\\user\\index.ts" }] }] },
-+        { snapshots: [{ ...sample, at: -1 }] },
-+        { padding: "界".repeat(8192), sources: [] },
-+      ]) yield* emitContext({ ...usage, ...invalid });
-+      const next = { ...usage, sources: [{ ...source, file: "updated.ts" }] };
-+      yield* emitContext(next);
-+      const update = yield* takeEvent(event => event.type === "provider_session.updated");
-+      assert.equal(update.type, "provider_session.updated");
-+      if (update.type === "provider_session.updated") {
-+        assert.deepEqual(update.providerSession.extensionStatuses?.[0]?.piContext, next);
-+      }
-+      const changed = { ...next, snapshots: [{ ...sample, sources: undefined }] };
-+      yield* emitContext(changed);
-+      yield* takeEvent(event => event.type === "provider_session.updated");
-+      assert.deepEqual(runtime.providerSession.extensionStatuses?.[0]?.piContext?.snapshots, [
-+        { at: sample.at, tokens: 100, contextWindow: null, parts },
-+      ]);
-+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
-+  );
-   for (const error of [null, "The delivery plan changed; try again"]) {
-     it.effect("waits for the queue control result: " + (error ?? "success"), () => Effect.gen(function* () {
-       const fake = yield* makeFakePi;
---- a/packages/provider-pi/src/server/adapter.ts
-+++ b/packages/provider-pi/src/server/adapter.ts
-@@ -110,6 +110,7 @@
- const MAX_EXTENSION_STATUSES = 32;
- const MAX_EXTENSION_STATUS_KEY_LENGTH = 256;
- const MAX_EXTENSION_STATUS_TEXT_LENGTH = 4096;
-+const MAX_CONTEXT_WIDGET_BYTES = 24 * 1024;
- const PI_UNSOLICITED_ACTIVITY_ERROR =
-   "Pi started agent work outside an active T3 turn. The session was stopped to prevent invisible tool execution.";
- const SETTLE_PROBE_MAX_ATTEMPTS = 3;
-@@ -1977,7 +1978,12 @@
-           const key = "envy-freehand";
-           if (lines === undefined) {
-             yield* updateExtensionStatus({ statusKey: key });
--          } else if (Array.isArray(lines) && lines.length === 1 && typeof lines[0] === "string" && lines[0].length <= 2048) {
-+          } else if (
-+            Array.isArray(lines) &&
-+            lines.length === 1 &&
-+            typeof lines[0] === "string" &&
-+            Buffer.byteLength(lines[0], "utf8") <= MAX_CONTEXT_WIDGET_BYTES
-+          ) {
-             const usage = Option.getOrUndefined(decodePiContext(lines[0]));
-             if (usage) {
-               const current = sessionEntity.extensionStatuses?.find(status => status.key === key);
 --- a/packages/shared/src/htmlRender.ts
 +++ b/packages/shared/src/htmlRender.ts
-@@ -7,6 +7,9 @@
- import { EVENT_CODE_SHORTCUT_KEYS } from "./keybindings.ts";
+@@ -31,6 +31,9 @@
+ import { graphemeCutIndex } from "./String.ts";
 
  export const HTML_RENDER_TOOL_NAME = "html_render";
 +export const DASHBOARD_PREVIEW_TOOL_NAME = "dashboard_preview";
@@ -963,17 +759,17 @@
  // A client fits the frame to the live page up to this height. It only stops a
 --- a/packages/shared/src/t3McpToolPresentation.ts
 +++ b/packages/shared/src/t3McpToolPresentation.ts
-@@ -454,6 +454,7 @@
+@@ -484,6 +484,7 @@
    ),
    t3_thread_send_attachments: tool(["Send", "Sending", "Sent", "attachments"], "attachment-send"),
    html_preview: tool(["Preview", "Previewing", "Previewed", "an HTML page"], "html-preview"),
 +  dashboard_preview: tool(["Preview", "Previewing", "Previewed", "a dashboard card"], "html-render"),
    html_render: tool(["Render", "Rendering", "Rendered", "an HTML page"], "html-render"),
    send_to_user: tool(["Send", "Sending", "Sent", "a message"], "send-to-user"),
- };
+   t3_feedback: tool(["Write", "Writing", "Wrote", "T3 feedback"], "feedback"),
 --- a/packages/shared/src/t3McpToolPresentationCopy.ts
 +++ b/packages/shared/src/t3McpToolPresentationCopy.ts
-@@ -119,6 +119,7 @@
+@@ -122,6 +122,7 @@
    ["Send attachments", msg("Send attachments")],
    ["Preview an HTML page", msg("Preview an HTML page")],
    ["Render an HTML page", msg("Render an HTML page")],
@@ -992,7 +788,7 @@
    readHtmlRenderReference,
    type HtmlRenderReference,
  } from "./htmlRender.ts";
-@@ -268,7 +268,7 @@
+@@ -300,7 +300,7 @@
  }): HtmlRenderReference | undefined {
    if (
      item.toolName !== OPENCODE_CODE_MODE_TOOL_NAME &&

@@ -1,14 +1,41 @@
---- a/apps/desktop/src/app/DesktopEnvironment.ts
-+++ b/apps/desktop/src/app/DesktopEnvironment.ts
-@@ -106,7 +106,7 @@
-   return {
-     baseName: APP_BASE_NAME,
-     stageLabel,
--    displayName: `${APP_BASE_NAME} (${stageLabel})`,
-+    displayName: input.isDevelopment ? `${APP_BASE_NAME} (Dev)` : APP_BASE_NAME,
-   };
- }
- 
+--- a/apps/desktop/src/app/DesktopAppIdentity.test.ts
++++ b/apps/desktop/src/app/DesktopAppIdentity.test.ts
+@@ -157,7 +157,17 @@
+     ),
+   );
+
+-  it.effect("uses the Beta runtime name and About panel title", () => {
++  it.effect.each([
++    { stage: "Beta", environment: {} },
++    {
++      stage: "Nightly",
++      environment: { appVersion: "0.0.43-nightly.20260929.2428" },
++    },
++    {
++      stage: "Dev",
++      environment: { env: { VITE_DEV_SERVER_URL: "http://localhost:5173" } },
++    },
++  ])("uses a valid native User-Agent product name for $stage", ({ stage, environment }) => {
+     const calls: ElectronAppCalls = {
+       setAboutPanelOptions: [],
+       setDockIcon: [],
+@@ -169,10 +179,13 @@
+         const identity = yield* DesktopAppIdentity.DesktopAppIdentity;
+         yield* identity.configure;
+
+-        assert.strictEqual(calls.setName[0], "T3 Code Beta");
+-        assert.strictEqual(calls.setAboutPanelOptions[0]?.applicationName, "T3 Code (Beta)");
++        const runtimeName = calls.setName[0];
++        assert.isDefined(runtimeName);
++        assert.strictEqual(runtimeName, stage === "Dev" ? "T3 Code Dev" : "T3 Code");
++        assert.match(runtimeName.replaceAll(" ", ""), /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/);
++        assert.strictEqual(calls.setAboutPanelOptions[0]?.applicationName, stage === "Dev" ? "T3 Code (Dev)" : "T3 Code");
+       }),
+-      { calls },
++      { calls, environment },
+     );
+   });
+ });
 --- a/apps/desktop/src/app/DesktopAppIdentity.ts
 +++ b/apps/desktop/src/app/DesktopAppIdentity.ts
 @@ -93,7 +93,7 @@
@@ -20,17 +47,16 @@
      );
      yield* electronApp.setAboutPanelOptions({
        applicationName: environment.displayName,
---- a/apps/desktop/src/app/DesktopAppIdentity.test.ts
-+++ b/apps/desktop/src/app/DesktopAppIdentity.test.ts
-@@ -200,9 +200,9 @@
- 
-         const runtimeName = calls.setName[0];
-         assert.isDefined(runtimeName);
--        assert.equal(runtimeName, `T3 Code ${stage}`);
-+        assert.equal(runtimeName, stage === "Dev" ? "T3 Code Dev" : "T3 Code");
-         assert.match(runtimeName.replaceAll(" ", ""), /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/);
--        assert.equal(calls.setAboutPanelOptions[0]?.applicationName, `T3 Code (${stage})`);
-+        assert.equal(calls.setAboutPanelOptions[0]?.applicationName, stage === "Dev" ? "T3 Code (Dev)" : "T3 Code");
-       }),
-       { calls, environment },
-     );
+--- a/apps/desktop/src/app/DesktopEnvironment.ts
++++ b/apps/desktop/src/app/DesktopEnvironment.ts
+@@ -109,9 +109,9 @@
+   const stageLabel = resolveDesktopAppStageLabel(input);
+   return {
+     baseName: APP_BASE_NAME,
+     stageLabel,
+-    displayName: `${APP_BASE_NAME} (${stageLabel})`,
++    displayName: input.isDevelopment ? `${APP_BASE_NAME} (Dev)` : APP_BASE_NAME,
+   };
+ }
+
+ function normalizeDesktopArch(arch: string): DesktopRuntimeArch {

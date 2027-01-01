@@ -1,95 +1,3 @@
---- a/apps/mobile/src/components/ui/Sheet.android.tsx
-+++ b/apps/mobile/src/components/ui/Sheet.android.tsx
-@@ -1,5 +1,5 @@
- import { useState } from "react";
--import { View } from "react-native";
-+import { useWindowDimensions, View } from "react-native";
- import { FormSheet } from "react-native-screens";
- import { useResolveClassNames } from "uniwind";
- import { AppBar } from "./AppBar";
-@@ -12,11 +12,21 @@
- export function Sheet(props: SheetProps) {
-   const containerStyle = useResolveClassNames("bg-header");
-   const [isOpen, setIsOpen] = useState(true);
-+  const { height } = useWindowDimensions();
-+  const fit = props.scrollableContent === true;
-+  const header = (
-+    <AppBar
-+      sheet
-+      title={props.title}
-+      onBack={props.dismissDisabled ? undefined : () => setIsOpen(false)}
-+      hideBottomBorder
-+    />
-+  );
-   return (
-     <FormSheet
-       isOpen={isOpen}
--      detents={[0.5, 0.9]}
--      initialDetentIndex={props.startExpanded ? 1 : 0}
-+      detents={fit ? "fitToContents" : [0.5, 0.9]}
-+      initialDetentIndex={fit ? undefined : props.startExpanded ? 1 : 0}
-       prefersGrabberVisible={false}
-       preventNativeDismiss={props.dismissDisabled}
-       nativeContainerStyle={containerStyle}
-@@ -25,15 +35,15 @@
-     >
-       <BottomSheetContext value>
-         <RoutedFormSheetContext value={false}>
--          {/* Android FormSheet does not bound flex children. */}
--          <View collapsable={false} className="absolute inset-0 bg-header">
--            <AppBar
--              sheet
--              title={props.title}
--              onBack={props.dismissDisabled ? undefined : () => setIsOpen(false)}
--              hideBottomBorder
--            />
--            <ScreenContent>{props.children}</ScreenContent>
-+          {/* Material follows the first scrolling native child, including the AppBar's buttons. */}
-+          <View
-+            collapsable={false}
-+            className={fit ? "flex-col-reverse bg-header" : "absolute inset-0 bg-header"}
-+            style={fit ? { maxHeight: height * 0.92 } : undefined}
-+          >
-+            {!fit && header}
-+            <ScreenContent fitToContents={fit}>{props.children}</ScreenContent>
-+            {fit && header}
-             <View
-               pointerEvents="none"
-               className="absolute top-1 h-1 w-8 self-center rounded-full bg-header-foreground/40"
---- a/apps/mobile/src/components/ui/Sheet.types.ts
-+++ b/apps/mobile/src/components/ui/Sheet.types.ts
-@@ -4,6 +4,8 @@
-   readonly title: string;
-   readonly children: ReactNode;
-   readonly startExpanded?: boolean;
-+  /** Android only. The body is a single shrinkable, nested ScrollView. */
-+  readonly scrollableContent?: boolean;
-   readonly onClose: () => void;
-   /** Blocks the close button and the swipe, such as while a submit is in flight. */
-   readonly dismissDisabled?: boolean;
---- a/apps/mobile/src/ProgressUI.tsx
-+++ b/apps/mobile/src/ProgressUI.tsx
-@@ -26,7 +26,7 @@
- import { usePaneRole } from "./components/ui/Pane";
- import { use, type ReactNode } from "react";
- import { NativePrimaryColumnContext } from "./native/v5-workspace-context";
--import { Image, Pressable, ScrollView, View } from "react-native";
-+import { Image, Platform, Pressable, ScrollView, View } from "react-native";
- import { useIsFocused } from "@react-navigation/native";
- import type { MessageId, ScopedThreadRef } from "@t3tools/contracts";
- import { AppText } from "./components/ui/AppText";
-@@ -163,8 +163,10 @@
-         {!!count && <AppText className="text-xs tabular-nums text-primary-text">{count}</AppText>}
-       </Pressable>
-       {open && (
--        <Sheet title={title} onClose={() => onOpen(false)}>
-+        <Sheet title={title} scrollableContent onClose={() => onOpen(false)}>
-           <ScrollView
-+            nestedScrollEnabled={Platform.OS === "android"}
-+            className={Platform.OS === "android" ? "shrink grow-0" : undefined}
-             contentInsetAdjustmentBehavior="automatic"
-             contentContainerStyle={{
-               paddingHorizontal: 20,
 --- /dev/null
 +++ b/apps/mobile/src/components/ui/Sheet.android.test.tsx
 @@ -0,0 +1,26 @@
@@ -119,13 +27,117 @@
 +  expect(host.querySelector("main,header")?.tagName).toBe(fit ? "MAIN" : "HEADER");
 +  await act(() => root.unmount());
 +});
+--- a/apps/mobile/src/components/ui/Sheet.android.tsx
++++ b/apps/mobile/src/components/ui/Sheet.android.tsx
+@@ -1,6 +1,6 @@
+ import { useGT } from "gt-react-native";
+ import { useState } from "react";
+-import { View } from "react-native";
++import { useWindowDimensions, View } from "react-native";
+ import { FormSheet } from "react-native-screens";
+ import { useResolveClassNames } from "uniwind";
+ import { AppBar } from "./AppBar";
+@@ -21,10 +21,31 @@
+   const close = props.dismissDisabled
+     ? undefined
+     : (props.onCloseRequest ?? (() => setKept(false)));
++  const { height } = useWindowDimensions();
++  const fit = props.scrollableContent === true && pages.length === 0 && !props.fullHeight;
++  const header = page ? (
++              <AppBar
++                sheet
++                title={page.title}
++                onBack={page.onBack}
++                hideBottomBorder
++                {...(page.confirm ? { confirm: page.confirm } : {})}
++              />
++            ) : (
++              <AppBar
++                sheet
++                title={props.title}
++                hideBottomBorder
++                {...(confirm
++                  ? { confirm, onClose: close, closeAccessibilityLabel: gt`Cancel` }
++                  : { onBack: close })}
++              />
++            );
+   return (
+     <FormSheet
+       isOpen={isOpen}
+-      detents={props.fullHeight ? [0.9] : [0.5, 0.9]}
++      detents={fit ? "fitToContents" : props.fullHeight ? [0.9] : [0.5, 0.9]}
++      initialDetentIndex={fit || props.fullHeight ? undefined : props.startExpanded ? 1 : 0}
+       prefersGrabberVisible={false}
+       // Back and a swipe leave the pushed page first.
+       preventNativeDismiss={
+@@ -40,28 +61,16 @@
+     >
+       <BottomSheetContext value>
+         <RoutedFormSheetContext value={false}>
+-          {/* Android FormSheet does not bound flex children. */}
+-          <View collapsable={false} className="absolute inset-0 bg-header">
+-            {page ? (
+-              <AppBar
+-                sheet
+-                title={page.title}
+-                onBack={page.onBack}
+-                hideBottomBorder
+-                {...(page.confirm ? { confirm: page.confirm } : {})}
+-              />
+-            ) : (
+-              <AppBar
+-                sheet
+-                title={props.title}
+-                hideBottomBorder
+-                {...(confirm
+-                  ? { confirm, onClose: close, closeAccessibilityLabel: gt`Cancel` }
+-                  : { onBack: close })}
+-              />
+-            )}
+-            <ScreenContent avoidsKeyboard={confirm !== undefined || page?.confirm !== undefined}>
++          {/* Material follows the first scrolling native child, including the AppBar's buttons. */}
++          <View
++            collapsable={false}
++            className={fit ? "flex-col-reverse bg-header" : "absolute inset-0 bg-header"}
++            style={fit ? { maxHeight: height * 0.92 } : undefined}
++          >
++            {!fit && header}
++            <ScreenContent fitToContents={fit} avoidsKeyboard={confirm !== undefined || page?.confirm !== undefined}>
+               <SheetOpenContext value={isOpen}>
++                {fit ? props.children : (<>
+                 {/* Stays mounted under a page, so the form keeps its scroll position. */}
+                 <View collapsable={false} className={page ? "hidden" : "flex-1"}>
+                   {props.children}
+@@ -75,8 +84,10 @@
+                     {entry.children}
+                   </View>
+                 ))}
++                </>)}
+               </SheetOpenContext>
+             </ScreenContent>
++            {fit && header}
+             <View
+               pointerEvents="none"
+               className="absolute top-1 h-1 w-8 self-center rounded-full bg-header-foreground/40"
+--- a/apps/mobile/src/components/ui/Sheet.types.ts
++++ b/apps/mobile/src/components/ui/Sheet.types.ts
+@@ -15,6 +15,9 @@
+ export interface SheetProps {
+   readonly title: string;
+   readonly children: ReactNode;
++  readonly startExpanded?: boolean;
++  /** Android only. The body is a single shrinkable, nested ScrollView. */
++  readonly scrollableContent?: boolean;
+   /** Runs once the sheet has finished leaving. iOS drops a sheet presented any sooner. */
+   readonly onClose: () => void;
+   /** Set to false to close it from code; unmounting it instead skips the wait for `onClose`. */
 --- a/apps/mobile/vite.config.ts
 +++ b/apps/mobile/vite.config.ts
-@@ -37,6 +37,7 @@
+@@ -45,6 +45,7 @@
+   "src/features/diffs/nativeReviewDiffSurface.test.tsx",
    "src/features/pull-requests/usePullRequestDiff.test.tsx",
-   "src/components/ProjectFavicon.test.tsx",
    "src/components/ui/Dialog.android.test.tsx",
 +  "src/components/ui/Sheet.android.test.tsx",
-   "src/components/ui/ListToggleRow.test.tsx",
    "src/features/pull-requests/usePullRequestList.test.tsx",
    "src/features/pull-requests/PullRequestInlineCommentScreen.test.tsx",
+   "src/components/ui/AppBar.android.test.tsx",

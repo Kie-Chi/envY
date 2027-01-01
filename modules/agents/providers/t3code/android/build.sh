@@ -7,7 +7,7 @@ diagnostics=false
 buildNumber=
 buildNumberRequested=false
 allowNativeVersionBump=false
-currentProductionCode=11
+currentProductionCode=12
 releaseNotes=
 upload=false
 while (( $# )); do
@@ -21,7 +21,7 @@ while (( $# )); do
     --publish-apk) upload=true; releaseNotes=${2:?Expected release notes}; shift 2 ;;
     -h|--help)
       echo 'Usage: nix run path:.#t3code-android -- [--variant preview|production] [--output DIR] [--check] [--diagnostics] [--build-number N --allow-native-version-bump] [--publish-apk NOTES]'
-      echo 'Production v11 is the default. Select Preview explicitly with --variant preview.'
+      echo "Production v$currentProductionCode is the default. Select Preview explicitly with --variant preview."
       echo '--publish-apk builds, verifies, signs and publishes a new Production build on the NAS.'
       echo '--diagnostics adds local runtime logs and uses a separate native runtime (Production v4).'
       echo '--build-number with --allow-native-version-bump is only for new native Android functionality.'
@@ -113,7 +113,7 @@ if [[ $variant == production && $check == false && $publish == false ]]; then
 fi
 mkdir -p "$cache"
 cache=$(realpath "$cache")
-# Keep the verified OTA baseline for installed Production v11 clients intact.
+# Keep a separate verified OTA baseline for each installed Production version.
 reference="$cache/reference"
 if "$diagnostics"; then
   reference="$reference/diagnostics"
@@ -176,6 +176,7 @@ require('node:fs').copyFileSync(forge, path.join(process.argv[2], 'forge.js'));
 JS
 openssl x509 -in "$otaDir/signing.pem" -pubkey -noout | jq -Rs . > "$verifier/public-key.json"
 pnpm exec effect-tsgo tsrs --noEmit -p apps/mobile/tsconfig.json
+pnpm exec vp test run packages/client-runtime/src/work-log/threadFeed.test.ts packages/client-runtime/src/threadMessageJump.test.ts
 cd apps/mobile
 if [[ $variant == production ]]; then
   cp "$otaDir/signing.pem" ota-signing.pem
@@ -183,7 +184,7 @@ if [[ $variant == production ]]; then
 fi
 if "$diagnostics"; then
   pnpm exec vp test run --project unit src/features/diagnostics
-  pnpm exec vp test run --project unit src/reactCompilerCoverage.test.ts -t 'SettingsDiagnosticsRouteScreen|RenderErrorBoundary'
+  pnpm exec vp test run --project compiler src/reactCompilerCoverage.test.ts -t 'SettingsDiagnosticsRouteScreen|RenderErrorBoundary'
 fi
 T3_MOBILE_TEST_PLATFORM=android pnpm exec vp test run --project react \
   src/ProjectDashboard.test.tsx src/components/ui/FilePreviewSession.test.tsx src/features/threads/HtmlRenderWebView.test.tsx \
@@ -191,22 +192,23 @@ T3_MOBILE_TEST_PLATFORM=android pnpm exec vp test run --project react \
   src/TurnChanges.test.tsx src/features/threads/PiSheet.test.tsx src/components/ui/Sheet.android.test.tsx \
   src/features/threads/ThreadScreenHost.test.tsx src/features/threads/thread-switcher-input.test.tsx \
   src/features/threads/RecentChatRefresh.test.tsx src/features/threads/ConversationNavigator.test.tsx \
-  src/features/files/ThreadFilesRouteScreen.test.tsx src/lib/filePreview.test.ts src/features/threads/ThreadMarkdownImage.test.tsx
+  src/lib/filePreview.test.ts src/features/threads/ThreadMarkdownImage.test.tsx
 pnpm exec vp test run --project unit src/dependency-graph.test.ts app.config.test.ts src/features/updates/ src/features/agent-awareness/remoteRegistration.test.ts \
-  src/lib/threadActivity.test.ts src/lib/layout.test.ts src/features/threads/thread-feed-scroll-position.test.ts \
+  src/features/cloud/CloudAuthProvider.test.ts src/features/home/home-list-filter-menu.test.ts src/state/preferences.test.ts \
+  src/features/backup/ src/lib/layout.test.ts src/features/threads/thread-feed-scroll-position.test.ts \
   src/features/review/turnEdits.test.ts src/features/threads/threadQueueControlPresentation.test.ts \
   src/state/queued-run-edit.test.ts src/state/edit-pending-thread-message.test.ts src/state/thread-outbox.test.ts \
-  src/features/threads/threadMessageJump.test.ts src/features/review/reviewModel.test.ts \
+  src/lib/nativeMarkdownStream.test.ts src/features/review/reviewModel.test.ts \
   src/lib/markdownDocument.test.ts src/lib/mobileThemeRuntime.test.ts src/lib/storage.test.ts \
   src/features/threads/pending-thread-feed.test.ts src/features/threads/piMobile.test.ts src/features/threads/goalTaskSnapshots.test.ts \
   src/features/threads/use-composer-command-menu.test.ts \
   src/features/threads/thread-visit-history.test.ts src/features/threads/legendListAtEnd.test.ts \
   src/features/threads/conversation-navigation.test.ts \
-  src/features/threads/thread-command-output.test.tsx src/features/threads/threadOutboxSummary.test.ts src/features/threads/threadListV2.test.ts \
+  src/features/threads/thread-command-output.test.tsx src/features/threads/threadOutboxSummary.test.ts src/features/threads/threadList.test.ts \
   src/features/threads/recent-chat-policy.test.ts src/features/threads/recent-removal.test.ts \
   src/ProjectDashboard.logic.test.ts src/features/sharing/ src/features/threads/incomingShareImport.test.ts src/features/threads/imageCanvas.test.ts \
   src/lib/filePreviewGallery.test.ts src/lib/composerImages.test.ts src/state/use-composer-drafts.test.ts src/state/threadOutboxDelivery.test.ts
-pnpm exec vp test run --project unit src/reactCompilerCoverage.test.ts \
+pnpm exec vp test run --project compiler src/reactCompilerCoverage.test.ts \
   -t 'ProgressPanel|ProgressClock|ProgressUI|Dashboard|HtmlRenderWebView|ImageEditor|IncomingShare|ShareImages|NewTaskDraftScreen|NewTaskRouteScreen|FilePreviewModal|FilePreviewSession|ReviewSheet|useReviewSections|Sheet.android|ThreadQueueControl|ComposerQueuedEdit|useQueueAttachmentPreview|use-thread-composer-state|ThreadFilesRouteScreen|HomeScreen|ApkUpdateDialog|SettingsAboutRouteScreen|PiSheet|PiQueue|SettingsDragHandle|ComposerSurface|ChatOverview|ConversationNavigator|ThreadOutboxSection|ThreadNavigationSidebar|ThreadHeader|ThreadRouteScreen|floating-working-control|ControlPill|thread-command-output|ThreadComposer|ThreadDetailScreen|ThreadFeed|ThreadMarkdownImage|EnrichedMarkdownText|AppearancePreferencesProvider|TextAppearanceSection|thread-work-log|GoalTasksSheet|PiContext|use-composer-command-menu'
 export NODE_ENV=production
 if "$publish"; then

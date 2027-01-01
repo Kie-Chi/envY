@@ -9,9 +9,9 @@ import zipfile
 from pathlib import Path
 
 # Pin the GitHub release asset digest and app signer independently of the Play source stamp.
-VERSION = "0.1.14-nightly.20261204.5719"
-ASSET = "t3code-android-internal-2.4.1-845.apk"
-DIGEST = "edef63eddf985d73cd3e5eab951ea150c184370db75f6e22ee08b458d458f86b"
+VERSION = "0.1.19-nightly.20261231.7098"
+ASSET = "t3code-android-internal-2.6.4-896.apk"
+DIGEST = "594a2bfd42a8d76b5f18684e489235b2b306e164b4fd3775bba33d6117718479"
 SIGNER = "b9f51ed5a76cd186c95108f21991b7d53a58fda98312a9e353e21a59b24203b6"
 PACKAGE = "com.t3tools.t3code"
 WEB_ID = "EXPO_PUBLIC_CLERK_GOOGLE_WEB_CLIENT_ID"
@@ -74,7 +74,7 @@ def reference(tools, cache, work, version):
     require(signers == [SIGNER], "Unexpected upstream APK signing certificate.")
     badging = output(tools / "aapt2", "dump", "badging", candidate)
     require(
-        f"package: name='{PACKAGE}' versionCode='845' versionName='2.4.1'" in badging,
+        f"package: name='{PACKAGE}' versionCode='896' versionName='2.6.4'" in badging,
         "Unexpected upstream Android application or version.",
     )
     if candidate != apk:

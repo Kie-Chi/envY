@@ -1,9 +1,328 @@
---- a/apps/mobile/src/features/threads/PiContextInspector.tsx
+--- /dev/null
 +++ b/apps/mobile/src/features/threads/PiContextInspector.tsx
-@@ -319,6 +319,60 @@
-   });
- }
- 
+@@ -0,0 +1,756 @@
++import type { MessageId } from "@t3tools/contracts/baseSchemas";
++import type { PiContextUsage } from "@t3tools/contracts/orchestrationV2";
++import { useGT, useLocale, useMessages } from "gt-react-native";
++import { useEffect, useState, type Dispatch, type SetStateAction } from "react";
++import { Animated, Modal, PanResponder, Pressable, ScrollView, View } from "react-native";
++import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
++import Svg, { Line, Polyline } from "react-native-svg";
++import {
++  contextGraph,
++  type contextHistory,
++  contextKinds,
++  contextLabels,
++  contextNumber,
++  contextTime,
++  contextInterval,
++  contextView,
++  graphSize,
++  type initialContextView,
++  pointTitle,
++  contextPercent,
++  editSummary,
++  type ContextPoint,
++  type ContextFocus,
++  type ContextTurn,
++} from "@t3tools/client-runtime/state/context-inspector";
++import { AppText as Text, AppTextInput } from "../../components/ui/AppText";
++import { SymbolView, type AppSymbolName } from "../../components/ui/AppSymbol";
++
++const icons = {
++  system: "brain",
++  tools: "hammer",
++  history: "bubble.left.and.bubble.right",
++  results: "terminal",
++  summaries: "doc.text",
++  other: "circle.dashed",
++  free: "circle",
++} as const;
++const tone = {
++  system: "bg-violet-500",
++  tools: "bg-amber-500",
++  history: "bg-sky-500",
++  results: "bg-emerald-500",
++  summaries: "bg-rose-500",
++  other: "bg-icon-muted",
++  free: "bg-icon-muted",
++};
++
++const tint = {
++  system: "accent-adaptive-violet-600-400",
++  tools: "accent-adaptive-amber-700-400",
++  history: "accent-adaptive-sky-600-400",
++  results: "accent-adaptive-emerald-600-400",
++  summaries: "accent-adaptive-rose-600-400",
++  other: "accent-icon-muted",
++  free: "accent-icon-muted",
++};
++
++type Jump = ((id: MessageId) => void) | null;
++function Action({
++  label,
++  icon,
++  onPress,
++  disabled,
++  selected,
++  showLabel,
++}: {
++  label: string;
++  icon?: AppSymbolName;
++  onPress: () => void;
++  disabled?: boolean;
++  selected?: boolean;
++  showLabel?: boolean;
++}) {
++  return (
++    <Pressable
++      accessibilityLabel={label}
++      accessibilityRole="button"
++      accessibilityState={{ disabled: !!disabled, ...(selected !== undefined ? { selected } : {}) }}
++      disabled={disabled}
++      onPress={onPress}
++      style={{ minHeight: 48, minWidth: 48 }}
++      className={
++        "flex-row items-center justify-center gap-1 rounded-xl px-2 active:opacity-60 " +
++        (selected ? "bg-subtle-strong " : "") +
++        (disabled ? "opacity-40" : "")
++      }
++    >
++      {icon && (
++        <SymbolView
++          name={icon}
++          size={showLabel ? 18 : 24}
++          tintColorClassName="accent-primary-text"
++        />
++      )}
++      {(!icon || showLabel) && (
++        <Text className="font-t3-medium text-sm text-foreground">{label}</Text>
++      )}
++    </Pressable>
++  );
++}
++
++function TurnLink({ turn, jump }: { turn: ContextTurn; jump: Jump }) {
++  const gt = useGT();
++  return (
++    <Action
++      showLabel
++      icon="arrow.up.right"
++      label={gt`Turn ${{ number: turn.ordinal }}`}
++      disabled={!jump}
++      onPress={() => jump?.(turn.userMessageId)}
++    />
++  );
++}
++
++function Graph({
++  point,
++  focus,
++  narrow,
++  inspect,
++}: {
++  point: ContextPoint;
++  focus: ContextFocus;
++  narrow: boolean;
++  inspect: (focus: ContextFocus) => void;
++}) {
++  const gt = useGT();
++  const m = useMessages();
++  const { nodes, active, page, pages, root, sourceCount } = contextGraph(point, focus, m);
++  const [maxWidth, setMaxWidth] = useState(520);
++  const [graphWidth, setGraphWidth] = useState(0);
++  const iconsOnly = narrow || Math.min(maxWidth, graphWidth) < 400;
++  const [transform] = useState(() => {
++    const pan = new Animated.ValueXY();
++    const scale = new Animated.Value(1);
++    let zoom = 1;
++    let distance = 0;
++    function resize(value: number) {
++      zoom = Math.max(0.5, Math.min(3, value));
++      scale.setValue(zoom);
++    }
++    const drag = PanResponder.create({
++      onMoveShouldSetPanResponderCapture: (_, g) =>
++        g.numberActiveTouches > 1 || Math.abs(g.dx) + Math.abs(g.dy) > 6,
++      onPanResponderGrant: () => {
++        pan.extractOffset();
++        distance = 0;
++      },
++      onPanResponderMove: (event, { dx, dy }) => {
++        const [a, b] = event.nativeEvent.touches;
++        if (a && b) {
++          const next = Math.hypot(a.pageX - b.pageX, a.pageY - b.pageY);
++          if (distance > 0) resize((zoom * next) / distance);
++          distance = next;
++        } else distance = 0;
++        pan.setValue({ x: dx, y: dy });
++      },
++      onPanResponderRelease: () => pan.flattenOffset(),
++      onPanResponderTerminate: () => pan.flattenOffset(),
++    });
++    return {
++      drag,
++      pan,
++      scale,
++      zoomBy: (factor: number) => resize(zoom * factor),
++      reset: () => {
++        pan.setValue({ x: 0, y: 0 });
++        resize(1);
++      },
++    };
++  });
++  return (
++    <>
++      <View
++        className="min-h-32 flex-1 items-center justify-center overflow-hidden bg-header"
++        {...transform.drag.panHandlers}
++        onLayout={(e) => {
++          setGraphWidth(e.nativeEvent.layout.width);
++          setMaxWidth(
++            Math.max(
++              270,
++              Math.min(520, (e.nativeEvent.layout.height * graphSize.width) / graphSize.height),
++            ),
++          );
++        }}
++      >
++        <Animated.View
++          style={{
++            width: "97%",
++            maxWidth,
++            aspectRatio: graphSize.width / graphSize.height,
++            transform: [...transform.pan.getTranslateTransform(), { scale: transform.scale }],
++          }}
++        >
++          <Svg width="100%" height="100%" viewBox="0 0 360 290" pointerEvents="none">
++            {nodes.slice(1).map((node) => (
++              <Line
++                key={node.x + "," + node.y}
++                x1={180}
++                y1={145}
++                x2={node.x}
++                y2={node.y}
++                stroke="#8793a8"
++                opacity={0.7}
++              />
++            ))}
++          </Svg>
++          {nodes.map((node, index) => (
++            <Pressable
++              key={node.x + "," + node.y}
++              accessibilityRole="button"
++              accessibilityLabel={node.label + " · " + (node.tokens ?? contextNumber(null))}
++              accessibilityState={{ selected: node === active }}
++              className={
++                "absolute items-center justify-center rounded-xl border px-1 active:opacity-60 " +
++                (node === active
++                  ? "border-primary bg-subtle-strong"
++                  : "border-border-subtle bg-screen")
++              }
++              style={{
++                left:
++                  ((node.x - (graphSize.nodeWidth * node.size) / 2) * 100) / graphSize.width + "%",
++                top: ((node.y - graphSize.nodeHeight / 2) * 100) / graphSize.height + "%",
++                width: (graphSize.nodeWidth * node.size * 100) / graphSize.width + "%",
++                height: (graphSize.nodeHeight * 100) / graphSize.height + "%",
++                minHeight: 48,
++              }}
++              onPress={() => inspect(node.focus)}
++            >
++              <View className="flex-row items-center gap-1">
++                {iconsOnly ? (
++                  <>
++                    <SymbolView
++                      name={node.kind ? icons[node.kind] : "chart.bar.xaxis"}
++                      size={17}
++                      tintColorClassName={node.kind ? tint[node.kind] : "accent-primary-text"}
++                    />
++                    {root.kind && index > 0 && (
++                      <Text className="text-xs text-foreground-secondary">{page * 6 + index}</Text>
++                    )}
++                  </>
++                ) : (
++                  <>
++                    {node.kind && (
++                      <View
++                        style={{ width: node.radius * 2, height: node.radius * 2 }}
++                        className={"rounded-full " + tone[node.kind]}
++                      />
++                    )}
++                    <Text numberOfLines={1} className="shrink text-xs text-foreground">
++                      {node.label}
++                    </Text>
++                  </>
++                )}
++              </View>
++              <Text
++                numberOfLines={1}
++                className="font-t3-medium text-xs tabular-nums text-foreground"
++              >
++                {node.kind && "≈"}
++                {contextNumber(node.tokens)}
++              </Text>
++            </Pressable>
++          ))}
++        </Animated.View>
++      </View>
++      <View className="flex-row flex-wrap items-center border-t border-border-subtle px-2">
++        {root.kind && (
++          <Action icon="chevron.left" label={gt`Back to context`} onPress={() => inspect({})} />
++        )}
++        {pages > 1 && (
++          <>
++            <Action
++              label={gt`Previous sources`}
++              icon="arrow.left"
++              disabled={page === 0}
++              onPress={() => inspect({ ...root.focus, page: page - 1 })}
++            />
++            <Text className="text-xs tabular-nums text-foreground">
++              {page + 1}/{pages}
++            </Text>
++            <Action
++              label={gt`Next sources`}
++              icon="arrow.right"
++              disabled={page + 1 === pages}
++              onPress={() => inspect({ ...root.focus, page: page + 1 })}
++            />
++          </>
++        )}
++        <View className="flex-1" />
++        <Action label={gt`Zoom out`} icon="minus" onPress={() => transform.zoomBy(0.8)} />
++        <Action label={gt`Reset view`} icon="arrow.clockwise" onPress={transform.reset} />
++        <Action label={gt`Zoom in`} icon="plus" onPress={() => transform.zoomBy(1.25)} />
++      </View>
++      <ScrollView className="max-h-24 grow-0 px-4" contentContainerStyle={{ paddingBottom: 12 }}>
++        <Text accessibilityLiveRegion="polite" className="text-sm text-foreground">
++          {active.label} · {active.kind && "≈"}
++          {active.tokens?.toLocaleString() ?? contextNumber(null)} {gt`tokens`}
++        </Text>
++        {active.file && (
++          <Text className="font-mono text-xs text-foreground-secondary">{active.file}</Text>
++        )}
++        {!point.parts ? (
++          <Text className="text-xs text-foreground-muted">{gt`No breakdown recorded`}</Text>
++        ) : root.kind && !sourceCount ? (
++          <Text className="text-xs text-foreground-muted">{gt`No sources recorded`}</Text>
++        ) : null}
++      </ScrollView>
++    </>
++  );
++}
++
++// Several project instruction files can share the same display name and cost.
++function keyedSources(sources: ContextPoint["sources"]) {
++  const counts = new Map<string, number>();
++  return sources.map((source) => {
++    const name = JSON.stringify([source.kind, source.label, source.file]);
++    const occurrence = counts.get(name) ?? 0;
++    counts.set(name, occurrence + 1);
++    return { source, key: name + ":" + occurrence };
++  });
++}
++
 +function ContextSources({ sources, narrow }: { sources: ContextPoint["sources"]; narrow: boolean }) {
 +  const [expanded, setExpanded] = useState(false);
 +  const gt = useGT();
@@ -58,80 +377,383 @@
 +  );
 +}
 +
- export function PiContextInspector({
-   usage,
-   history,
-@@ -639,37 +693,7 @@
-             <Text className="text-xs text-foreground-muted">{gt`No breakdown recorded`}</Text>
-           )}
-           {point.sources.length > 0 && (
--            <View className="mt-2 gap-2">
--              <Text
--                accessibilityRole="header"
--                className="font-t3-medium text-sm text-foreground"
--              >{gt`Sources by size`}</Text>
--              {keyedSources(point.sources).map(({ source, key }) => (
--                <View
--                  key={key}
--                  className="flex-row items-center gap-2 border-b border-border-subtle pb-2"
--                >
--                  <SymbolView
--                    name={icons[source.kind]}
--                    size={16}
--                    tintColorClassName={tint[source.kind]}
--                  />
--                  <View className="min-w-0 flex-1">
--                    <Text className="text-sm text-foreground">{source.label}</Text>
--                    {(!narrow || source.file) && (
--                      <Text className="text-xs text-foreground-secondary">
--                        {!narrow && labels[source.kind]}
--                        {!narrow && source.file && " · "}
--                        {source.file}
--                      </Text>
--                    )}
--                  </View>
--                  <Text className="text-xs tabular-nums text-foreground">
--                    ≈{source.tokens.toLocaleString(locale)}
--                  </Text>
--                </View>
--              ))}
--            </View>
-+            <ContextSources key={point.id} sources={point.sources} narrow={narrow} />
-           )}
-         </>
-       ) : (
---- a/apps/mobile/src/features/threads/PiSheet.test.tsx
-+++ b/apps/mobile/src/features/threads/PiSheet.test.tsx
-@@ -230,6 +230,32 @@
-   expect(button("Open context graph")).toBeNull();
- });
- 
-+it("limits sources to the largest three and resets expansion on a different snapshot", async () => {
-+  native.window = { width: 320, fontScale: 1.3 };
-+  const parts = { system: 15, tools: 0, history: 0, results: 0, summaries: 0, other: 0 };
-+  const sources = [1, 5, 2, 4, 3].map((tokens) => ({
-+    kind: "system" as const, label: "Entry-" + tokens, tokens,
-+  }));
-+  await show(<PiContext usage={{ version: 1, tokens: 15, contextWindow: 32, parts,
-+    active: 3, history: 5, toolCount: 0, autoCompact: false, sources,
-+    snapshots: [{ at: 1700000000000, tokens: 14, contextWindow: 32, parts, sources: sources.slice(0, 3) }],
-+  }} />);
-+  await press("Context,");
-+  expect(container.textContent).toMatch(/Entry-5.*Entry-4.*Entry-3/);
-+  expect(container.textContent).not.toContain("Entry-2");
-+  await press("Show 2 more");
-+  expect(container.textContent).toContain("Entry-1");
-+  await press("Show less");
-+  expect(container.textContent).not.toContain("Entry-1");
-+  await press("Show 2 more");
-+  await press("Previous point");
-+  expect(button("Show 2 more")).toBeNull();
-+  expect(button("Show less")).toBeNull();
-+  await press("Next point");
-+  expect(button("Show 2 more")).not.toBeNull();
-+  expect(container.textContent).not.toContain("Entry-1");
-+});
++export function PiContextInspector({
++  usage,
++  history,
++  timeline,
++  textScale,
++  narrow,
++  state,
++  set,
++  onJump,
++}: {
++  usage: PiContextUsage;
++  history: ReturnType<typeof contextHistory>;
++  timeline: ReturnType<typeof contextView>;
++  textScale: number;
++  narrow: boolean;
++  state: typeof initialContextView;
++  set: Dispatch<SetStateAction<typeof initialContextView>>;
++  onJump: Jump;
++}) {
++  const gt = useGT();
++  const m = useMessages();
++  const locale = useLocale();
++  const { points, edits } = history;
++  const { point, cursor, start, end } = timeline;
++  const labels = { ...contextLabels(m), free: gt`Free` };
++  const capacity = point.contextWindow;
++  const free = point.tokens === null || !capacity ? null : Math.max(0, capacity - point.tokens);
++  const live = point.type === "current";
++  const hasHistory = points.length > 1;
++  const { graph, playing, range } = state;
++  const entryCount = gt`${{ count: usage.active }} active / ${{ total: contextNumber(usage.history) }} entries`;
++  const autoCompact = usage.autoCompact ? gt`Auto-compact on` : gt`Auto-compact off`;
++  const close = () => set(timeline.showGraph(false));
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- advance only while the user is playing the graph
++  useEffect(() => {
++    if (!playing) return;
++    const timer = setTimeout(
++      () =>
++        set((current) => {
++          if (!current.playing) return current;
++          const frame = contextView(points, current);
++          return frame.cursor === cursor ? frame.select(cursor + 1, true) : current;
++        }),
++      1200,
++    );
++    return () => clearTimeout(timer);
++  }, [playing, points, cursor, set]);
++  const [width, setWidth] = useState(0);
++  const navigation = (
++    <View className="flex-row flex-wrap items-center justify-between gap-x-1">
++      <View className="min-w-0 shrink">
++        <Text className="text-sm text-foreground">
++          {pointTitle(point, m)}
++          {graph && " · " + contextNumber(point.tokens) + " / " + contextNumber(capacity)}
++        </Text>
++        {point.at !== null && (
++          <Text className="text-xs text-foreground-muted">{contextTime(point.at, locale)}</Text>
++        )}
++      </View>
++      {point.turn && <TurnLink turn={point.turn} jump={onJump} />}
++      <View className="flex-row items-center">
++        <Action
++          label={gt`Previous point`}
++          icon="chevron.left"
++          disabled={cursor === start}
++          onPress={() => set(timeline.select(cursor - 1))}
++        />
++        <Text className="text-xs tabular-nums text-foreground-secondary">
++          {cursor + 1} / {points.length}
++        </Text>
++        <Action
++          label={gt`Next point`}
++          icon="chevron.right"
++          disabled={cursor === end}
++          onPress={() => set(timeline.select(cursor + 1))}
++        />
++        {graph && (
++          <Action
++            label={playing ? gt`Pause replay` : gt`Replay history`}
++            icon={playing ? "pause" : "play"}
++            disabled={!timeline.canPlay}
++            onPress={() => set(timeline.play())}
++          />
++        )}
++      </View>
++    </View>
++  );
 +
- it("opens the matching user message when a FreeHand record has a run", async () => {
-   const row = v2MessageRow("notice", 1);
-   const projection = { ...v2Projection,
++  return (
++    <View className="gap-2">
++      <View className="flex-row flex-wrap items-center justify-between gap-x-1">
++        {hasHistory ? (
++          <View className="flex-row flex-wrap items-center">
++            <Action
++              label={gt`Recent`}
++              icon={narrow ? "clock" : undefined}
++              selected={range === "recent"}
++              onPress={() => set(timeline.setRange("recent"))}
++            />
++            <Action
++              label={gt`All`}
++              icon={narrow ? "square.grid.2x2" : undefined}
++              selected={range === "all"}
++              onPress={() => set(timeline.setRange("all"))}
++            />
++            <Action
++              label={gt`Range`}
++              icon={narrow ? "slider.horizontal.3" : undefined}
++              selected={typeof range === "object"}
++              onPress={() =>
++                set(timeline.setRange({ from: String(start + 1), to: String(end + 1) }))
++              }
++            />
++          </View>
++        ) : (
++          <View />
++        )}
++        <Action
++          disabled={!timeline.valid}
++          label={gt`Open context graph`}
++          icon="flowchart"
++          onPress={() => set(timeline.showGraph(true))}
++        />
++      </View>
++      {typeof range === "object" && (
++        <View className="flex-row items-center gap-2">
++          {!narrow && <Text className="text-xs text-foreground-muted">{gt`Points`}</Text>}
++          {(["from", "to"] as const).map((key) => (
++            <AppTextInput
++              key={key}
++              keyboardType="number-pad"
++              selectTextOnFocus
++              accessibilityLabel={key === "from" ? gt`First point` : gt`Last point`}
++              value={range[key]}
++              className="min-h-11 flex-1 rounded-xl border border-border-subtle px-3 text-sm text-foreground"
++              onChangeText={(value) => set(timeline.setRange({ ...range, [key]: value }))}
++            />
++          ))}
++          <Text className="text-xs text-foreground-secondary">1 – {points.length}</Text>
++        </View>
++      )}
++      {typeof range === "object" && timeline.valid && (
++        <Text className="text-xs text-foreground-secondary">
++          {contextInterval(points, start, end, locale, m)}
++        </Text>
++      )}
++
++      {timeline.valid ? (
++        <>
++          {hasHistory && (
++            <View className="gap-1">
++              <Pressable
++                accessibilityRole="adjustable"
++                accessibilityLabel={gt`Context history`}
++                accessibilityValue={{
++                  min: start + 1,
++                  max: end + 1,
++                  now: cursor + 1,
++                  text: pointTitle(point, m) + " · " + contextNumber(point.tokens),
++                }}
++                accessibilityActions={[{ name: "increment" }, { name: "decrement" }]}
++                onAccessibilityAction={(e) =>
++                  set(timeline.select(cursor + (e.nativeEvent.actionName === "increment" ? 1 : -1)))
++                }
++                onLayout={(e) => setWidth(e.nativeEvent.layout.width)}
++                onPress={(event) => {
++                  if (width)
++                    set(timeline.select(timeline.indexAt(event.nativeEvent.locationX / width)));
++                }}
++                className="h-24 rounded-xl bg-subtle-strong"
++              >
++                <Svg
++                  width="100%"
++                  height="100%"
++                  viewBox="0 0 100 100"
++                  preserveAspectRatio="none"
++                  pointerEvents="none"
++                >
++                  <Polyline
++                    points={timeline.line}
++                    fill="none"
++                    stroke="#0ea5e9"
++                    strokeWidth={2}
++                    vectorEffect="non-scaling-stroke"
++                  />
++                  <Line
++                    x1={timeline.x}
++                    x2={timeline.x}
++                    y1={0}
++                    y2={100}
++                    stroke="#8793a8"
++                    vectorEffect="non-scaling-stroke"
++                  />
++                </Svg>
++                {timeline.dots.map((dot) => (
++                  <View
++                    pointerEvents="none"
++                    key={dot.id}
++                    className="absolute -ml-0.5 -mt-0.5 size-1 rounded-full bg-sky-500"
++                    style={{ left: dot.x + "%", top: dot.y + "%" }}
++                  />
++                ))}
++                {timeline.y !== null && (
++                  <View
++                    pointerEvents="none"
++                    className="absolute -ml-1.5 -mt-1.5 size-3 rounded-full border-2 border-border bg-sky-500"
++                    style={{ left: timeline.x + "%", top: timeline.y + "%" }}
++                  />
++                )}
++              </Pressable>
++              {navigation}
++            </View>
++          )}
++          {point.parts ? (
++            <View>
++              {([...contextKinds, "free"] as const).map((key) => {
++                const value = key === "free" ? free : point.parts![key];
++                const percent = contextPercent(value, capacity);
++                const bar =
++                  value === null || !capacity ? 0 : Math.min(100, (value * 100) / capacity);
++                const estimate = key !== "free" && value ? "≈" : "";
++                const label =
++                  labels[key] + (key === "tools" && live ? " · " + usage.toolCount : "");
++                return (
++                  <View
++                    key={key}
++                    accessible
++                    accessibilityLabel={
++                      label +
++                      ", " +
++                      estimate +
++                      (value?.toLocaleString(locale) ?? contextNumber(null)) +
++                      ", " +
++                      percent
++                    }
++                    className="min-h-8 flex-row items-center gap-2"
++                  >
++                    <SymbolView name={icons[key]} size={17} tintColorClassName={tint[key]} />
++                    {!narrow && (
++                      <Text
++                        numberOfLines={1}
++                        style={{ width: 103 * textScale }}
++                        className="text-sm text-foreground-secondary"
++                      >
++                        {label}
++                      </Text>
++                    )}
++                    <View className="h-1.5 flex-1 overflow-hidden rounded-full bg-subtle-strong">
++                      <View
++                        className={"h-full rounded-full " + tone[key]}
++                        style={{ width: bar + "%" }}
++                      />
++                    </View>
++                    <Text
++                      style={{ minWidth: 51 * textScale }}
++                      className="text-right text-sm tabular-nums text-foreground"
++                    >
++                      {estimate}
++                      {contextNumber(value)}
++                    </Text>
++                    <Text
++                      style={{ minWidth: 36 * textScale }}
++                      className="text-right text-xs tabular-nums text-foreground-muted"
++                    >
++                      {percent}
++                    </Text>
++                  </View>
++                );
++              })}
++              {live && (
++                <View className="mt-1 flex-row flex-wrap items-center gap-x-4 gap-y-2 border-t border-border-subtle pt-2">
++                  <View
++                    className="flex-row items-center gap-1"
++                    accessible
++                    accessibilityLabel={entryCount}
++                  >
++                    <SymbolView
++                      name="list.number"
++                      size={15}
++                      tintColorClassName="accent-icon-muted"
++                    />
++                    <Text className="text-xs tabular-nums text-foreground-secondary">
++                      {narrow ? usage.active + " / " + contextNumber(usage.history) : entryCount}
++                    </Text>
++                  </View>
++                  {narrow && (
++                    <View
++                      className="flex-row items-center gap-1"
++                      accessible
++                      accessibilityLabel={labels.tools + " · " + usage.toolCount}
++                    >
++                      <SymbolView name="hammer" size={15} tintColorClassName="accent-icon-muted" />
++                      <Text className="text-xs tabular-nums text-foreground-secondary">
++                        {usage.toolCount}
++                      </Text>
++                    </View>
++                  )}
++                  <View
++                    className="flex-row items-center gap-1"
++                    accessible
++                    accessibilityLabel={autoCompact}
++                  >
++                    <SymbolView
++                      name={usage.autoCompact ? "checkmark.circle.fill" : "circle.dashed"}
++                      size={15}
++                      tintColorClassName={
++                        usage.autoCompact ? "accent-adaptive-emerald-600-400" : "accent-icon-muted"
++                      }
++                    />
++                    {!narrow && (
++                      <Text className="text-xs text-foreground-secondary">{autoCompact}</Text>
++                    )}
++                  </View>
++                </View>
++              )}
++            </View>
++          ) : (
++            <Text className="text-xs text-foreground-muted">{gt`No breakdown recorded`}</Text>
++          )}
++          {point.sources.length > 0 && (
++            <ContextSources key={point.id} sources={point.sources} narrow={narrow} />
++          )}
++        </>
++      ) : (
++        <Text
++          accessibilityRole="alert"
++          className="text-sm text-danger-foreground"
++        >{gt`Choose a valid range`}</Text>
++      )}
++      {edits.length > 0 && (
++        <View className="mt-2 gap-2">
++          <Text accessibilityRole="header" className="font-t3-medium text-sm text-foreground">
++            FreeHand
++          </Text>
++          {edits.map((edit) => (
++            <View
++              key={edit.id}
++              className="flex-row items-center gap-2 border-b border-border-subtle pb-2"
++            >
++              <View className="min-w-0 flex-1">
++                <Text className="text-sm text-foreground">{editSummary(edit, m)}</Text>
++                <Text className="text-xs text-foreground-muted">
++                  {contextTime(edit.at, locale)}
++                </Text>
++              </View>
++              {edit.turn && <TurnLink turn={edit.turn} jump={onJump} />}
++            </View>
++          ))}
++        </View>
++      )}
++      {graph && (
++        <Modal visible presentationStyle="fullScreen" animationType="slide" onRequestClose={close}>
++          <SafeAreaProvider style={{ flex: 1 }}>
++            <View className="flex-1 bg-screen">
++              <SafeAreaView style={{ flex: 1 }}>
++                <View className="flex-row items-center gap-1 border-b border-border-subtle bg-header px-2 py-1">
++                  <Action label={gt`Back to details`} icon="chevron.left" onPress={close} />
++                  <Text
++                    accessibilityRole="header"
++                    numberOfLines={1}
++                    className="ms-2 flex-1 font-t3-medium text-base text-foreground"
++                  >
++                    {gt`Context graph`}
++                  </Text>
++                </View>
++                {hasHistory && <View className="px-3 py-1">{navigation}</View>}
++                <Graph
++                  point={point}
++                  focus={state.focus}
++                  narrow={narrow}
++                  inspect={(focus) => set({ ...state, focus, playing: false })}
++                />
++              </SafeAreaView>
++            </View>
++          </SafeAreaProvider>
++        </Modal>
++      )}
++    </View>
++  );
++}

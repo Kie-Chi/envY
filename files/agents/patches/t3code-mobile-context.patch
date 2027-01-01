@@ -1,31 +1,22 @@
-diff --git a/apps/mobile/src/features/threads/PiContext.tsx b/apps/mobile/src/features/threads/PiContext.tsx
-new file mode 100644
 --- /dev/null
 +++ b/apps/mobile/src/features/threads/PiContext.tsx
-@@ -0,0 +1,131 @@
-+import type { PiContextUsage } from "@t3tools/contracts";
-+import { useState } from "react";
-+import { Pressable, View } from "react-native";
+@@ -0,0 +1,126 @@
++import {
++  contextHistory,
++  contextNumber,
++  contextView,
++  initialContextView,
++} from "@t3tools/client-runtime/state/context-inspector";
++import type { MessageId } from "@t3tools/contracts/baseSchemas";
++import type { PiContextUsage } from "@t3tools/contracts/orchestrationV2";
++import type { ThreadStructure } from "@t3tools/client-runtime/state/models";
++import { useGT } from "gt-react-native";
++import { useMemo, useState } from "react";
++import { PiContextInspector } from "./PiContextInspector";
++import { Pressable, useWindowDimensions, View } from "react-native";
 +import { AppText as Text } from "../../components/ui/AppText";
 +import { SymbolView } from "../../components/ui/AppSymbol";
-+
-+const PARTS = [
-+  ["system", "System prompt", "brain", "accent-adaptive-violet-600-400"],
-+  ["tools", "Tools", "hammer", "accent-adaptive-amber-700-400"],
-+  ["history", "Messages", "bubble.left.and.bubble.right", "accent-adaptive-sky-600-400"],
-+  ["results", "Tool results", "terminal", "accent-adaptive-emerald-600-400"],
-+  ["summaries", "Summaries", "doc.text", "accent-adaptive-rose-600-400"],
-+  ["other", "Other", "circle.dashed", "accent-icon-muted"],
-+  ["free", "Free", "circle", "accent-icon-muted"],
-+] as const;
-+
-+function compact(value: number | null) {
-+  if (value === null) return "—";
-+  if (value < 1_000) return String(value);
-+  if (value < 10_000) return (value / 1_000).toFixed(1).replace(/\.0$/, "") + "k";
-+  if (value < 1_000_000) return Math.round(value / 1_000) + "k";
-+  return (value / 1_000_000).toFixed(1).replace(/\.0$/, "") + "M";
-+}
++import { useAndroidControlSizing } from "../../components/ui/useAndroidControlSizing";
 +
 +function meter(percent: number | null) {
 +  if (percent === null) return { tint: "accent-icon-muted", bar: "bg-transparent" };
@@ -35,44 +26,74 @@ new file mode 100644
 +  return { tint: "accent-adaptive-emerald-600-400", bar: "bg-emerald-500" };
 +}
 +
-+export function PiContext({ usage }: { readonly usage: PiContextUsage }) {
++export function PiContext({
++  usage,
++  projection,
++  onJump,
++  jumpDisabled,
++}: {
++  readonly usage: PiContextUsage;
++  readonly projection?: ThreadStructure | null;
++  readonly onJump?: (id: MessageId) => void;
++  readonly jumpDisabled?: boolean;
++}) {
++  const gt = useGT();
 +  const [expanded, setExpanded] = useState(false);
-+  const { tokens, contextWindow: capacity } = usage;
-+  const share = (value: number | null) =>
-+    value === null || !capacity ? null : Math.min(100, (value * 100) / capacity);
-+  const percent = share(tokens);
-+  const free = tokens === null || !capacity ? null : Math.max(0, capacity - tokens);
++  const [view, setView] = useState(initialContextView);
++  const { width, fontScale } = useWindowDimensions();
++  const { scale } = useAndroidControlSizing();
++  const [rowWidth, setRowWidth] = useState(0);
++  const textScale = Math.max(1, scale * fontScale);
++  const narrow = (rowWidth || width - 40) < 310 * textScale;
++  const history = useMemo(
++    () => (expanded ? contextHistory(usage, projection) : null),
++    [expanded, usage, projection],
++  );
++  const timeline = history && contextView(history.points, view);
++  const selected = timeline?.valid ? timeline.point : null;
++  const historical = selected && selected.type !== "current";
++  const { tokens, contextWindow: capacity } = selected ?? usage;
++  const percent = tokens === null || !capacity ? null : Math.min(100, (tokens * 100) / capacity);
 +  const tone = meter(percent);
++  const used = contextNumber(tokens);
++  const total = contextNumber(capacity);
++  const ratio = percent === null ? contextNumber(null) : Math.round(percent) + "%";
++  const title = gt`Context`;
 +  return (
-+    <View className="gap-2 border-b border-border-subtle py-2">
++    <View
++      onLayout={(event) => setRowWidth(event.nativeEvent.layout.width)}
++      className="gap-2 border-b border-border-subtle py-2"
++    >
 +      <Pressable
 +        accessibilityRole="button"
 +        accessibilityLabel={
-+          "Context, " +
-+          compact(tokens) +
++          title +
++          ", " +
++          used +
 +          " of " +
-+          compact(capacity) +
++          total +
 +          " tokens, " +
-+          (percent === null ? "unknown usage" : Math.round(percent) + " percent used")
++          (percent === null ? "unknown usage" : ratio + " used")
 +        }
 +        accessibilityState={{ expanded }}
-+        onPress={() => setExpanded((value) => !value)}
-+        className="min-h-11 justify-center gap-2 py-1 active:opacity-60"
++        onPress={() => setExpanded(!expanded)}
++        className="justify-center gap-2 py-1 active:opacity-60"
++        style={{ minHeight: 48 }}
 +      >
 +        <View className="flex-row items-center gap-2">
-+          <SymbolView name="chart.bar.xaxis" size={18} tintColorClassName={tone.tint} />
-+          <View className="min-w-0 flex-1 flex-row flex-wrap items-center gap-x-2 gap-y-1">
-+            <Text className="text-sm font-t3-medium text-foreground">Context</Text>
-+            <Text className="ms-auto text-xs tabular-nums text-foreground-secondary">
-+              {compact(tokens)} / {compact(capacity)}
-+            </Text>
-+          </View>
-+          <Text className="text-sm tabular-nums text-foreground">
-+            {percent === null ? "—" : Math.round(percent) + "%"}
++          <SymbolView
++            name={historical ? "clock" : "chart.bar.xaxis"}
++            size={18}
++            tintColorClassName={tone.tint}
++          />
++          {!narrow && <Text className="text-sm font-t3-medium text-foreground">{title}</Text>}
++          <Text className="min-w-0 flex-1 text-right text-xs tabular-nums text-foreground-secondary">
++            {used} / {total}
 +          </Text>
++          <Text className="text-sm tabular-nums text-foreground">{ratio}</Text>
 +          <SymbolView
 +            name={expanded ? "chevron.down" : "chevron.right"}
-+            size={13}
++            size={15}
 +            tintColorClassName="accent-icon-muted"
 +          />
 +        </View>
@@ -83,54 +104,26 @@ new file mode 100644
 +          />
 +        </View>
 +      </Pressable>
-+      {expanded ? (
-+        <View>
-+          {PARTS.map(([key, label, icon, tint]) => {
-+            const value = key === "free" ? free : usage.parts[key];
-+            const partPercent = share(value);
-+            return (
-+              <View key={key} className="min-h-8 flex-row items-center gap-2">
-+                <SymbolView name={icon} size={17} tintColorClassName={tint} />
-+                <Text className="min-w-0 flex-1 text-sm text-foreground-secondary">
-+                  {label}
-+                  {key === "tools" ? " · " + usage.toolCount : ""}
-+                </Text>
-+                <Text className="text-sm tabular-nums text-foreground">
-+                  {key !== "free" && value ? "≈" : ""}
-+                  {compact(value)}
-+                </Text>
-+                <Text className="min-w-12 text-right text-xs tabular-nums text-foreground-muted">
-+                  {partPercent === null ? "—" : Math.round(partPercent) + "%"}
-+                </Text>
-+              </View>
-+            );
-+          })}
-+          <View className="mt-1 flex-row flex-wrap items-center gap-x-4 gap-y-2 border-t border-border-subtle pt-2">
-+            <View className="flex-row items-center gap-1">
-+              <SymbolView
-+                name="square.3.layers.3d"
-+                size={15}
-+                tintColorClassName="accent-icon-muted"
-+              />
-+              <Text className="shrink text-xs tabular-nums text-foreground-secondary">
-+                {usage.active} active / {compact(usage.history)} entries
-+              </Text>
-+            </View>
-+            <View className="flex-row items-center gap-1">
-+              <SymbolView
-+                name={usage.autoCompact ? "checkmark.circle.fill" : "circle.dashed"}
-+                size={15}
-+                tintColorClassName={
-+                  usage.autoCompact ? "accent-adaptive-emerald-600-400" : "accent-icon-muted"
++      {history && timeline && (
++        <PiContextInspector
++          usage={usage}
++          history={history}
++          timeline={timeline}
++          narrow={narrow}
++          textScale={textScale}
++          state={view}
++          set={setView}
++          onJump={
++            jumpDisabled || !onJump
++              ? null
++              : (id) => {
++                  setView(initialContextView);
++                  setExpanded(false);
++                  onJump(id);
 +                }
-+              />
-+              <Text className="shrink text-xs text-foreground-secondary">
-+                Auto-compact {usage.autoCompact ? "on" : "off"}
-+              </Text>
-+            </View>
-+          </View>
-+        </View>
-+      ) : null}
++          }
++        />
++      )}
 +    </View>
 +  );
 +}

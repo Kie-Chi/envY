@@ -1,28 +1,144 @@
-diff --git a/apps/server/src/usage/UsageLimitSources.ts b/apps/server/src/usage/UsageLimitSources.ts
+--- a/apps/server/src/usage/UsageLimitSources.test.ts
++++ b/apps/server/src/usage/UsageLimitSources.test.ts
+@@ -1,4 +1,5 @@
+ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
++import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
+ import { expect, it } from "@effect/vitest";
+ import { AuthSessionId, EnvironmentId, RpcClientId } from "@t3tools/contracts/baseSchemas";
+ import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+@@ -20,11 +21,13 @@
+ } from "@t3tools/contracts/settings";
+ import { UsageLimitSourceId } from "@t3tools/contracts/usageLimitSourceId";
+ import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
+-import { collectLimitAccounts } from "@t3tools/shared/usageLimits";
++import { collectHttpQuotaSources, collectLimitAccounts, remainingPercent } from "@t3tools/shared/usageLimits";
++import * as ConfigProvider from "effect/ConfigProvider";
+ import * as DateTime from "effect/DateTime";
+ import * as Deferred from "effect/Deferred";
+ import * as Effect from "effect/Effect";
+ import * as Fiber from "effect/Fiber";
++import * as FileSystem from "effect/FileSystem";
+ import * as Layer from "effect/Layer";
+ import * as PubSub from "effect/PubSub";
+ import * as Queue from "effect/Queue";
+@@ -63,6 +66,7 @@
+     layerBackgroundPolicy,
+     secretResolver,
+     Layer.succeed(HttpClient.HttpClient, httpClient),
++    NodeFileSystem.layer,
+     NodeCrypto.layer,
+   ).pipe(Layer.provideMerge(ServerSettings.layerTest(overrides)));
+
+@@ -141,6 +145,88 @@
+   ),
+ );
+
++it.effect("reads Pi's Magpie quota file on refresh and publishes only display data", () =>
++  Effect.gen(function* () {
++    const fs = yield* FileSystem.FileSystem;
++    const file = yield* fs.makeTempFileScoped();
++    yield* fs.writeFileString(file, "pi-first\n");
++    const env = { ENVY_T3_MAGPIE_KEY_FILE: file };
++    const requests: string[] = [];
++    const window = { id: "0", kind: "weekly", label: "7 days", usedPercent: 35 };
++    const account = { id: "opaque", label: "Codex Plus", windows: [window] };
++    const client = HttpClient.make((request, url) =>
++      Effect.sync(() => {
++        if (url.href === "https://other.test/") {
++          expect(request.headers.authorization).toBeUndefined();
++          return HttpClientResponse.fromWeb(request, Response.json({ version: 1, accounts: [] }));
++        }
++        expect(url.href).toBe("https://api.xikai.site/status/api/t3/quotas");
++        requests.push(request.headers.authorization ?? "");
++        return HttpClientResponse.fromWeb(
++          request,
++          Response.json({ version: 1, accounts: [account] }),
++        );
++      }),
++    );
++    const sources = yield* UsageLimitSources.make.pipe(
++      Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env }))),
++      Effect.provide(layerUsageTestEnv({
++        usageLimitSources: {
++          [UsageLimitSourceId.make("personal")]: {
++            kind: "http",
++            url: "https://other.test/",
++            managementKey: "",
++            enabled: true,
++          },
++        },
++      }, client)),
++    );
++    yield* sources.refresh;
++    const current = yield* sources.current;
++    expect(current).toHaveLength(2);
++    expect(requests.at(-1)).toBe("Bearer pi-first");
++    const [mobile] = collectHttpQuotaSources(
++      new Map([
++        [
++          EnvironmentId.make("home"),
++          {
++            entry: { target: { label: "Home" } },
++            serverConfig: { providers: [], usageLimitSources: current },
++          },
++        ],
++      ]),
++    );
++    expect(mobile?.quotaAccounts).toEqual([account]);
++    expect(remainingPercent(mobile!.quotaAccounts![0]!.windows[0]!)).toBe(65);
++    const wire = JSON.stringify(
++      encodeConfigEvent({
++        version: 1,
++        type: "usageLimitSourcesUpdated",
++        payload: { sources: current },
++      }),
++    );
++    expect(wire).toContain("Codex Plus");
++    expect(wire).not.toContain("pi-first");
++    expect(wire).not.toContain(file);
++    expect(wire).not.toContain("api.xikai.site");
++    yield* fs.writeFileString(file, "pi-rotated");
++    yield* sources.refresh;
++    expect(requests.at(-1)).toBe("Bearer pi-rotated");
++    const count = requests.length;
++    yield* fs.writeFileString(file, "  ");
++    yield* sources.refresh;
++    yield* fs.writeFileString(file, "two\nlines");
++    yield* sources.refresh;
++    yield* fs.remove(file);
++    yield* sources.refresh;
++    expect(requests).toHaveLength(count);
++    const failed = yield* sources.current;
++    expect(failed[0]?.error).toBeUndefined();
++    expect(failed[1]?.error).toBeTruthy();
++    expect(failed[1]?.quotaAccounts).toBeUndefined();
++  }).pipe(Effect.provide(NodeFileSystem.layer)),
++);
++
+ it.effect("publishes validated HTTP quotas as display-only accounts", () => {
+   const window = { id: "monthly", kind: "monthly", label: "Monthly", usedPercent: 35 };
+   const accounts = [
 --- a/apps/server/src/usage/UsageLimitSources.ts
 +++ b/apps/server/src/usage/UsageLimitSources.ts
-@@ -8,16 +8,18 @@
+@@ -12,13 +12,15 @@
    type ServerSettings,
-   UsageLimitSourceConfig,
-   settingsSecretLiteral,
--  type UsageLimitSourceId,
-+  UsageLimitSourceId,
-   type UsageLimitSourceSnapshot,
- } from "@t3tools/contracts";
+ } from "@t3tools/contracts/settings";
+ import { settingsSecretLiteral } from "@t3tools/contracts/settingsSecretValue";
+-import type { UsageLimitSourceId } from "@t3tools/contracts/usageLimitSourceId";
++import { UsageLimitSourceId } from "@t3tools/contracts/usageLimitSourceId";
  import { resolveServerBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
- import { hubRoutes } from "@t3tools/shared/usageLimits";
+ import { hubRoutes, planUsageWindows, windowLimitsModel } from "@t3tools/shared/usageLimits";
 +import * as Config from "effect/Config";
  import * as Context from "effect/Context";
  import * as DateTime from "effect/DateTime";
  import * as Duration from "effect/Duration";
  import * as Effect from "effect/Effect";
- import * as Equal from "effect/Equal";
 +import * as FileSystem from "effect/FileSystem";
  import * as Layer from "effect/Layer";
  import * as PubSub from "effect/PubSub";
- import * as Ref from "effect/Ref";
-@@ -129,6 +131,11 @@
- 
+ import * as Queue from "effect/Queue";
+@@ -177,6 +179,12 @@
+
  /** @public */
  export const make = Effect.gen(function* () {
 +  const fs = yield* FileSystem.FileSystem;
@@ -30,13 +146,14 @@ diff --git a/apps/server/src/usage/UsageLimitSources.ts b/apps/server/src/usage/
 +    Config.withDefault(""),
 +    Effect.orElseSucceed(() => ""),
 +  );
++  const magpieId = UsageLimitSourceId.make("envy-pi-magpie");
    const api = yield* makeCliproxyApi;
    const http = yield* HttpClient.HttpClient;
    const settingsService = yield* Settings.ServerSettingsService;
-@@ -210,6 +217,32 @@
+@@ -267,6 +275,32 @@
      };
    });
- 
+
 +  // Keep the file and destination out of editable settings. Re-read after sops rotation.
 +  const readMagpie = Effect.fn("UsageLimitSources.readMagpie")(function* (id: UsageLimitSourceId) {
 +    const label = "Pi · Magpie";
@@ -66,172 +183,30 @@ diff --git a/apps/server/src/usage/UsageLimitSources.ts b/apps/server/src/usage/
    const publish = Effect.fn("UsageLimitSources.publish")(function* (
      next: ReadonlyArray<UsageLimitSourceSnapshot>,
    ) {
-@@ -228,11 +261,12 @@
-     const entries = Object.entries(settings?.usageLimitSources ?? {}).filter(
-       ([, config]) => config.enabled,
-     );
--    const snapshots = yield* Effect.forEach(
--      entries,
--      ([id, config]) => readSource(id as UsageLimitSourceId, config),
--      { concurrency: "unbounded" },
--    );
-+    const magpieId = UsageLimitSourceId.make("envy-pi-magpie");
-+    const reads = entries.map(([id, config]) => readSource(UsageLimitSourceId.make(id), config));
-+    if (magpieKeyFile && !settings?.usageLimitSources[magpieId]) {
-+      reads.push(readMagpie(magpieId));
-+    }
-+    const snapshots = yield* Effect.all(reads, { concurrency: "unbounded" });
-     yield* publish(keepLastGoodReadings(yield* Ref.get(stateRef), snapshots));
-   }).pipe(refreshLock.withPermits(1), Effect.ignoreCause({ log: true }));
- 
-diff --git a/apps/server/src/usage/UsageLimitSources.test.ts b/apps/server/src/usage/UsageLimitSources.test.ts
---- a/apps/server/src/usage/UsageLimitSources.test.ts
-+++ b/apps/server/src/usage/UsageLimitSources.test.ts
-@@ -1,6 +1,8 @@
-+import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
- import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
- import { expect, it } from "@effect/vitest";
- import {
-+  EnvironmentId,
-   ProviderDriverKind,
-   SecretProviderId,
-   ServerConfigStreamEvent,
-@@ -9,6 +11,8 @@
-   type UsageLimitSourceSnapshot,
- } from "@t3tools/contracts";
- import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
-+import * as ConfigProvider from "effect/ConfigProvider";
-+import * as FileSystem from "effect/FileSystem";
- import * as DateTime from "effect/DateTime";
- import * as Effect from "effect/Effect";
- import * as Fiber from "effect/Fiber";
-@@ -18,6 +22,7 @@
- import * as TestClock from "effect/testing/TestClock";
- import { HttpClient, HttpClientResponse } from "effect/http";
- 
-+import { collectHttpQuotaSources, remainingPercent } from "@t3tools/shared/usageLimits";
- import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
- import * as ServerSettings from "../serverSettings.ts";
- import * as UsageLimitSources from "./UsageLimitSources.ts";
-@@ -104,7 +109,97 @@
-         HttpClient.HttpClient,
-         HttpClient.make(() => Effect.die("Unexpected network request")),
-       ),
-+      NodeFileSystem.layer,
-       NodeCrypto.layer,
-+    ]),
-+  ),
-+);
-+
-+it.effect("reads Pi's Magpie quota file on refresh and publishes only display data", () =>
-+  Effect.gen(function* () {
-+    const fs = yield* FileSystem.FileSystem;
-+    const file = yield* fs.makeTempFileScoped();
-+    yield* fs.writeFileString(file, "pi-first\n");
-+    const env = { ENVY_T3_MAGPIE_KEY_FILE: file };
-+    const requests: string[] = [];
-+    const window = { id: "0", kind: "weekly", label: "7 days", usedPercent: 35 };
-+    const account = { id: "opaque", label: "Codex Plus", windows: [window] };
-+    const client = HttpClient.make((request, url) =>
-+      Effect.sync(() => {
-+        if (url.href === "https://other.test/") {
-+          expect(request.headers.authorization).toBeUndefined();
-+          return HttpClientResponse.fromWeb(request, Response.json({ version: 1, accounts: [] }));
-+        }
-+        expect(url.href).toBe("https://api.xikai.site/status/api/t3/quotas");
-+        requests.push(request.headers.authorization ?? "");
-+        return HttpClientResponse.fromWeb(
-+          request,
-+          Response.json({ version: 1, accounts: [account] }),
-+        );
-+      }),
-+    );
-+    const sources = yield* UsageLimitSources.make.pipe(
-+      Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env }))),
-+      Effect.provideService(HttpClient.HttpClient, client),
-+    );
-+    yield* sources.refresh;
-+    const current = yield* sources.current;
-+    expect(current).toHaveLength(2);
-+    expect(requests.at(-1)).toBe("Bearer pi-first");
-+    const [mobile] = collectHttpQuotaSources(
-+      new Map([
-+        [
-+          EnvironmentId.make("home"),
-+          {
-+            entry: { target: { label: "Home" } },
-+            serverConfig: { providers: [], usageLimitSources: current },
-+          },
-+        ],
-+      ]),
-+    );
-+    expect(mobile?.quotaAccounts).toEqual([account]);
-+    expect(remainingPercent(mobile!.quotaAccounts![0]!.windows[0]!)).toBe(65);
-+    const wire = JSON.stringify(
-+      encodeConfigEvent({
-+        version: 1,
-+        type: "usageLimitSourcesUpdated",
-+        payload: { sources: current },
-+      }),
-+    );
-+    expect(wire).toContain("Codex Plus");
-+    expect(wire).not.toContain("pi-first");
-+    expect(wire).not.toContain(file);
-+    yield* fs.writeFileString(file, "pi-rotated");
-+    yield* sources.refresh;
-+    expect(requests.at(-1)).toBe("Bearer pi-rotated");
-+    const count = requests.length;
-+    yield* fs.writeFileString(file, "  ");
-+    yield* sources.refresh;
-+    yield* fs.remove(file);
-+    yield* sources.refresh;
-+    expect(requests).toHaveLength(count);
-+    const failed = yield* sources.current;
-+    expect(failed[0]?.error).toBeUndefined();
-+    expect(failed[1]?.error).toBeTruthy();
-+    expect(failed[1]?.quotaAccounts).toBeUndefined();
-+  }).pipe(
-+    Effect.provide([
-+      NodeFileSystem.layer,
-+      NodeCrypto.layer,
-+      ServerSettings.layerTest({
-+        usageLimitSources: {
-+          [UsageLimitSourceId.make("personal")]: {
-+            kind: "http",
-+            url: "https://other.test/",
-+            managementKey: "",
-+            enabled: true,
-+          },
-+        },
-+      }),
-+      Layer.mock(SecretResolver.SecretResolver)({}),
-+      Layer.mock(BackgroundPolicy.BackgroundPolicy)({
-+        shouldRunScopeWork: () => Effect.succeed(false),
-+      }),
-     ]),
-   ),
- );
-@@ -180,6 +275,7 @@
-         shouldRunScopeWork: () => Effect.succeed(false),
-       }),
-       Layer.succeed(HttpClient.HttpClient, client),
-+      NodeFileSystem.layer,
-       NodeCrypto.layer,
-     ]),
-   );
-@@ -246,6 +342,7 @@
-           }),
-         ),
-       ),
-+      NodeFileSystem.layer,
-       NodeCrypto.layer,
-     ]),
-   );
-@@ -347,6 +444,7 @@
-           }),
-         ),
-       ),
-+      NodeFileSystem.layer,
-       NodeCrypto.layer,
-     ]),
-   );
+@@ -288,19 +322,19 @@
+       );
+       const previous = yield* Ref.get(stateRef);
+       const now = DateTime.toEpochMillis(yield* DateTime.now);
+-      const snapshots = yield* Effect.forEach(
+-        entries,
+-        ([id, config]) => {
++      const reads = entries.map(([id, config]) => {
+           const last =
+             automatic && config.kind === "cliproxy"
+               ? previous.find((source) => source.id === id)
+               : undefined;
+           return last && now - Date.parse(last.checkedAt) < HUB_AUTOMATIC_READ_INTERVAL_MS
+             ? Effect.succeed(last)
+-            : readSource(id as UsageLimitSourceId, config);
+-        },
+-        { concurrency: "unbounded" },
+-      );
++            : readSource(UsageLimitSourceId.make(id), config);
++      });
++      if (magpieKeyFile && !settings?.usageLimitSources[magpieId]) {
++        reads.push(readMagpie(magpieId));
++      }
++      const snapshots = yield* Effect.all(reads, { concurrency: "unbounded" });
+       yield* publish(keepLastGoodReadings(yield* Ref.get(stateRef), snapshots));
+     },
+     refreshLock.withPermits(1),

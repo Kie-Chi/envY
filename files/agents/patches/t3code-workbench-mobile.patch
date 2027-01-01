@@ -1,6 +1,6 @@
 --- /dev/null
 +++ b/apps/mobile/src/DashboardContent.tsx
-@@ -0,0 +1,331 @@
+@@ -0,0 +1,332 @@
 +/* oxlint-disable react/no-array-index-key -- Static cells and spans are addressed by position within a snapshot. */
 +import { useGT } from "gt-react-native";
 +import { useEffectEvent, useState } from "react";
@@ -248,6 +248,7 @@
 +        <ThreadHtmlRender
 +          key={JSON.stringify([content.threadId, content.attachmentId, card.updatedAt])}
 +          embedded
++          citeItemId={undefined}
 +          environmentId={project.environmentId}
 +          threadId={content.threadId}
 +          render={{ attachmentId: content.attachmentId, height: content.height, title: card.title }}
@@ -335,7 +336,7 @@
 --- /dev/null
 +++ b/apps/mobile/src/DashboardPin.tsx
 @@ -0,0 +1,50 @@
-+import type { ScopedThreadRef } from "@t3tools/contracts";
++import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 +import { useGT } from "gt-react-native";
 +import { useState } from "react";
 +import { Platform, Pressable, ToastAndroid, type ColorValue } from "react-native";
@@ -566,7 +567,7 @@
 --- /dev/null
 +++ b/apps/mobile/src/ProjectDashboard.test.tsx
 @@ -0,0 +1,289 @@
-+import type { EnvironmentId, ProjectId } from "@t3tools/contracts";
++import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 +import { act, type ReactNode } from "react";
 +import { createRoot } from "react-dom/client";
 +import { expect, it, vi } from "vite-plus/test";
@@ -1585,7 +1586,7 @@
 +}
 --- a/apps/mobile/src/Stack.tsx
 +++ b/apps/mobile/src/Stack.tsx
-@@ -102,6 +102,7 @@
+@@ -106,6 +106,7 @@
  } from "./features/threads/ThreadSettingsSheet";
  import { NewTaskFlowProvider } from "./features/threads/new-task-flow-provider";
  import { newTaskFlowKey } from "./features/threads/new-task-flow-state";
@@ -1593,7 +1594,7 @@
  import { NewTaskRouteScreen } from "./features/threads/NewTaskRouteScreen";
  import { SettingsNavigationRouteScreen } from "./features/settings/SettingsNavigationRouteScreen";
  import { SettingsThreadRowsRouteScreen } from "./features/settings/SettingsThreadRowsRouteScreen";
-@@ -679,6 +680,10 @@
+@@ -840,6 +841,10 @@
        linking: { path: "threads/:environmentId?/:threadId?", alias: ["new/draft"] },
        options: pageRoute({ duoMinimize: "onScrollUp" }),
      }),
@@ -1604,16 +1605,6 @@
      NewTaskProject: createNativeStackScreen({
        screen: NewTaskRouteScreen,
        linking: { path: "new", alias: ["new/project"] },
---- a/apps/mobile/src/components/MediaActionsMenu.tsx
-+++ b/apps/mobile/src/components/MediaActionsMenu.tsx
-@@ -38,6 +38,7 @@
-           accessibilityRole="button"
-           accessibilityLabel={gt`Media actions`}
-           className="min-h-11 min-w-11 items-center justify-center rounded-md bg-black/60"
-+          style={nativeAndroidMenu ? { width: 48, height: 48 } : undefined}
-         >
-           <SymbolView name="ellipsis" size={20} tintColor="#ffffff" type="monochrome" />
-         </View>
 --- a/apps/mobile/src/components/MediaPreviewHeader.tsx
 +++ b/apps/mobile/src/components/MediaPreviewHeader.tsx
 @@ -1,3 +1,4 @@
@@ -1656,8 +1647,8 @@
          </Pressable>
 --- a/apps/mobile/src/components/ui/AppSymbol.android.tsx
 +++ b/apps/mobile/src/components/ui/AppSymbol.android.tsx
-@@ -19,6 +19,11 @@
- import IconArrowUpCircle from "@tabler/icons-react-native/IconArrowUpCircle";
+@@ -26,6 +26,11 @@
+ import IconArrowUpLeft from "@tabler/icons-react-native/IconArrowUpLeft";
  import IconArrowUpRight from "@tabler/icons-react-native/IconArrowUpRight";
  import IconArrowUpRightCircle from "@tabler/icons-react-native/IconArrowUpRightCircle";
 +import IconArrowsMove from "@tabler/icons-react-native/IconArrowsMove";
@@ -1668,7 +1659,7 @@
  import IconArrowsLeftRight from "@tabler/icons-react-native/IconArrowsLeftRight";
  import IconArrowsDiagonal2 from "@tabler/icons-react-native/IconArrowsDiagonal2";
  import IconArrowsMinimize from "@tabler/icons-react-native/IconArrowsMinimize";
-@@ -148,6 +153,11 @@
+@@ -167,6 +172,11 @@
 
  const ANDROID_ICON_BY_SF_SYMBOL = {
    plusminus: IconPlusMinus,
@@ -1682,11 +1673,11 @@
    "git.commit": IconGitCommit,
 --- a/apps/mobile/src/components/ui/FilePreviewModal.android.tsx
 +++ b/apps/mobile/src/components/ui/FilePreviewModal.android.tsx
-@@ -2,8 +2,19 @@
+@@ -2,8 +2,18 @@
 
  import { Button } from "./Button";
  import * as Dialog from "./Dialog";
--import { createContext, useContext, useEffect, useEffectEvent, useRef } from "react";
+-import { createContext, useContext, useEffect, useEffectEvent } from "react";
 -import { Modal, View } from "react-native";
 +import {
 +  createContext,
@@ -1695,7 +1686,6 @@
 +  useContext,
 +  useEffect,
 +  useEffectEvent,
-+  useRef,
 +  useState,
 +} from "react";
 +import { Modal, Pressable, View } from "react-native";
@@ -1704,16 +1694,16 @@
  import ImageViewing from "react-native-image-viewing";
  import { useSafeAreaInsets } from "react-native-safe-area-context";
 
-@@ -129,6 +140,8 @@
+@@ -172,6 +182,8 @@
    );
  }
 
 +const ImageEditor = lazy(() => import("../../features/threads/ImageEditor.android"));
 +
- type ImagePreviewProps = {
+ type ImagePreviewProps = Pick<FilePreviewViewerProps, "onAttachFile"> & {
    readonly source: FilePreviewImages;
    readonly onRequestClose: () => void;
-@@ -146,19 +159,57 @@
+@@ -187,6 +199,8 @@
  function ImagePreviewPageHeader(header: { readonly imageIndex: number }) {
    const props = useContext(ImagePreviewContext)!;
    const source = props.source.images[header.imageIndex];
@@ -1722,7 +1712,8 @@
    const gt = useGT();
    const insets = useSafeAreaInsets();
    const mediaActions = useMediaActions(source?.actionsSource, props.onRequestClose, {
-     getSaveImageSignal: props.getSaveImageSignal,
+@@ -194,13 +208,49 @@
+     onAttachFile: props.onAttachFile,
    });
    return (
 -    <View className="bg-black/70" style={{ paddingTop: insets.top }}>
@@ -1772,7 +1763,7 @@
      </View>
    );
  }
-@@ -205,13 +256,14 @@
+@@ -232,13 +282,14 @@
  }
 
  function AndroidFilePreview(props: FilePreviewViewerProps) {
@@ -1785,12 +1776,12 @@
    const gallery = { ...source, images, selectedIndex: images.indexOf(selected) };
 -  if (selected.actionsSource)
 +  if (selected.actionsSource || target)
-     return <ImagePreview source={gallery} onRequestClose={props.onRequestClose} />;
-   return (
-     <ImageViewing
+     return (
+       <ImagePreview
+         source={gallery}
 --- a/apps/mobile/src/components/ui/FilePreviewModal.types.ts
 +++ b/apps/mobile/src/components/ui/FilePreviewModal.types.ts
-@@ -30,6 +30,7 @@
+@@ -33,6 +33,7 @@
 
  /** `uri` is absent while it resolves; `failed` marks one that never will. */
  export interface FilePreviewImage extends FilePreviewMetadata {
@@ -1800,7 +1791,7 @@
  }
 --- a/apps/mobile/src/components/ui/FilePreviewSession.test.tsx
 +++ b/apps/mobile/src/components/ui/FilePreviewSession.test.tsx
-@@ -42,25 +42,36 @@
+@@ -33,6 +33,7 @@
    shareLocalAttachment: vi.fn(),
  }));
  vi.mock("../../lib/previewPresentation", () => ({ usePreviewPresentation: () => {} }));
@@ -1808,8 +1799,9 @@
  vi.mock("./Dialog", () => ({ alert: harness.alert }));
  vi.mock("./Button", () => ({ Button: () => null }));
  vi.mock("./SheetHeader", () => ({ SheetHeader: () => null }));
- vi.mock("./AppText", () => ({ AppText: () => null }));
- vi.mock("../PdfPreview", () => ({ PdfPreview: () => null }));
+@@ -61,19 +62,29 @@
+   FileMode: { ReadOnly: "r" },
+ }));
  vi.mock("../MediaPreviewHeader", () => ({
 -  MediaPreviewHeader: ({ media }: { media: ReturnType<typeof useMediaActions> }) =>
 -    media.actions
@@ -1850,10 +1842,10 @@
  }));
  vi.mock("@react-navigation/native", () => ({ useNavigation: () => ({ navigate: vi.fn() }) }));
  vi.mock("../../state/session", () => ({
-@@ -78,6 +89,13 @@
+@@ -91,6 +102,13 @@
  vi.mock("expo-haptics", () => ({ notificationAsync: vi.fn() }));
  vi.mock("react-native", () => ({
-   Modal: () => null,
+   Modal: ({ children }: { children: ReactNode }) => children,
 +  Pressable: ({
 +    accessibilityLabel,
 +    onPress,
@@ -1864,7 +1856,7 @@
    Platform: { OS: "android", Version: 35 },
    View: ({ children }: { children: ReactNode }) => children,
  }));
-@@ -111,6 +129,55 @@
+@@ -124,6 +142,55 @@
  import { FilePreviewModal as AndroidFilePreviewModal } from "./FilePreviewModal.android";
  import type { FilePreviewItem, FilePreviewViewerProps } from "./FilePreviewModal.types";
  import { FilePreviewSession } from "./FilePreviewSession";
@@ -1893,7 +1885,7 @@
 +            environmentId,
 +            threadId: ThreadId.make("t"),
 +            workspaceRoot: null,
-+            feed: [],
++            getFeed: () => [],
 +          }}
 +        >
 +          <AndroidFilePreviewModal
@@ -1922,7 +1914,7 @@
    useState(() => harness.mounts++);
 --- a/apps/mobile/src/components/ui/FilePreviewSession.tsx
 +++ b/apps/mobile/src/components/ui/FilePreviewSession.tsx
-@@ -66,7 +66,7 @@
+@@ -68,7 +68,7 @@
    readonly dispose?: () => void;
  }
 
@@ -1931,7 +1923,7 @@
    item: FilePreviewItem,
    signal: AbortSignal,
  ): Promise<ResolvedPreviewUri | null> {
-@@ -174,6 +174,7 @@
+@@ -183,6 +183,7 @@
        const uri = uris[index];
        return {
          ...item,
@@ -1941,13 +1933,14 @@
          ...(uri ? { uri } : uri === null ? { failed: true } : {}),
 --- a/apps/mobile/src/features/home/HomeRouteScreen.tsx
 +++ b/apps/mobile/src/features/home/HomeRouteScreen.tsx
-@@ -1,4 +1,5 @@
+@@ -1,5 +1,6 @@
+ import { useAtomValue } from "@effect/atom-react";
  import { uuidv4 } from "../../lib/uuid";
 +import { useProjectDashboard } from "../../ProjectDashboard";
- import { ThreadUndoNotice } from "./ThreadUndoNotice";
- import { use } from "react";
+ import { use, useEffect } from "react";
  import { NativePrimaryColumnContext } from "../../native/v5-workspace-context";
-@@ -150,8 +151,12 @@
+ import { useNavigation } from "@react-navigation/native";
+@@ -185,8 +186,12 @@
        })),
      [projectScopes, threads],
    );
@@ -1959,31 +1952,71 @@
 +    selectedProject?.projectRefs.length === 1 ? selectedProject.projectRefs[0]! : null,
 +    selectedProject?.title ?? "",
 +  );
+   const selectionResetKey = `${selectedEnvironmentId ?? "all"}:${selectedProjectKey ?? "all"}:${searchQuery.trim()}`;
+   const [lastSelectionResetKey, setLastSelectionResetKey] = useState(selectionResetKey);
+   const resetSelection = lastSelectionResetKey !== selectionResetKey;
+@@ -211,6 +216,7 @@
 
-   if (layout.usesSplitView && !nativePrimaryColumn) {
-     return (
-@@ -166,6 +171,7 @@
    return (
-     <AndroidHomeFabLayout onStartNewTask={startNewTask}>
-       <>
-+        {dashboard.panel}
-         <WorkspaceListHeader
-           accessibilityLabel={gt`T3 Code, Threads`}
-           onOpenEnvironments={() => openSettings(navigation, "SettingsEnvironments")}
-@@ -181,6 +187,7 @@
-               {
-                 environments,
-                 projects: projectFilterOptions,
-+                dashboard: dashboard.item,
-                 selectedEnvironmentId,
-                 selectedProjectKey,
-                 onEnvironmentChange: setSelectedEnvironmentId,
---- a/apps/mobile/src/features/home/home-list-filter-menu.test.ts
+     <>
++      {dashboard.panel}
+       <WorkspaceListHeader
+         accessibilityLabel={gt`T3 Code, Threads`}
+         onOpenEnvironments={() => openSettings(navigation, "SettingsEnvironments")}
+@@ -230,6 +236,7 @@
+               selectedEnvironmentId,
+               selectedProjectKey,
+               onEnvironmentChange: setSelectedEnvironmentId,
++              dashboard: dashboard.item,
+               onProjectChange: setSelectedProjectKey,
+               ...(hasSelectableThreads && !effectiveSelection.active
+                 ? { onSelectThreads: () => setSelection(enterThreadSelection()) }
+--- /dev/null
 +++ b/apps/mobile/src/features/home/home-list-filter-menu.test.ts
-@@ -35,6 +35,25 @@
-   ]);
- });
-
+@@ -0,0 +1,75 @@
++import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
++import { MACHINE_SYMBOLS } from "@t3tools/client-runtime/machine-symbols";
++import { expect, it, vi } from "vite-plus/test";
++
++import { findAppBarMenuItem } from "../../components/ui/menuActionItems";
++import type { WorkspaceEnvironment } from "../../state/workspaceModel";
++import { buildHomeListFilterMenuItems, homeListFilterEnvironments } from "./home-list-filter-menu";
++
++vi.mock("../../components/EnvironmentMachineSymbol", async () => ({
++  ENVIRONMENT_MACHINE_SYMBOLS: (await import("@t3tools/client-runtime/machine-symbols")).MACHINE_SYMBOLS,
++}));
++
++function environment(
++  environmentId: string,
++  environmentLabel: string,
++  isEnabled: boolean,
++): WorkspaceEnvironment {
++  return {
++    environmentId: environmentId as EnvironmentId,
++    environmentLabel,
++    displayUrl: "",
++    isRelayManaged: false,
++    isEnabled,
++    isPinned: false,
++    connectionState: isEnabled ? "connected" : "available",
++    connectionError: null,
++    connectionErrorTraceId: null,
++  };
++}
++
++it("offers only switched-on environments, sorted by label", () => {
++  expect(
++    homeListFilterEnvironments([
++      environment("env-studio", "Studio", true),
++      environment("env-laptop", "Laptop", false),
++      environment("env-desk", "Desk", true),
++    ], new Map()),
++  ).toEqual([
++    { environmentId: "env-desk", label: "Desk", icon: MACHINE_SYMBOLS.server, isPinned: false, connectionState: "connected" },
++    { environmentId: "env-studio", label: "Studio", icon: MACHINE_SYMBOLS.server, isPinned: false, connectionState: "connected" },
++  ]);
++});
++
 +it("opens a scoped dashboard without changing the project filter", () => {
 +  const actions: string[] = [];
 +  const menu = buildHomeListFilterMenuItems({
@@ -2003,20 +2036,30 @@
 +  expect(actions).toEqual(["open", "filter"]);
 +});
 +
- it("filters to an environment whose ID is all instead of resetting on Android", () => {
-   const changes: (EnvironmentId | null)[] = [];
-   const items = buildHomeListFilterMenuItems({
++it("filters to an environment whose ID is all instead of resetting on Android", () => {
++  const changes: (EnvironmentId | null)[] = [];
++  const items = buildHomeListFilterMenuItems({
++    environments: [{ environmentId: "all" as EnvironmentId, label: "Alpha", icon: MACHINE_SYMBOLS.server }],
++    projects: [],
++    selectedEnvironmentId: null,
++    selectedProjectKey: null,
++    onEnvironmentChange: (environmentId) => changes.push(environmentId),
++    onProjectChange: () => {},
++  });
++  findAppBarMenuItem(items, "environment:all")?.onPress();
++  expect(changes).toEqual(["all"]);
++});
 --- a/apps/mobile/src/features/home/home-list-filter-menu.ts
 +++ b/apps/mobile/src/features/home/home-list-filter-menu.ts
-@@ -39,6 +39,7 @@
+@@ -53,6 +53,7 @@
      readonly selectedProjectKey: string | null;
      readonly onEnvironmentChange: (environmentId: EnvironmentId | null) => void;
      readonly onProjectChange: (projectKey: string | null) => void;
 +    readonly dashboard?: AppBarMenuItem;
+     readonly onSelectThreads?: () => void;
    },
-   resolve: MessageResolver = m,
- ): AppBarMenuItem[] {
-@@ -76,6 +77,7 @@
+   resolve: MessageResolver = mSource,
+@@ -100,6 +101,7 @@
            selected: props.selectedProjectKey === null,
            onPress: () => props.onProjectChange(null),
          },
@@ -2032,9 +2075,9 @@
  import { ProjectFavicon } from "../../components/ProjectFavicon";
 +import { ProjectDashboardEntry } from "../../ProjectDashboard";
  import * as Dialog from "../../components/ui/Dialog";
- import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
+ import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
  import { planProjectRemoval } from "@t3tools/client-runtime/state/projects";
-@@ -428,6 +429,10 @@
+@@ -459,6 +460,10 @@
                <Text className="text-sm leading-normal text-foreground-muted" selectable>
                  {member.workspaceRoot}
                </Text>
@@ -2048,8 +2091,8 @@
 --- a/apps/mobile/src/features/sharing/IncomingShareProvider.tsx
 +++ b/apps/mobile/src/features/sharing/IncomingShareProvider.tsx
 @@ -14,8 +14,8 @@
- import { msg } from "gt-react-native";
- import { Atom } from "effect/reactivity";
+ import { type M, getMessages, msg } from "gt-react-native";
+ import * as Atom from "effect/reactivity/Atom";
  import { useSyncExternalStore } from "react";
 -import { Platform } from "react-native";
 -import { CommonActions } from "@react-navigation/native";
@@ -2058,7 +2101,7 @@
 
  import {
    buildIncomingShareDraft,
-@@ -34,16 +34,22 @@
+@@ -34,17 +34,23 @@
  import { isDraftThreadRoute } from "../threads/thread-route-state";
  import { makeIncomingShareImports } from "../threads/incomingShareImport";
  import { liveNewTaskFlowKeys, newTaskFlowKey } from "../threads/new-task-flow-state";
@@ -2066,6 +2109,7 @@
 +import { getQueuedRunEdit } from "../../state/queued-run-edit";
 +import { scopedThreadKey } from "../../lib/scopedEntities";
  import { appAtomRegistry } from "../../state/atom-registry";
+ import { loadResizeImageAttachments } from "../../state/preferences";
  import { serverEnvironment } from "../../state/server";
  import {
 +  composerContextImportsAtom,
@@ -2081,7 +2125,7 @@
    transitionIncomingSharePresentation,
  } from "./incoming-share-presentation";
  import {
-@@ -152,6 +158,8 @@
+@@ -153,6 +159,8 @@
    await Promise.all([...uris].map((uri) => removeOwnedFile(uri)));
  }
 
@@ -2090,7 +2134,7 @@
  // Share the queue across remounts so lifecycle notifications cannot ingest one handoff twice.
  const incomingShareInbox = new IncomingShareInbox({
    loadDrafts: loadIncomingShareDrafts,
-@@ -159,6 +167,8 @@
+@@ -160,6 +168,8 @@
    removeDraft: removeIncomingShareDraft,
    getPayloads: getIncomingSharePayloads,
    clearPayloads: clearSharedPayloads,
@@ -2099,7 +2143,7 @@
    buildDraft: async ({ payloads, id, createdAt }) => {
      const cleanupUris = new Set<string>();
      const persistedUris = new Set<string>();
-@@ -304,13 +314,20 @@
+@@ -308,13 +318,20 @@
  });
 
  /**
@@ -2122,7 +2166,7 @@
    const route = state.routes[state.index];
    if (route && isDraftThreadRoute(route)) handPendingShareToOpenDraft(route);
    const transition = transitionIncomingSharePresentation(presentation, {
-@@ -330,9 +347,24 @@
+@@ -336,9 +353,24 @@
  /** App-lifetime: loads the inbox and re-ingests native handoffs on every resume. */
  export function startIncomingShareInbox(): () => void {
    void refreshIncomingShares();
@@ -2150,12 +2194,13 @@
  }
 
  async function consumeShare(shareId: string) {
-@@ -340,6 +372,25 @@
+@@ -346,6 +378,26 @@
  }
 
  async function reserveShare(shareId: string, destination: IncomingShareDestination) {
 +  if (destination.threadId) {
 +    await waitForComposerDraftsLoaded();
++    const m = await getMessages();
 +    const thread = appAtomRegistry
 +      .get(environmentThreadShells.navigationThreadShellsAtom)
 +      .find(
@@ -2176,7 +2221,7 @@
    publish(await incomingShareInbox.reserve(shareId, destination));
  }
 
-@@ -350,7 +401,7 @@
+@@ -356,7 +408,7 @@
    publish(await incomingShareInbox.releaseReservation(shareId, expectedDestination));
  }
 
@@ -2185,7 +2230,7 @@
  export const incomingShareImports = makeIncomingShareImports({
    registry: appAtomRegistry,
    getShare: (shareId) => snapshot.drafts.find((draft) => draft.id === shareId) ?? null,
-@@ -412,7 +463,10 @@
+@@ -424,7 +476,10 @@
 
  /** Abandons the share imports of draft routes that left the stack. */
  export function pruneIncomingShareImports(state: Parameters<typeof liveNewTaskFlowKeys>[0]) {
@@ -2200,7 +2245,7 @@
 --- /dev/null
 +++ b/apps/mobile/src/features/sharing/IncomingShareScreen.tsx
 @@ -0,0 +1,272 @@
-+import { EnvironmentId, ThreadId } from "@t3tools/contracts";
++import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 +import { useAtomValue } from "@effect/atom-react";
 +import { LegendList } from "@legendapp/list/react-native";
 +import {
@@ -2232,7 +2277,7 @@
 +  waitForComposerDraftsLoaded,
 +} from "../../state/use-composer-drafts";
 +import { useWorkspaceState } from "../../state/workspace";
-+import { isWorkspaceCatalogPending } from "../../state/workspaceModel";
++import { isWorkspaceCatalogPending } from "@t3tools/client-runtime/state/workspace";
 +import { useSelectWorkspaceDetail } from "../layout/workspace/useSelectWorkspaceDetail";
 +import { idleShareImportPhaseAtom, type ShareImportTarget } from "../threads/incomingShareImport";
 +import { useNewTaskFlow } from "../threads/new-task-flow-provider";
@@ -2572,8 +2617,8 @@
    it("coalesces a replay of an already-persisted native handoff", async () => {
      const buildDraft = vi.fn(async ({ id, createdAt }) => ({
        draft: draft(id, createdAt),
-@@ -70,6 +104,37 @@
-     expect(cleanupReplayedPayloads).toHaveBeenCalledWith([PAYLOAD]);
+@@ -128,6 +162,37 @@
+     expect(loadDrafts).toHaveBeenCalledTimes(3);
    });
 
 +  it("does not clear a newer Android intent that arrived while files were being copied", async () => {
@@ -2610,7 +2655,7 @@
    it("serializes concurrent refreshes so one native payload creates one inbox item", async () => {
      const building = deferred();
      const buildDraft = vi.fn(async ({ id, createdAt }) => {
-@@ -122,6 +187,17 @@
+@@ -162,6 +227,16 @@
      expect([...persisted.values()]).toEqual([draft("share-first", "2026-07-16T07:59:00.000Z")]);
    });
 
@@ -2624,14 +2669,14 @@
 +    await expect(inbox.consume("share-stable")).rejects.toThrow("read error");
 +    expect(persisted.has("share-stable")).toBe(true);
 +  });
-+
-   it("does not acknowledge a supported payload when its durable write fails", async () => {
-     const clearPayloads = vi.fn();
-     const cleanup = vi.fn(async () => undefined);
-@@ -174,6 +250,28 @@
-     expect(persisted.get("share-stable")?.destination?.projectId).toBe("project-1");
+   it("durably reserves a share for one project before draft import", async () => {
+     const { inbox, persisted } = createHarness();
+     persisted.set("share-stable", draft("share-stable"));
+@@ -175,4 +250,26 @@
+       { ...draft("share-stable"), destination },
+     ]);
    });
-
++
 +  it("keeps thread and new-task reservations separate even within one project", async () => {
 +    const { inbox, persisted } = createHarness();
 +    persisted.set("share-stable", draft("share-stable"));
@@ -2653,21 +2698,18 @@
 +      "already reserved",
 +    );
 +  });
-+
-   it("conditionally releases a reservation when its project is unavailable", async () => {
-     const { inbox, persisted } = createHarness();
-     const destination = { environmentId: "environment-1", projectId: "project-1" };
+ });
 --- a/apps/mobile/src/features/sharing/incoming-share-inbox.ts
 +++ b/apps/mobile/src/features/sharing/incoming-share-inbox.ts
-@@ -3,6 +3,7 @@
-
- import { m } from "../../i18n/messages";
+@@ -1,6 +1,7 @@
+ import type { SharePayload } from "expo-sharing";
+ import { getMessages, msg } from "gt-react-native";
 
 +import type { DraftComposerImageAttachment } from "../../lib/composerImages";
  import { SerializedAsyncQueue } from "../../lib/serialized-async-queue";
  import {
    hasIncomingShareContent,
-@@ -28,6 +29,7 @@
+@@ -26,6 +27,7 @@
    readonly cleanupReplayedPayloads?: (payloads: ReadonlyArray<SharePayload>) => Promise<void>;
    readonly idForPayloads: (payloads: ReadonlyArray<SharePayload>) => Promise<string>;
    readonly now: () => string;
@@ -2675,7 +2717,7 @@
    readonly onClearError?: (error: unknown) => void;
    readonly onCleanupError?: (error: unknown) => void;
  }
-@@ -47,6 +49,15 @@
+@@ -45,6 +47,15 @@
      });
  }
 
@@ -2691,8 +2733,8 @@
  /** Serialization prevents stale loads or refreshes from restoring consumed items. */
  export class IncomingShareInbox {
    private readonly operations = new SerializedAsyncQueue();
-@@ -57,9 +68,22 @@
-     return this.operations.run(operation);
+@@ -68,9 +79,22 @@
+     });
    }
 
 -  private clearNativePayloads(): void {
@@ -2715,7 +2757,7 @@
      } catch (error) {
        this.dependencies.onClearError?.(error);
      }
-@@ -92,7 +116,7 @@
+@@ -103,7 +127,7 @@
          if (this.dependencies.cleanupReplayedPayloads) {
            await this.cleanup(() => this.dependencies.cleanupReplayedPayloads!(payloads));
          }
@@ -2724,16 +2766,16 @@
          return persisted;
        }
 
-@@ -104,7 +128,7 @@
+@@ -115,7 +139,7 @@
        const { draft } = built;
        if (!hasIncomingShareContent(draft)) {
          await this.cleanup(built.cleanup);
 -        this.clearNativePayloads();
 +        this.clearNativePayloads(payloads, shareId);
          throw new Error(
-           draft.warnings[0] ?? m(msg("The shared content is not supported by the composer.")),
-         );
-@@ -120,7 +144,7 @@
+           draft.warnings[0] ??
+             (await getMessages())(msg("The shared content is not supported by the composer.")),
+@@ -132,7 +156,7 @@
          throw error;
        }
        await this.cleanup(built.cleanup);
@@ -2742,7 +2784,7 @@
        return sortAndDedupeIncomingShares([draft, ...persisted]);
      });
    }
-@@ -128,8 +152,40 @@
+@@ -140,8 +164,40 @@
    consume(shareId: string): Promise<ReadonlyArray<IncomingShareDraft>> {
      return this.runExclusive(async () => {
        // Identical content can be shared intentionally; only stable payload-derived ids identify retries.
@@ -2772,7 +2814,7 @@
 +        original.fileUri !== source.fileUri ||
 +        original.dataUrl !== source.dataUrl
 +      ) {
-+        throw new Error(m(msg("The shared image is no longer available.")));
++        throw new Error((await getMessages())(msg("The shared image is no longer available.")));
 +      }
 +      const updated = {
 +        ...draft,
@@ -2784,7 +2826,7 @@
      });
    }
 
-@@ -144,10 +200,7 @@
+@@ -157,10 +213,7 @@
          throw new Error(m(msg("The shared content is no longer available.")));
        }
        if (target.destination) {
@@ -2796,7 +2838,7 @@
            throw new Error(
              m(msg("The shared content is already reserved for another project draft.")),
            );
-@@ -176,10 +229,7 @@
+@@ -189,10 +242,7 @@
        if (!target.destination) {
          return sortAndDedupeIncomingShares(persisted);
        }
@@ -2806,11 +2848,11 @@
 -      ) {
 +      if (!sameDestination(target.destination, expectedDestination)) {
          throw new Error(
-           m(msg("The shared content reservation changed before it could be released.")),
-         );
+           (await getMessages())(
+             msg("The shared content reservation changed before it could be released."),
 --- a/apps/mobile/src/features/sharing/incoming-share-model.ts
 +++ b/apps/mobile/src/features/sharing/incoming-share-model.ts
-@@ -33,11 +33,15 @@
+@@ -31,11 +31,15 @@
  export interface IncomingShareDestination {
    readonly environmentId: string;
    readonly projectId: string;
@@ -2904,19 +2946,42 @@
    readonly dismissedShareId: string | null;
 --- a/apps/mobile/src/features/sharing/incoming-share-storage.test.ts
 +++ b/apps/mobile/src/features/sharing/incoming-share-storage.test.ts
-@@ -174,7 +174,7 @@
-     await writeIncomingShareDraft(VALID_DRAFT);
-     const reserved = {
-       ...VALID_DRAFT,
--      destination: { environmentId: "env-1", projectId: "project-1" },
-+      destination: { environmentId: "env-1", projectId: "project-1", threadId: "thread-2" },
-     };
-     fileSystemMocks.failNextWrite();
+@@ -123,6 +123,7 @@
+ }));
 
+ import {
++  IncomingShareStorageError,
+   loadIncomingShareDrafts,
+   removeIncomingShareDraft,
+   writeIncomingShareDraft,
+@@ -143,6 +144,23 @@
+ });
+
+ describe("incoming share storage", () => {
++  it("preserves a saved share when its reservation write fails and allows retrying", async () => {
++    await writeIncomingShareDraft(VALID_DRAFT);
++    const reserved = {
++      ...VALID_DRAFT,
++      destination: { environmentId: "env-1", projectId: "project-1", threadId: "thread-2" },
++    };
++    fileSystemMocks.failNextWrite();
++
++    await expect(writeIncomingShareDraft(reserved)).rejects.toBeInstanceOf(
++      IncomingShareStorageError,
++    );
++    await expect(loadIncomingShareDrafts({ strict: true })).resolves.toEqual([VALID_DRAFT]);
++
++    await writeIncomingShareDraft(reserved);
++    await expect(loadIncomingShareDrafts({ strict: true })).resolves.toEqual([reserved]);
++  });
++
+   it("loads one complete share after interruption at each replacement operation", async () => {
+     await writeIncomingShareDraft(VALID_DRAFT);
+     const updated = { ...VALID_DRAFT, text: "Updated" };
 --- /dev/null
 +++ b/apps/mobile/src/features/sharing/incoming-share-targets.test.ts
 @@ -0,0 +1,49 @@
-+import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
++import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 +import { expect, it } from "vite-plus/test";
 +import { incomingShareRows, threadShareTarget } from "./incoming-share-targets";
 +
@@ -3026,31 +3091,32 @@
 +    draftKey: scopedThreadKey(environmentId, threadId),
 +  };
 +}
---- a/apps/mobile/src/features/threads/HtmlRenderWebView.test.tsx
+--- /dev/null
 +++ b/apps/mobile/src/features/threads/HtmlRenderWebView.test.tsx
-@@ -1,4 +1,5 @@
- import type { ReactNode } from "react";
-+import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
- import { act } from "react";
- import { createRoot } from "react-dom/client";
- import { expect, it, vi } from "vite-plus/test";
-@@ -9,14 +10,26 @@
-   message: null as ((event: { nativeEvent: { data: string } }) => void) | null,
-   injectedJavaScript: "",
-   preview: null as unknown,
+@@ -0,0 +1,209 @@
++import type { ReactNode } from "react";
++import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
++import { act } from "react";
++import { createRoot } from "react-dom/client";
++import { expect, it, vi } from "vite-plus/test";
++
++const harness = vi.hoisted(() => ({
++  openedLinks: [] as string[],
++  openWindow: null as ((event: { nativeEvent: { targetUrl: string } }) => void) | null,
++  message: null as ((event: { nativeEvent: { data: string } }) => void) | null,
++  injectedJavaScript: "",
++  preview: null as unknown,
 +  pin: vi.fn<() => Promise<boolean>>(),
 +  allowed: true,
 +  notify: vi.fn(),
- }));
-
- type Children = { children?: ReactNode };
-
- vi.mock("react-native", () => ({
--  Platform: { OS: "ios" },
++}));
++
++type Children = { children?: ReactNode };
++
++vi.mock("react-native", () => ({
 +  Platform: { OS: "android" },
 +  ToastAndroid: { show: harness.notify, SHORT: 0 },
-   View: ({ children }: Children) => <div>{children}</div>,
--  Pressable: ({ children }: Children) => <div>{children}</div>,
++  View: ({ children }: Children) => <div>{children}</div>,
 +  Pressable: ({
 +    children,
 +    accessibilityLabel,
@@ -3060,23 +3126,53 @@
 +      {children}
 +    </button>
 +  ),
- }));
- vi.mock("react-native-webview", () => ({
-   WebView: (props: {
-@@ -48,7 +61,7 @@
-   useAppearancePreferences: () => ({}),
- }));
- vi.mock("../../state/assets", () => ({
--  useAssetUrlState: () => ({ _tag: "Initial" }),
++}));
++vi.mock("react-native-webview", () => ({
++  WebView: (props: {
++    onOpenWindow: typeof harness.openWindow;
++    onMessage: typeof harness.message;
++    injectedJavaScript: string;
++  }) => {
++    harness.openWindow = props.onOpenWindow;
++    harness.message = props.onMessage;
++    harness.injectedJavaScript = props.injectedJavaScript;
++    return null;
++  },
++}));
++vi.mock("../../components/ui/useBarInset", () => ({ useBarOverlap: () => 0, useUnadjustedBottomInset: () => 0 }));
++vi.mock("../../components/ui/Dialog", () => ({ alert: vi.fn() }));
++vi.mock("../../lib/useCutWebViewLoad", () => ({ useCutWebViewLoad: () => ({}) }));
++vi.mock("../../i18n/formattingLocale", () => ({ useFormattingLocale: () => "en" }));
++vi.mock("../../components/ui/FilePreviewModal", () => ({
++  FilePreviewModal: (props: { source: unknown }) => {
++    harness.preview = props.source;
++    return null;
++  },
++}));
++vi.mock("../../components/ui/AppActivityIndicator", () => ({ AppActivityIndicator: () => null }));
++vi.mock("../../components/ui/AppSymbol", () => ({ SymbolView: () => null }));
++vi.mock("../../components/ui/AppText", () => ({
++  AppText: ({ children }: Children) => <span>{children}</span>,
++}));
++vi.mock("../../lib/htmlRenderTheme", () => ({
++  mobileHtmlRenderTheme: () => ({ variables: {} }),
++}));
++vi.mock("../settings/appearance/AppearancePreferencesProvider", () => ({
++  useAppearancePreferences: () => ({}),
++}));
++vi.mock("../../state/assets", () => ({
 +  useAssetUrlState: () => ({ _tag: "Success", url: "https://assets.test/render.html" }),
-   useRefreshAssetUrl: () => async () => null,
- }));
- vi.mock("../../native/useOpenPullRequest", () => ({
-@@ -59,7 +72,88 @@
- }));
- vi.mock("@react-navigation/native", () => ({ useNavigation: () => ({}) }));
-
--import { HtmlRenderWebView } from "./HtmlRenderWebView";
++  refreshAssetUrl: async () => null,
++  useNewSession: () => {},
++}));
++vi.mock("../../native/useOpenPullRequest", () => ({
++  useOpenPullRequest: () => async (url: string) => {
++    harness.openedLinks.push(url);
++    return true;
++  },
++}));
++vi.mock("@react-navigation/native", () => ({ useNavigation: () => ({}) }));
++
 +vi.mock("../../useDashboard", () => ({
 +  usePinDashboard: () => (harness.allowed ? harness.pin : null),
 +}));
@@ -3094,6 +3190,7 @@
 +      root.render(
 +        <DashboardPin
 +          thread={thread}
++          key={String(harness.allowed)}
 +          title={"x".repeat(140)}
 +          source={{ _tag: "note", text }}
 +          iconColor="black"
@@ -3124,6 +3221,7 @@
 +  const threadId = "thread" as ThreadId;
 +  const render = { title: "Builds", attachmentId: "attachment", height: 350 };
 +  const source = { _tag: "html" as const, threadId, attachmentId: "attachment", height: 350 };
++  harness.allowed = true;
 +  const action = (
 +    <DashboardPin
 +      thread={{ environmentId, threadId }}
@@ -3140,6 +3238,7 @@
 +      threadId={threadId}
 +      frameWidth={220}
 +      render={render}
++      citeItemId={undefined}
 +      pinAction={action}
 +      embedded={embedded}
 +      iconColor="black"
@@ -3159,21 +3258,63 @@
 +  expect(node.querySelector("button")).toBeNull();
 +  await act(async () => root.unmount());
 +});
-
- it("opens a render's issue link the way the thread's own links open", async () => {
-   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
++
++it("opens a render's issue link the way the thread's own links open", async () => {
++  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
++  const root = createRoot(document.createElement("div"));
++  await act(async () =>
++    root.render(<HtmlRenderWebView uri="https://assets.test/render.html" title="Links" nested />),
++  );
++
++  const issueUrl = "https://github.com/pingdotgg/t3code/issues/41939";
++  await act(async () => harness.openWindow?.({ nativeEvent: { targetUrl: issueUrl } }));
++
++  expect(harness.openedLinks).toEqual([issueUrl]);
++  await act(async () => root.unmount());
++});
++
++it("opens a tapped render image in the image viewer with the page's other images", async () => {
++  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
++  const root = createRoot(document.createElement("div"));
++  await act(async () =>
++    root.render(
++      <HtmlRenderWebView uri="https://assets.test/render.html" title="Gallery" nested={false} />,
++    ),
++  );
++
++  expect(harness.injectedJavaScript).toContain("t3/notifications/open-image");
++  const images = [
++    { src: "data:image/png;base64,AAAA", name: "settings.png" },
++    { src: "https://assets.test/profile.png", name: "profile.png" },
++  ];
++  await act(async () =>
++    harness.message?.({
++      nativeEvent: {
++        data: JSON.stringify({
++          jsonrpc: "2.0",
++          method: "t3/notifications/open-image",
++          params: { src: images[1]!.src, name: images[1]!.name, images, index: 1 },
++        }),
++      },
++    }),
++  );
++
++  const gallery = images.map((image) => ({ kind: "image", uri: image.src, name: image.name }));
++  expect(harness.preview).toEqual({ ...gallery[1], gallery });
++  await act(async () => root.unmount());
++});
 --- a/apps/mobile/src/features/threads/HtmlRenderWebView.tsx
 +++ b/apps/mobile/src/features/threads/HtmlRenderWebView.tsx
-@@ -12,7 +12,7 @@
+@@ -19,7 +19,7 @@
    type HtmlRenderTheme,
  } from "@t3tools/shared/htmlRender";
  import { T, useGT } from "gt-react-native";
 -import { useEffect, useRef, useState } from "react";
 +import { useEffect, useRef, useState, type ReactNode } from "react";
- import { Platform, Pressable, View, type ColorValue } from "react-native";
- import { WebView, type WebViewMessageEvent } from "react-native-webview";
-
-@@ -206,6 +206,8 @@
+ import {
+   Dimensions,
+   Platform,
+@@ -293,6 +293,8 @@
    readonly threadId: ThreadId;
    readonly render: HtmlRenderReference;
    readonly frameWidth: number;
@@ -3182,7 +3323,7 @@
    readonly iconColor: ColorValue;
  }) {
    const gt = useGT();
-@@ -242,36 +244,42 @@
+@@ -335,37 +337,43 @@
    };
 
    return (
@@ -3203,6 +3344,7 @@
 -                mimeType: "text/html",
 -                sizeBytes: "0",
 -                htmlRender: "1",
+-                ...(props.citeItemId ? { citeItemId: props.citeItemId } : {}),
 -              })
 -            }
 -          >
@@ -3238,6 +3380,7 @@
 +                  mimeType: "text/html",
 +                  sizeBytes: "0",
 +                  htmlRender: "1",
++                  ...(props.citeItemId ? { citeItemId: props.citeItemId } : {}),
 +                })
 +              }
 +            >
@@ -3268,7 +3411,7 @@
 +import { WebView, type WebViewMessageEvent } from "react-native-webview";
 +import { Image } from "expo-image";
 +import { IMAGE_ATTACHMENT_MAX_EDGE } from "@t3tools/client-runtime/image-attachment-size";
-+import { PROVIDER_SEND_TURN_MAX_IMAGE_BYTES } from "@t3tools/contracts";
++import { PROVIDER_SEND_TURN_MAX_IMAGE_BYTES } from "@t3tools/contracts/chatAttachment";
 +import { SymbolView, type AppSymbolName } from "../../components/ui/AppSymbol";
 +import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 +import { AppText, AppTextInput } from "../../components/ui/AppText";
@@ -3912,7 +4055,7 @@
 +}
 --- a/apps/mobile/src/features/threads/NewTaskDraftScreen.tsx
 +++ b/apps/mobile/src/features/threads/NewTaskDraftScreen.tsx
-@@ -285,7 +285,17 @@
+@@ -320,7 +320,17 @@
    const promptInputRef = useRef<ComposerEditorHandle>(null);
    const loadedBranchesProjectKeyRef = useRef<string | null>(null);
    const [isReturningToProjectPicker, setIsReturningToProjectPicker] = useState(false);
@@ -3928,10 +4071,10 @@
 +      ? getShare(props.incomingShareId)
 +      : null;
 +  const incomingShare = pendingShare?.destination?.threadId ? null : pendingShare;
-   const requestedInitialProjectAvailable = Boolean(
-     props.initialProjectRef?.environmentId &&
-     props.initialProjectRef.projectId &&
-@@ -309,11 +319,6 @@
+   const hasProject =
+     hasExplicitProject ||
+     Boolean(
+@@ -343,11 +353,6 @@
      incomingShare?.attachments.some((attachment) => attachment.type === "file") &&
      selectedEnvironmentServerConfig === null,
    );
@@ -3943,7 +4086,7 @@
    const hasImportedIncomingShare = Boolean(
      props.incomingShareId &&
      (routeImportedShare ||
-@@ -353,6 +358,9 @@
+@@ -396,6 +401,9 @@
        destination: {
          environmentId: String(selectedProject.environmentId),
          projectId: String(selectedProject.id),
@@ -3953,20 +4096,40 @@
        },
        shareId: share.id,
      };
---- a/apps/mobile/src/features/threads/NewTaskRouteScreen.test.tsx
+--- /dev/null
 +++ b/apps/mobile/src/features/threads/NewTaskRouteScreen.test.tsx
-@@ -5,6 +5,7 @@
- import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
- import { EnvironmentId, ProjectId } from "@t3tools/contracts";
- import { expect, it, vi } from "vite-plus/test";
+@@ -0,0 +1,383 @@
++import type { ReactNode } from "react";
++import { act } from "react";
++import * as React from "react";
++import { createRoot } from "react-dom/client";
++import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
++import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
++import { expect, it, vi } from "vite-plus/test";
 +import type { IncomingShareDestination } from "../sharing/incoming-share-model";
- import { retargetSavedNewTaskDraft } from "../../state/use-composer-drafts";
-
- const environmentId = EnvironmentId.make("env-1");
-@@ -28,11 +29,19 @@
- const scratch = project("scratch", "/scratch");
-
- const harness = vi.hoisted(() => ({
++import { retargetSavedNewTaskDraft } from "../../state/use-composer-drafts";
++
++const environmentId = EnvironmentId.make("env-1");
++
++function project(id: string, workspaceRoot: string): EnvironmentProject {
++  return {
++    environmentId,
++    id: ProjectId.make(id),
++    title: id,
++    workspaceRoot,
++    repositoryIdentity: null,
++    defaultModelSelection: null,
++    defaultThreadEnvMode: "worktree",
++    scripts: [],
++    createdAt: "2026-10-26T00:00:00Z",
++    updatedAt: "2026-10-26T00:00:00Z",
++  };
++}
++
++const regular = project("app", "/repo/app");
++const scratch = project("scratch", "/scratch");
++
++const harness = vi.hoisted(() => ({
 +  phase: "idle",
 +  destination: undefined as IncomingShareDestination | undefined,
 +  selected: vi.fn(),
@@ -3974,44 +4137,67 @@
 +  alert: vi.fn(),
 +  receipt: false,
 +  blocked: false,
-   setProject: vi.fn(),
-   openScratch: vi.fn(),
-   selectDetail: vi.fn(),
-   navigation: {
-     goBack: vi.fn(),
++  setProject: vi.fn(() => true),
++  openScratch: vi.fn(),
++  selectDetail: vi.fn(),
++  navigation: {
++    goBack: vi.fn(),
 +    isFocused: () => true,
-     getState: () => ({
-       routeNames: ["Thread", "NewTaskProject"],
-       index: 1,
-@@ -66,18 +75,58 @@
-   StackActions: { push: (name: string) => ({ type: "PUSH", name }) },
-   useFocusEffect: (effect: () => () => void) => React.useEffect(effect, [effect]),
-   useIsFocused: () => true,
++    getState: () => ({
++      routeNames: ["Thread", "NewTaskProject"],
++      index: 1,
++      routes: [{ name: "Thread", params: { draft: {} } }, { name: "NewTaskProject" }],
++    }),
++    getParent: () => undefined,
++    canGoBack: () => true,
++    dispatch: vi.fn(),
++    navigate: vi.fn(),
++  },
++}));
++
++vi.mock("react-native", () => ({
++  Platform: { OS: "ios" },
++  View: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
++  Pressable: (props: {
++    accessibilityLabel: string;
++    disabled?: boolean;
++    onPress: () => void;
++    children?: ReactNode;
++  }) => (
++    <button aria-label={props.accessibilityLabel} disabled={props.disabled} onClick={props.onPress}>
++      {props.children}
++    </button>
++  ),
++}));
++vi.mock("react-native-safe-area-context", () => ({
++  useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }),
++}));
++vi.mock("@react-navigation/native", () => ({
++  StackActions: { push: (name: string) => ({ type: "PUSH", name }) },
++  useFocusEffect: (effect: () => () => void) => React.useEffect(effect, [effect]),
++  useIsFocused: () => true,
 +  useRoute: () => ({ key: "picker" }),
 +  usePreventRemove: () => {},
 +  usePreventRemoveContext: () => ({
 +    preventedRoutes: { picker: { preventRemove: harness.blocked } },
 +  }),
-   useNavigation: () => harness.navigation,
- }));
- vi.mock("../../components/ui/NavigationRow", () => ({
--  NavigationRow: (props: { title: string; disabled?: boolean; onPress?: () => void }) => (
++  useNavigation: () => harness.navigation,
++}));
++vi.mock("../../components/ui/NavigationRow", () => ({
 +  NavigationRow: (props: {
 +    title: string;
 +    subtitle?: string;
 +    disabled?: boolean;
 +    onPress?: () => void;
 +  }) => (
-     <button aria-label={props.title} disabled={props.disabled === true} onClick={props.onPress}>
-       {props.title}
++    <button aria-label={props.title} disabled={props.disabled === true} onClick={props.onPress}>
++      {props.title}
 +      {props.subtitle}
-     </button>
-   ),
- }));
--vi.mock("../../components/ui/Dialog", () => ({ alert: vi.fn() }));
++    </button>
++  ),
++}));
 +vi.mock("../../components/ui/Dialog", () => ({ alert: harness.alert }));
- vi.mock("../../components/ui/AppActivityIndicator", () => ({ AppActivityIndicator: () => null }));
--vi.mock("../../components/ui/AppBar", () => ({ AppBar: () => null }));
++vi.mock("../../components/ui/AppActivityIndicator", () => ({ AppActivityIndicator: () => null }));
 +vi.mock("../../components/ui/AppBar", () => ({
 +  AppBar: (props: { onClose: () => void; search?: { onChangeText: (query: string) => void } }) => (
 +    <>
@@ -4042,13 +4228,21 @@
 +    </>
 +  ),
 +}));
- vi.mock("../../components/ui/AppSymbol", () => ({ SymbolView: () => null }));
- vi.mock("../../components/ui/Button", () => ({ Button: () => null }));
- vi.mock("../../components/ui/ScreenContent", () => ({
-@@ -93,21 +142,49 @@
- vi.mock("../connection/environmentStatusText", () => ({ runtimeConnectionErrorText: () => null }));
- vi.mock("../../state/entities", () => ({
-   useProjects: () => [regular, scratch],
++vi.mock("../../components/ui/AppSymbol", () => ({ SymbolView: () => null }));
++vi.mock("../../components/ui/Button", () => ({ Button: () => null }));
++vi.mock("../../components/ui/ScreenContent", () => ({
++  ScreenContent: ({ children }: { children?: ReactNode }) => <>{children}</>,
++}));
++vi.mock("../../components/ui/ScreenScrollView", () => ({
++  ScreenScrollView: ({ children }: { children?: ReactNode }) => <>{children}</>,
++}));
++vi.mock("../../components/ui/AppText", () => ({
++  AppText: ({ children }: { children?: ReactNode }) => <span>{children}</span>,
++}));
++vi.mock("../../components/ProjectFavicon", () => ({ ProjectFavicon: () => null }));
++vi.mock("../connection/environmentStatusText", () => ({ runtimeConnectionErrorText: () => null }));
++vi.mock("../../state/entities", () => ({
++  useProjects: () => [regular, scratch],
 +  useNavigationThreadShells: () =>
 +    ["a", "b"].map((environmentId) => ({
 +      environmentId,
@@ -4057,23 +4251,23 @@
 +      updatedAt: "now",
 +      id: "chat",
 +    })),
-   useServerConfigs: () => new Map([[environmentId, { scratchWorkspaceRoot: "/scratch" }]]),
- }));
- vi.mock("../../state/projects", () => ({ projectEnvironment: { openScratch: {} } }));
- vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => harness.openScratch }));
--vi.mock("../../state/use-composer-drafts", () => ({ retargetSavedNewTaskDraft: vi.fn() }));
++  useServerConfigs: () => new Map([[environmentId, { scratchWorkspaceRoot: "/scratch" }]]),
++}));
++vi.mock("../../state/new-thread-project", () => ({ readNewThreadProject: (p: EnvironmentProject) => p }));
++vi.mock("../../lib/uuid", () => ({ uuidv4: () => "request-1" }));
++vi.mock("../../state/projects", () => ({ projectEnvironment: { openScratch: {} } }));
++vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => harness.openScratch }));
 +vi.mock("../../state/use-composer-drafts", () => ({
 +  retargetSavedNewTaskDraft: vi.fn(),
 +  waitForComposerDraftsLoaded: async () => {},
 +  getComposerDraftSnapshot: () => (harness.receipt ? { importedShareIds: ["share"] } : {}),
 +}));
- vi.mock("../../state/use-remote-environment-registry", () => ({
-   useRemoteConnectionStatus: () => ({
-     connectedEnvironments: [{ environmentId, connectionState: "connected" }],
-   }),
- }));
- vi.mock("../../state/workspace", () => ({
--  useWorkspaceState: () => ({ state: { hasReadyEnvironment: true } }),
++vi.mock("../../state/use-remote-environment-registry", () => ({
++  useRemoteConnectionStatus: () => ({
++    connectedEnvironments: [{ environmentId, connectionState: "connected" }],
++  }),
++}));
++vi.mock("../../state/workspace", () => ({
 +  useWorkspaceState: () => ({
 +    environments: [
 +      { environmentId: "a", environmentLabel: "Home" },
@@ -4081,9 +4275,8 @@
 +    ],
 +    state: { hasReadyEnvironment: true },
 +  }),
- }));
- vi.mock("../sharing/IncomingShareProvider", () => ({
--  useIncomingShare: () => ({ getShare: () => null, releaseShareReservation: vi.fn() }),
++}));
++vi.mock("../sharing/IncomingShareProvider", () => ({
 +  incomingShareImports: {
 +    phaseAtom: () => "transfer",
 +    restartCancelled: harness.selected,
@@ -4095,29 +4288,118 @@
 +        : { text: "private message", destination: harness.destination },
 +    releaseShareReservation: harness.release,
 +  }),
- }));
- vi.mock("../layout/workspace/useSelectWorkspaceDetail", () => ({
-   useSelectWorkspaceDetail: () => harness.selectDetail,
-@@ -125,11 +202,15 @@
-         archived: false,
-       },
-     ],
++}));
++vi.mock("../layout/workspace/useSelectWorkspaceDetail", () => ({
++  useSelectWorkspaceDetail: () => harness.selectDetail,
++}));
++vi.mock("./new-task-flow-provider", () => ({
++  useNewTaskFlow: () => ({
++    projectScopes: [
++      {
++        key: "app",
++        title: "app",
++        representative: regular,
++        projects: [regular],
++        projectRefs: [],
++        pinned: false,
++        archived: false,
++      },
++    ],
 +    activeNewTask: {},
 +    draftKey: "new:current",
 +    prompt: "My note",
-     selectedEnvironmentId: environmentId,
-     setProject: harness.setProject,
-   }),
- }));
-
++    selectedEnvironmentId: environmentId,
++    setProject: harness.setProject,
++  }),
++}));
++
 +import { IncomingShareScreen } from "../sharing/IncomingShareScreen";
- import { NewTaskRouteScreen } from "./NewTaskRouteScreen";
-
- it("keeps the project picked while No project was still opening", async () => {
-@@ -216,3 +297,85 @@
-
-   expect(harness.selectDetail.mock.calls).toEqual(appDraftSelection);
- });
++import { NewTaskRouteScreen } from "./NewTaskRouteScreen";
++
++it("keeps the project picked while No project was still opening", async () => {
++  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
++  const opening = Promise.withResolvers<unknown>();
++  harness.openScratch.mockReturnValue(opening.promise);
++
++  const container = document.createElement("div");
++  const root = createRoot(container);
++  using _root = { [Symbol.dispose]: () => act(() => root.unmount()) };
++  act(() => root.render(<NewTaskRouteScreen route={{ params: undefined } as never} />));
++  const row = (label: string) => container.querySelector<HTMLElement>(`[aria-label="${label}"]`)!;
++
++  act(() => row("No project").click());
++  await act(async () => row("app").click());
++  await act(async () => opening.resolve({ _tag: "Success", value: scratch }));
++
++  expect(harness.setProject.mock.calls).toEqual([[regular]]);
++  expect(harness.navigation.goBack).toHaveBeenCalledTimes(1);
++});
++
++function renderWithSavedDraft() {
++  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
++  const opening = Promise.withResolvers<unknown>();
++  const retargeting = Promise.withResolvers<boolean>();
++  harness.openScratch.mockReturnValue(opening.promise);
++  vi.mocked(retargetSavedNewTaskDraft)
++    .mockReset()
++    .mockImplementation((_draftId, target) =>
++      target.projectId === scratch.id ? retargeting.promise : Promise.resolve(true),
++    );
++  harness.selectDetail.mockClear();
++
++  const container = document.createElement("div");
++  const root = createRoot(container);
++  const route = { params: { draftId: "existing-draft" } } as never;
++  act(() => root.render(<NewTaskRouteScreen key="first" route={route} />));
++  return {
++    opening,
++    retargeting,
++    root,
++    route,
++    row: (label: string) => container.querySelector<HTMLElement>(`[aria-label="${label}"]`)!,
++    [Symbol.dispose]: () => act(() => root.unmount()),
++  };
++}
++
++const appDraftSelection = [
++  [
++    {
++      name: "Thread",
++      params: { draft: { environmentId, projectId: regular.id, draftId: "existing-draft" } },
++    },
++  ],
++];
++
++it("keeps the picked project after backing out and reopening while No project is pending", async () => {
++  using screen = renderWithSavedDraft();
++
++  act(() => screen.row("No project").click());
++  act(() => screen.root.render(null));
++  act(() => screen.root.render(<NewTaskRouteScreen key="second" route={screen.route} />));
++  await act(async () => screen.row("app").click());
++  await act(async () => {
++    screen.opening.resolve({ _tag: "Success", value: scratch });
++    screen.retargeting.resolve(true);
++  });
++
++  expect(harness.selectDetail.mock.calls).toEqual(appDraftSelection);
++});
++
++it("cancels the No project draft retarget when another project is picked", async () => {
++  using screen = renderWithSavedDraft();
++
++  act(() => screen.row("No project").click());
++  await act(async () => screen.opening.resolve({ _tag: "Success", value: scratch }));
++  const scratchSignal = vi
++    .mocked(retargetSavedNewTaskDraft)
++    .mock.calls.find(([, target]) => target.projectId === scratch.id)?.[2];
++  expect(scratchSignal?.aborted).toBe(false);
++  await act(async () => screen.row("app").click());
++  expect(scratchSignal?.aborted).toBe(true);
++  await act(async () => screen.retargeting.resolve(true));
++
++  expect(harness.selectDetail.mock.calls).toEqual(appDraftSelection);
++});
 +
 +async function renderSharePicker(destination?: IncomingShareDestination) {
 +  vi.clearAllMocks();
@@ -4202,7 +4484,7 @@
 +});
 --- a/apps/mobile/src/features/threads/NewTaskRouteScreen.tsx
 +++ b/apps/mobile/src/features/threads/NewTaskRouteScreen.tsx
-@@ -184,7 +184,8 @@
+@@ -186,7 +186,8 @@
    const routeShareId = Array.isArray(route.params?.incomingShareId)
      ? route.params.incomingShareId[0]
      : route.params?.incomingShareId;
@@ -4212,7 +4494,7 @@
    const routeDraftId = Array.isArray(route.params?.draftId)
      ? route.params.draftId[0]
      : route.params?.draftId;
-@@ -362,6 +363,7 @@
+@@ -366,6 +367,7 @@
            environmentId: reservedDestinationProject.environmentId,
            projectId: reservedDestinationProject.id,
            title: reservedDestinationProject.title,
@@ -4220,1139 +4502,9 @@
            incomingShareId: incomingShare.id,
          },
        },
---- a/apps/mobile/src/features/threads/PiContext.tsx
-+++ b/apps/mobile/src/features/threads/PiContext.tsx
-@@ -1,26 +1,18 @@
--import type { PiContextUsage } from "@t3tools/contracts";
--import { useState } from "react";
--import { Pressable, View } from "react-native";
-+import {
-+  contextHistory,
-+  contextNumber,
-+  contextView,
-+  initialContextView,
-+} from "@t3tools/client-runtime/state/context-inspector";
-+import type { MessageId, PiContextUsage } from "@t3tools/contracts";
-+import type { ThreadStructure } from "@t3tools/client-runtime/state/models";
-+import { useGT } from "gt-react-native";
-+import { useMemo, useState } from "react";
-+import { PiContextInspector } from "./PiContextInspector";
-+import { Pressable, useWindowDimensions, View } from "react-native";
- import { AppText as Text } from "../../components/ui/AppText";
- import { SymbolView } from "../../components/ui/AppSymbol";
--
--const PARTS = [
--  ["system", "System prompt", "brain", "accent-adaptive-violet-600-400"],
--  ["tools", "Tools", "hammer", "accent-adaptive-amber-700-400"],
--  ["history", "Messages", "bubble.left.and.bubble.right", "accent-adaptive-sky-600-400"],
--  ["results", "Tool results", "terminal", "accent-adaptive-emerald-600-400"],
--  ["summaries", "Summaries", "doc.text", "accent-adaptive-rose-600-400"],
--  ["other", "Other", "circle.dashed", "accent-icon-muted"],
--  ["free", "Free", "circle", "accent-icon-muted"],
--] as const;
--
--function compact(value: number | null) {
--  if (value === null) return "—";
--  if (value < 1_000) return String(value);
--  if (value < 10_000) return (value / 1_000).toFixed(1).replace(/\.0$/, "") + "k";
--  if (value < 1_000_000) return Math.round(value / 1_000) + "k";
--  return (value / 1_000_000).toFixed(1).replace(/\.0$/, "") + "M";
--}
-+import { useAndroidControlSizing } from "../../components/ui/useAndroidControlSizing";
-
- function meter(percent: number | null) {
-   if (percent === null) return { tint: "accent-icon-muted", bar: "bg-transparent" };
-@@ -30,44 +22,74 @@
-   return { tint: "accent-adaptive-emerald-600-400", bar: "bg-emerald-500" };
- }
-
--export function PiContext({ usage }: { readonly usage: PiContextUsage }) {
-+export function PiContext({
-+  usage,
-+  projection,
-+  onJump,
-+  jumpDisabled,
-+}: {
-+  readonly usage: PiContextUsage;
-+  readonly projection?: ThreadStructure | null;
-+  readonly onJump?: (id: MessageId) => void;
-+  readonly jumpDisabled?: boolean;
-+}) {
-+  const gt = useGT();
-   const [expanded, setExpanded] = useState(false);
--  const { tokens, contextWindow: capacity } = usage;
--  const share = (value: number | null) =>
--    value === null || !capacity ? null : Math.min(100, (value * 100) / capacity);
--  const percent = share(tokens);
--  const free = tokens === null || !capacity ? null : Math.max(0, capacity - tokens);
-+  const [view, setView] = useState(initialContextView);
-+  const { width, fontScale } = useWindowDimensions();
-+  const { scale } = useAndroidControlSizing();
-+  const [rowWidth, setRowWidth] = useState(0);
-+  const textScale = Math.max(1, scale * fontScale);
-+  const narrow = (rowWidth || width - 40) < 310 * textScale;
-+  const history = useMemo(
-+    () => (expanded ? contextHistory(usage, projection) : null),
-+    [expanded, usage, projection],
-+  );
-+  const timeline = history && contextView(history.points, view);
-+  const selected = timeline?.valid ? timeline.point : null;
-+  const historical = selected && selected.type !== "current";
-+  const { tokens, contextWindow: capacity } = selected ?? usage;
-+  const percent = tokens === null || !capacity ? null : Math.min(100, (tokens * 100) / capacity);
-   const tone = meter(percent);
-+  const used = contextNumber(tokens);
-+  const total = contextNumber(capacity);
-+  const ratio = percent === null ? contextNumber(null) : Math.round(percent) + "%";
-+  const title = gt`Context`;
-   return (
--    <View className="gap-2 border-b border-border-subtle py-2">
-+    <View
-+      onLayout={(event) => setRowWidth(event.nativeEvent.layout.width)}
-+      className="gap-2 border-b border-border-subtle py-2"
-+    >
-       <Pressable
-         accessibilityRole="button"
-         accessibilityLabel={
--          "Context, " +
--          compact(tokens) +
-+          title +
-+          ", " +
-+          used +
-           " of " +
--          compact(capacity) +
-+          total +
-           " tokens, " +
--          (percent === null ? "unknown usage" : Math.round(percent) + " percent used")
-+          (percent === null ? "unknown usage" : ratio + " used")
-         }
-         accessibilityState={{ expanded }}
--        onPress={() => setExpanded((value) => !value)}
--        className="min-h-11 justify-center gap-2 py-1 active:opacity-60"
-+        onPress={() => setExpanded(!expanded)}
-+        className="justify-center gap-2 py-1 active:opacity-60"
-+        style={{ minHeight: 48 }}
-       >
-         <View className="flex-row items-center gap-2">
--          <SymbolView name="chart.bar.xaxis" size={18} tintColorClassName={tone.tint} />
--          <View className="min-w-0 flex-1 flex-row flex-wrap items-center gap-x-2 gap-y-1">
--            <Text className="text-sm font-t3-medium text-foreground">Context</Text>
--            <Text className="ms-auto text-xs tabular-nums text-foreground-secondary">
--              {compact(tokens)} / {compact(capacity)}
--            </Text>
--          </View>
--          <Text className="text-sm tabular-nums text-foreground">
--            {percent === null ? "—" : Math.round(percent) + "%"}
-+          <SymbolView
-+            name={historical ? "clock" : "chart.bar.xaxis"}
-+            size={18}
-+            tintColorClassName={tone.tint}
-+          />
-+          {!narrow && <Text className="text-sm font-t3-medium text-foreground">{title}</Text>}
-+          <Text className="min-w-0 flex-1 text-right text-xs tabular-nums text-foreground-secondary">
-+            {used} / {total}
-           </Text>
-+          <Text className="text-sm tabular-nums text-foreground">{ratio}</Text>
-           <SymbolView
-             name={expanded ? "chevron.down" : "chevron.right"}
--            size={13}
-+            size={15}
-             tintColorClassName="accent-icon-muted"
-           />
-         </View>
-@@ -78,54 +100,26 @@
-           />
-         </View>
-       </Pressable>
--      {expanded ? (
--        <View>
--          {PARTS.map(([key, label, icon, tint]) => {
--            const value = key === "free" ? free : usage.parts[key];
--            const partPercent = share(value);
--            return (
--              <View key={key} className="min-h-8 flex-row items-center gap-2">
--                <SymbolView name={icon} size={17} tintColorClassName={tint} />
--                <Text className="min-w-0 flex-1 text-sm text-foreground-secondary">
--                  {label}
--                  {key === "tools" ? " · " + usage.toolCount : ""}
--                </Text>
--                <Text className="text-sm tabular-nums text-foreground">
--                  {key !== "free" && value ? "≈" : ""}
--                  {compact(value)}
--                </Text>
--                <Text className="min-w-12 text-right text-xs tabular-nums text-foreground-muted">
--                  {partPercent === null ? "—" : Math.round(partPercent) + "%"}
--                </Text>
--              </View>
--            );
--          })}
--          <View className="mt-1 flex-row flex-wrap items-center gap-x-4 gap-y-2 border-t border-border-subtle pt-2">
--            <View className="flex-row items-center gap-1">
--              <SymbolView
--                name="square.3.layers.3d"
--                size={15}
--                tintColorClassName="accent-icon-muted"
--              />
--              <Text className="shrink text-xs tabular-nums text-foreground-secondary">
--                {usage.active} active / {compact(usage.history)} entries
--              </Text>
--            </View>
--            <View className="flex-row items-center gap-1">
--              <SymbolView
--                name={usage.autoCompact ? "checkmark.circle.fill" : "circle.dashed"}
--                size={15}
--                tintColorClassName={
--                  usage.autoCompact ? "accent-adaptive-emerald-600-400" : "accent-icon-muted"
-+      {history && timeline && (
-+        <PiContextInspector
-+          usage={usage}
-+          history={history}
-+          timeline={timeline}
-+          narrow={narrow}
-+          textScale={textScale}
-+          state={view}
-+          set={setView}
-+          onJump={
-+            jumpDisabled || !onJump
-+              ? null
-+              : (id) => {
-+                  setView(initialContextView);
-+                  setExpanded(false);
-+                  onJump(id);
-                 }
--              />
--              <Text className="shrink text-xs text-foreground-secondary">
--                Auto-compact {usage.autoCompact ? "on" : "off"}
--              </Text>
--            </View>
--          </View>
--        </View>
--      ) : null}
-+          }
-+        />
-+      )}
-     </View>
-   );
- }
---- /dev/null
-+++ b/apps/mobile/src/features/threads/PiContextInspector.tsx
-@@ -0,0 +1,731 @@
-+import type { MessageId, PiContextUsage } from "@t3tools/contracts";
-+import { useGT, useLocale, useMessages } from "gt-react-native";
-+import { useEffect, useState, type Dispatch, type SetStateAction } from "react";
-+import { Animated, Modal, PanResponder, Pressable, ScrollView, View } from "react-native";
-+import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
-+import Svg, { Line, Polyline } from "react-native-svg";
-+import {
-+  contextGraph,
-+  type contextHistory,
-+  contextKinds,
-+  contextLabels,
-+  contextNumber,
-+  contextTime,
-+  contextInterval,
-+  contextView,
-+  graphSize,
-+  type initialContextView,
-+  pointTitle,
-+  contextPercent,
-+  editSummary,
-+  type ContextPoint,
-+  type ContextFocus,
-+  type ContextTurn,
-+} from "@t3tools/client-runtime/state/context-inspector";
-+import { AppText as Text, AppTextInput } from "../../components/ui/AppText";
-+import { SymbolView, type AppSymbolName } from "../../components/ui/AppSymbol";
-+
-+const icons = {
-+  system: "brain",
-+  tools: "hammer",
-+  history: "bubble.left.and.bubble.right",
-+  results: "terminal",
-+  summaries: "doc.text",
-+  other: "circle.dashed",
-+  free: "circle",
-+} as const;
-+const tone = {
-+  system: "bg-violet-500",
-+  tools: "bg-amber-500",
-+  history: "bg-sky-500",
-+  results: "bg-emerald-500",
-+  summaries: "bg-rose-500",
-+  other: "bg-icon-muted",
-+  free: "bg-icon-muted",
-+};
-+
-+const tint = {
-+  system: "accent-adaptive-violet-600-400",
-+  tools: "accent-adaptive-amber-700-400",
-+  history: "accent-adaptive-sky-600-400",
-+  results: "accent-adaptive-emerald-600-400",
-+  summaries: "accent-adaptive-rose-600-400",
-+  other: "accent-icon-muted",
-+  free: "accent-icon-muted",
-+};
-+
-+type Jump = ((id: MessageId) => void) | null;
-+function Action({
-+  label,
-+  icon,
-+  onPress,
-+  disabled,
-+  selected,
-+  showLabel,
-+}: {
-+  label: string;
-+  icon?: AppSymbolName;
-+  onPress: () => void;
-+  disabled?: boolean;
-+  selected?: boolean;
-+  showLabel?: boolean;
-+}) {
-+  return (
-+    <Pressable
-+      accessibilityLabel={label}
-+      accessibilityRole="button"
-+      accessibilityState={{ disabled: !!disabled, ...(selected !== undefined ? { selected } : {}) }}
-+      disabled={disabled}
-+      onPress={onPress}
-+      style={{ minHeight: 48, minWidth: 48 }}
-+      className={
-+        "flex-row items-center justify-center gap-1 rounded-xl px-2 active:opacity-60 " +
-+        (selected ? "bg-subtle-strong " : "") +
-+        (disabled ? "opacity-40" : "")
-+      }
-+    >
-+      {icon && (
-+        <SymbolView
-+          name={icon}
-+          size={showLabel ? 18 : 24}
-+          tintColorClassName="accent-primary-text"
-+        />
-+      )}
-+      {(!icon || showLabel) && (
-+        <Text className="font-t3-medium text-sm text-foreground">{label}</Text>
-+      )}
-+    </Pressable>
-+  );
-+}
-+
-+function TurnLink({ turn, jump }: { turn: ContextTurn; jump: Jump }) {
-+  const gt = useGT();
-+  return (
-+    <Action
-+      showLabel
-+      icon="arrow.up.right"
-+      label={gt`Turn ${{ number: turn.ordinal }}`}
-+      disabled={!jump}
-+      onPress={() => jump?.(turn.userMessageId)}
-+    />
-+  );
-+}
-+
-+function Graph({
-+  point,
-+  focus,
-+  narrow,
-+  inspect,
-+}: {
-+  point: ContextPoint;
-+  focus: ContextFocus;
-+  narrow: boolean;
-+  inspect: (focus: ContextFocus) => void;
-+}) {
-+  const gt = useGT();
-+  const m = useMessages();
-+  const { nodes, active, page, pages, root, sourceCount } = contextGraph(point, focus, m);
-+  const [maxWidth, setMaxWidth] = useState(520);
-+  const [graphWidth, setGraphWidth] = useState(0);
-+  const iconsOnly = narrow || Math.min(maxWidth, graphWidth) < 400;
-+  const [transform] = useState(() => {
-+    const pan = new Animated.ValueXY();
-+    const scale = new Animated.Value(1);
-+    let zoom = 1;
-+    let distance = 0;
-+    function resize(value: number) {
-+      zoom = Math.max(0.5, Math.min(3, value));
-+      scale.setValue(zoom);
-+    }
-+    const drag = PanResponder.create({
-+      onMoveShouldSetPanResponderCapture: (_, g) =>
-+        g.numberActiveTouches > 1 || Math.abs(g.dx) + Math.abs(g.dy) > 6,
-+      onPanResponderGrant: () => {
-+        pan.extractOffset();
-+        distance = 0;
-+      },
-+      onPanResponderMove: (event, { dx, dy }) => {
-+        const [a, b] = event.nativeEvent.touches;
-+        if (a && b) {
-+          const next = Math.hypot(a.pageX - b.pageX, a.pageY - b.pageY);
-+          if (distance > 0) resize((zoom * next) / distance);
-+          distance = next;
-+        } else distance = 0;
-+        pan.setValue({ x: dx, y: dy });
-+      },
-+      onPanResponderRelease: () => pan.flattenOffset(),
-+      onPanResponderTerminate: () => pan.flattenOffset(),
-+    });
-+    return {
-+      drag,
-+      pan,
-+      scale,
-+      zoomBy: (factor: number) => resize(zoom * factor),
-+      reset: () => {
-+        pan.setValue({ x: 0, y: 0 });
-+        resize(1);
-+      },
-+    };
-+  });
-+  return (
-+    <>
-+      <View
-+        className="min-h-32 flex-1 items-center justify-center overflow-hidden bg-header"
-+        {...transform.drag.panHandlers}
-+        onLayout={(e) => {
-+          setGraphWidth(e.nativeEvent.layout.width);
-+          setMaxWidth(
-+            Math.max(
-+              270,
-+              Math.min(520, (e.nativeEvent.layout.height * graphSize.width) / graphSize.height),
-+            ),
-+          );
-+        }}
-+      >
-+        <Animated.View
-+          style={{
-+            width: "97%",
-+            maxWidth,
-+            aspectRatio: graphSize.width / graphSize.height,
-+            transform: [...transform.pan.getTranslateTransform(), { scale: transform.scale }],
-+          }}
-+        >
-+          <Svg width="100%" height="100%" viewBox="0 0 360 290" pointerEvents="none">
-+            {nodes.slice(1).map((node) => (
-+              <Line
-+                key={node.x + "," + node.y}
-+                x1={180}
-+                y1={145}
-+                x2={node.x}
-+                y2={node.y}
-+                stroke="#8793a8"
-+                opacity={0.7}
-+              />
-+            ))}
-+          </Svg>
-+          {nodes.map((node, index) => (
-+            <Pressable
-+              key={node.x + "," + node.y}
-+              accessibilityRole="button"
-+              accessibilityLabel={node.label + " · " + (node.tokens ?? contextNumber(null))}
-+              accessibilityState={{ selected: node === active }}
-+              className={
-+                "absolute items-center justify-center rounded-xl border px-1 active:opacity-60 " +
-+                (node === active
-+                  ? "border-primary bg-subtle-strong"
-+                  : "border-border-subtle bg-screen")
-+              }
-+              style={{
-+                left:
-+                  ((node.x - (graphSize.nodeWidth * node.size) / 2) * 100) / graphSize.width + "%",
-+                top: ((node.y - graphSize.nodeHeight / 2) * 100) / graphSize.height + "%",
-+                width: (graphSize.nodeWidth * node.size * 100) / graphSize.width + "%",
-+                height: (graphSize.nodeHeight * 100) / graphSize.height + "%",
-+                minHeight: 48,
-+              }}
-+              onPress={() => inspect(node.focus)}
-+            >
-+              <View className="flex-row items-center gap-1">
-+                {iconsOnly ? (
-+                  <>
-+                    <SymbolView
-+                      name={node.kind ? icons[node.kind] : "chart.bar.xaxis"}
-+                      size={17}
-+                      tintColorClassName={node.kind ? tint[node.kind] : "accent-primary-text"}
-+                    />
-+                    {root.kind && index > 0 && (
-+                      <Text className="text-xs text-foreground-secondary">{page * 6 + index}</Text>
-+                    )}
-+                  </>
-+                ) : (
-+                  <>
-+                    {node.kind && (
-+                      <View
-+                        style={{ width: node.radius * 2, height: node.radius * 2 }}
-+                        className={"rounded-full " + tone[node.kind]}
-+                      />
-+                    )}
-+                    <Text numberOfLines={1} className="shrink text-xs text-foreground">
-+                      {node.label}
-+                    </Text>
-+                  </>
-+                )}
-+              </View>
-+              <Text
-+                numberOfLines={1}
-+                className="font-t3-medium text-xs tabular-nums text-foreground"
-+              >
-+                {node.kind && "≈"}
-+                {contextNumber(node.tokens)}
-+              </Text>
-+            </Pressable>
-+          ))}
-+        </Animated.View>
-+      </View>
-+      <View className="flex-row flex-wrap items-center border-t border-border-subtle px-2">
-+        {root.kind && (
-+          <Action icon="chevron.left" label={gt`Back to context`} onPress={() => inspect({})} />
-+        )}
-+        {pages > 1 && (
-+          <>
-+            <Action
-+              label={gt`Previous sources`}
-+              icon="arrow.left"
-+              disabled={page === 0}
-+              onPress={() => inspect({ ...root.focus, page: page - 1 })}
-+            />
-+            <Text className="text-xs tabular-nums text-foreground">
-+              {page + 1}/{pages}
-+            </Text>
-+            <Action
-+              label={gt`Next sources`}
-+              icon="arrow.right"
-+              disabled={page + 1 === pages}
-+              onPress={() => inspect({ ...root.focus, page: page + 1 })}
-+            />
-+          </>
-+        )}
-+        <View className="flex-1" />
-+        <Action label={gt`Zoom out`} icon="minus" onPress={() => transform.zoomBy(0.8)} />
-+        <Action label={gt`Reset view`} icon="arrow.clockwise" onPress={transform.reset} />
-+        <Action label={gt`Zoom in`} icon="plus" onPress={() => transform.zoomBy(1.25)} />
-+      </View>
-+      <ScrollView className="max-h-24 grow-0 px-4" contentContainerStyle={{ paddingBottom: 12 }}>
-+        <Text accessibilityLiveRegion="polite" className="text-sm text-foreground">
-+          {active.label} · {active.kind && "≈"}
-+          {active.tokens?.toLocaleString() ?? contextNumber(null)} {gt`tokens`}
-+        </Text>
-+        {active.file && (
-+          <Text className="font-mono text-xs text-foreground-secondary">{active.file}</Text>
-+        )}
-+        {!point.parts ? (
-+          <Text className="text-xs text-foreground-muted">{gt`No breakdown recorded`}</Text>
-+        ) : root.kind && !sourceCount ? (
-+          <Text className="text-xs text-foreground-muted">{gt`No sources recorded`}</Text>
-+        ) : null}
-+      </ScrollView>
-+    </>
-+  );
-+}
-+
-+// Several project instruction files can share the same display name and cost.
-+function keyedSources(sources: ContextPoint["sources"]) {
-+  const counts = new Map<string, number>();
-+  return sources.map((source) => {
-+    const name = JSON.stringify([source.kind, source.label, source.file]);
-+    const occurrence = counts.get(name) ?? 0;
-+    counts.set(name, occurrence + 1);
-+    return { source, key: name + ":" + occurrence };
-+  });
-+}
-+
-+export function PiContextInspector({
-+  usage,
-+  history,
-+  timeline,
-+  textScale,
-+  narrow,
-+  state,
-+  set,
-+  onJump,
-+}: {
-+  usage: PiContextUsage;
-+  history: ReturnType<typeof contextHistory>;
-+  timeline: ReturnType<typeof contextView>;
-+  textScale: number;
-+  narrow: boolean;
-+  state: typeof initialContextView;
-+  set: Dispatch<SetStateAction<typeof initialContextView>>;
-+  onJump: Jump;
-+}) {
-+  const gt = useGT();
-+  const m = useMessages();
-+  const locale = useLocale();
-+  const { points, edits } = history;
-+  const { point, cursor, start, end } = timeline;
-+  const labels = { ...contextLabels(m), free: gt`Free` };
-+  const capacity = point.contextWindow;
-+  const free = point.tokens === null || !capacity ? null : Math.max(0, capacity - point.tokens);
-+  const live = point.type === "current";
-+  const hasHistory = points.length > 1;
-+  const { graph, playing, range } = state;
-+  const entryCount = gt`${{ count: usage.active }} active / ${{ total: contextNumber(usage.history) }} entries`;
-+  const autoCompact = usage.autoCompact ? gt`Auto-compact on` : gt`Auto-compact off`;
-+  const close = () => set(timeline.showGraph(false));
-+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- advance only while the user is playing the graph
-+  useEffect(() => {
-+    if (!playing) return;
-+    const timer = setTimeout(
-+      () =>
-+        set((current) => {
-+          if (!current.playing) return current;
-+          const frame = contextView(points, current);
-+          return frame.cursor === cursor ? frame.select(cursor + 1, true) : current;
-+        }),
-+      1200,
-+    );
-+    return () => clearTimeout(timer);
-+  }, [playing, points, cursor, set]);
-+  const [width, setWidth] = useState(0);
-+  const navigation = (
-+    <View className="flex-row flex-wrap items-center justify-between gap-x-1">
-+      <View className="min-w-0 shrink">
-+        <Text className="text-sm text-foreground">
-+          {pointTitle(point, m)}
-+          {graph && " · " + contextNumber(point.tokens) + " / " + contextNumber(capacity)}
-+        </Text>
-+        {point.at !== null && (
-+          <Text className="text-xs text-foreground-muted">{contextTime(point.at, locale)}</Text>
-+        )}
-+      </View>
-+      {point.turn && <TurnLink turn={point.turn} jump={onJump} />}
-+      <View className="flex-row items-center">
-+        <Action
-+          label={gt`Previous point`}
-+          icon="chevron.left"
-+          disabled={cursor === start}
-+          onPress={() => set(timeline.select(cursor - 1))}
-+        />
-+        <Text className="text-xs tabular-nums text-foreground-secondary">
-+          {cursor + 1} / {points.length}
-+        </Text>
-+        <Action
-+          label={gt`Next point`}
-+          icon="chevron.right"
-+          disabled={cursor === end}
-+          onPress={() => set(timeline.select(cursor + 1))}
-+        />
-+        {graph && (
-+          <Action
-+            label={playing ? gt`Pause replay` : gt`Replay history`}
-+            icon={playing ? "pause" : "play"}
-+            disabled={!timeline.canPlay}
-+            onPress={() => set(timeline.play())}
-+          />
-+        )}
-+      </View>
-+    </View>
-+  );
-+
-+  return (
-+    <View className="gap-2">
-+      <View className="flex-row flex-wrap items-center justify-between gap-x-1">
-+        {hasHistory ? (
-+          <View className="flex-row flex-wrap items-center">
-+            <Action
-+              label={gt`Recent`}
-+              icon={narrow ? "clock" : undefined}
-+              selected={range === "recent"}
-+              onPress={() => set(timeline.setRange("recent"))}
-+            />
-+            <Action
-+              label={gt`All`}
-+              icon={narrow ? "square.grid.2x2" : undefined}
-+              selected={range === "all"}
-+              onPress={() => set(timeline.setRange("all"))}
-+            />
-+            <Action
-+              label={gt`Range`}
-+              icon={narrow ? "slider.horizontal.3" : undefined}
-+              selected={typeof range === "object"}
-+              onPress={() =>
-+                set(timeline.setRange({ from: String(start + 1), to: String(end + 1) }))
-+              }
-+            />
-+          </View>
-+        ) : (
-+          <View />
-+        )}
-+        <Action
-+          disabled={!timeline.valid}
-+          label={gt`Open context graph`}
-+          icon="flowchart"
-+          onPress={() => set(timeline.showGraph(true))}
-+        />
-+      </View>
-+      {typeof range === "object" && (
-+        <View className="flex-row items-center gap-2">
-+          {!narrow && <Text className="text-xs text-foreground-muted">{gt`Points`}</Text>}
-+          {(["from", "to"] as const).map((key) => (
-+            <AppTextInput
-+              key={key}
-+              keyboardType="number-pad"
-+              selectTextOnFocus
-+              accessibilityLabel={key === "from" ? gt`First point` : gt`Last point`}
-+              value={range[key]}
-+              className="min-h-11 flex-1 rounded-xl border border-border-subtle px-3 text-sm text-foreground"
-+              onChangeText={(value) => set(timeline.setRange({ ...range, [key]: value }))}
-+            />
-+          ))}
-+          <Text className="text-xs text-foreground-secondary">1 – {points.length}</Text>
-+        </View>
-+      )}
-+      {typeof range === "object" && timeline.valid && (
-+        <Text className="text-xs text-foreground-secondary">
-+          {contextInterval(points, start, end, locale, m)}
-+        </Text>
-+      )}
-+
-+      {timeline.valid ? (
-+        <>
-+          {hasHistory && (
-+            <View className="gap-1">
-+              <Pressable
-+                accessibilityRole="adjustable"
-+                accessibilityLabel={gt`Context history`}
-+                accessibilityValue={{
-+                  min: start + 1,
-+                  max: end + 1,
-+                  now: cursor + 1,
-+                  text: pointTitle(point, m) + " · " + contextNumber(point.tokens),
-+                }}
-+                accessibilityActions={[{ name: "increment" }, { name: "decrement" }]}
-+                onAccessibilityAction={(e) =>
-+                  set(timeline.select(cursor + (e.nativeEvent.actionName === "increment" ? 1 : -1)))
-+                }
-+                onLayout={(e) => setWidth(e.nativeEvent.layout.width)}
-+                onPress={(event) => {
-+                  if (width)
-+                    set(timeline.select(timeline.indexAt(event.nativeEvent.locationX / width)));
-+                }}
-+                className="h-24 rounded-xl bg-subtle-strong"
-+              >
-+                <Svg
-+                  width="100%"
-+                  height="100%"
-+                  viewBox="0 0 100 100"
-+                  preserveAspectRatio="none"
-+                  pointerEvents="none"
-+                >
-+                  <Polyline
-+                    points={timeline.line}
-+                    fill="none"
-+                    stroke="#0ea5e9"
-+                    strokeWidth={2}
-+                    vectorEffect="non-scaling-stroke"
-+                  />
-+                  <Line
-+                    x1={timeline.x}
-+                    x2={timeline.x}
-+                    y1={0}
-+                    y2={100}
-+                    stroke="#8793a8"
-+                    vectorEffect="non-scaling-stroke"
-+                  />
-+                </Svg>
-+                {timeline.dots.map((dot) => (
-+                  <View
-+                    pointerEvents="none"
-+                    key={dot.id}
-+                    className="absolute -ml-0.5 -mt-0.5 size-1 rounded-full bg-sky-500"
-+                    style={{ left: dot.x + "%", top: dot.y + "%" }}
-+                  />
-+                ))}
-+                {timeline.y !== null && (
-+                  <View
-+                    pointerEvents="none"
-+                    className="absolute -ml-1.5 -mt-1.5 size-3 rounded-full border-2 border-border bg-sky-500"
-+                    style={{ left: timeline.x + "%", top: timeline.y + "%" }}
-+                  />
-+                )}
-+              </Pressable>
-+              {navigation}
-+            </View>
-+          )}
-+          {point.parts ? (
-+            <View>
-+              {([...contextKinds, "free"] as const).map((key) => {
-+                const value = key === "free" ? free : point.parts![key];
-+                const percent = contextPercent(value, capacity);
-+                const bar =
-+                  value === null || !capacity ? 0 : Math.min(100, (value * 100) / capacity);
-+                const estimate = key !== "free" && value ? "≈" : "";
-+                const label =
-+                  labels[key] + (key === "tools" && live ? " · " + usage.toolCount : "");
-+                return (
-+                  <View
-+                    key={key}
-+                    accessible
-+                    accessibilityLabel={
-+                      label +
-+                      ", " +
-+                      estimate +
-+                      (value?.toLocaleString(locale) ?? contextNumber(null)) +
-+                      ", " +
-+                      percent
-+                    }
-+                    className="min-h-8 flex-row items-center gap-2"
-+                  >
-+                    <SymbolView name={icons[key]} size={17} tintColorClassName={tint[key]} />
-+                    {!narrow && (
-+                      <Text
-+                        numberOfLines={1}
-+                        style={{ width: 103 * textScale }}
-+                        className="text-sm text-foreground-secondary"
-+                      >
-+                        {label}
-+                      </Text>
-+                    )}
-+                    <View className="h-1.5 flex-1 overflow-hidden rounded-full bg-subtle-strong">
-+                      <View
-+                        className={"h-full rounded-full " + tone[key]}
-+                        style={{ width: bar + "%" }}
-+                      />
-+                    </View>
-+                    <Text
-+                      style={{ minWidth: 51 * textScale }}
-+                      className="text-right text-sm tabular-nums text-foreground"
-+                    >
-+                      {estimate}
-+                      {contextNumber(value)}
-+                    </Text>
-+                    <Text
-+                      style={{ minWidth: 36 * textScale }}
-+                      className="text-right text-xs tabular-nums text-foreground-muted"
-+                    >
-+                      {percent}
-+                    </Text>
-+                  </View>
-+                );
-+              })}
-+              {live && (
-+                <View className="mt-1 flex-row flex-wrap items-center gap-x-4 gap-y-2 border-t border-border-subtle pt-2">
-+                  <View
-+                    className="flex-row items-center gap-1"
-+                    accessible
-+                    accessibilityLabel={entryCount}
-+                  >
-+                    <SymbolView
-+                      name="list.number"
-+                      size={15}
-+                      tintColorClassName="accent-icon-muted"
-+                    />
-+                    <Text className="text-xs tabular-nums text-foreground-secondary">
-+                      {narrow ? usage.active + " / " + contextNumber(usage.history) : entryCount}
-+                    </Text>
-+                  </View>
-+                  {narrow && (
-+                    <View
-+                      className="flex-row items-center gap-1"
-+                      accessible
-+                      accessibilityLabel={labels.tools + " · " + usage.toolCount}
-+                    >
-+                      <SymbolView name="hammer" size={15} tintColorClassName="accent-icon-muted" />
-+                      <Text className="text-xs tabular-nums text-foreground-secondary">
-+                        {usage.toolCount}
-+                      </Text>
-+                    </View>
-+                  )}
-+                  <View
-+                    className="flex-row items-center gap-1"
-+                    accessible
-+                    accessibilityLabel={autoCompact}
-+                  >
-+                    <SymbolView
-+                      name={usage.autoCompact ? "checkmark.circle.fill" : "circle.dashed"}
-+                      size={15}
-+                      tintColorClassName={
-+                        usage.autoCompact ? "accent-adaptive-emerald-600-400" : "accent-icon-muted"
-+                      }
-+                    />
-+                    {!narrow && (
-+                      <Text className="text-xs text-foreground-secondary">{autoCompact}</Text>
-+                    )}
-+                  </View>
-+                </View>
-+              )}
-+            </View>
-+          ) : (
-+            <Text className="text-xs text-foreground-muted">{gt`No breakdown recorded`}</Text>
-+          )}
-+          {point.sources.length > 0 && (
-+            <View className="mt-2 gap-2">
-+              <Text
-+                accessibilityRole="header"
-+                className="font-t3-medium text-sm text-foreground"
-+              >{gt`Sources by size`}</Text>
-+              {keyedSources(point.sources).map(({ source, key }) => (
-+                <View
-+                  key={key}
-+                  className="flex-row items-center gap-2 border-b border-border-subtle pb-2"
-+                >
-+                  <SymbolView
-+                    name={icons[source.kind]}
-+                    size={16}
-+                    tintColorClassName={tint[source.kind]}
-+                  />
-+                  <View className="min-w-0 flex-1">
-+                    <Text className="text-sm text-foreground">{source.label}</Text>
-+                    {(!narrow || source.file) && (
-+                      <Text className="text-xs text-foreground-secondary">
-+                        {!narrow && labels[source.kind]}
-+                        {!narrow && source.file && " · "}
-+                        {source.file}
-+                      </Text>
-+                    )}
-+                  </View>
-+                  <Text className="text-xs tabular-nums text-foreground">
-+                    ≈{source.tokens.toLocaleString(locale)}
-+                  </Text>
-+                </View>
-+              ))}
-+            </View>
-+          )}
-+        </>
-+      ) : (
-+        <Text
-+          accessibilityRole="alert"
-+          className="text-sm text-danger-foreground"
-+        >{gt`Choose a valid range`}</Text>
-+      )}
-+      {edits.length > 0 && (
-+        <View className="mt-2 gap-2">
-+          <Text accessibilityRole="header" className="font-t3-medium text-sm text-foreground">
-+            FreeHand
-+          </Text>
-+          {edits.map((edit) => (
-+            <View
-+              key={edit.id}
-+              className="flex-row items-center gap-2 border-b border-border-subtle pb-2"
-+            >
-+              <View className="min-w-0 flex-1">
-+                <Text className="text-sm text-foreground">{editSummary(edit, m)}</Text>
-+                <Text className="text-xs text-foreground-muted">
-+                  {contextTime(edit.at, locale)}
-+                </Text>
-+              </View>
-+              {edit.turn && <TurnLink turn={edit.turn} jump={onJump} />}
-+            </View>
-+          ))}
-+        </View>
-+      )}
-+      {graph && (
-+        <Modal visible presentationStyle="fullScreen" animationType="slide" onRequestClose={close}>
-+          <SafeAreaProvider style={{ flex: 1 }}>
-+            <View className="flex-1 bg-screen">
-+              <SafeAreaView style={{ flex: 1 }}>
-+                <View className="flex-row items-center gap-1 border-b border-border-subtle bg-header px-2 py-1">
-+                  <Action label={gt`Back to details`} icon="chevron.left" onPress={close} />
-+                  <Text
-+                    accessibilityRole="header"
-+                    numberOfLines={1}
-+                    className="ms-2 flex-1 font-t3-medium text-base text-foreground"
-+                  >
-+                    {gt`Context graph`}
-+                  </Text>
-+                </View>
-+                {hasHistory && <View className="px-3 py-1">{navigation}</View>}
-+                <Graph
-+                  point={point}
-+                  focus={state.focus}
-+                  narrow={narrow}
-+                  inspect={(focus) => set({ ...state, focus, playing: false })}
-+                />
-+              </SafeAreaView>
-+            </View>
-+          </SafeAreaProvider>
-+        </Modal>
-+      )}
-+    </View>
-+  );
-+}
---- a/apps/mobile/src/features/threads/PiSheet.test.tsx
-+++ b/apps/mobile/src/features/threads/PiSheet.test.tsx
-@@ -2,12 +2,15 @@
- import { createRoot } from "react-dom/client";
- import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
- import type { OrchestrationV2GoalTasks, PiContextUsage } from "@t3tools/contracts";
-+import type { ThreadStructure } from "@t3tools/client-runtime/state/models";
-+import { v2MessageRow, v2Projection } from "../../../../../packages/client-runtime/src/state/orchestrationV2TestFixtures";
- import { GoalTasks } from "./GoalTasksSheet";
- import { PiContext } from "./PiContext";
- import { PiQueue, usePiQueue } from "./PiQueue";
-
- const native = vi.hoisted(() => ({
-   command: vi.fn(),
-+  window: { width: 390, fontScale: 1 },
-   alert: vi.fn(),
-   confirm: vi.fn(),
-   menu: vi.fn(),
-@@ -15,7 +18,15 @@
- }));
- vi.mock("react-native", () => ({
-   Platform: { OS: "android" },
-+  useWindowDimensions: () => native.window,
-   View: "div",
-+  Modal: ({children}: {children: ReactNode}) => <div role="dialog">{children}</div>,
-+  ScrollView: ({children}: {children: ReactNode}) => <div>{children}</div>,
-+  Animated: { Value: class { setValue() {} }, View: ({children}: {children: ReactNode}) => <div>{children}</div>, ValueXY: class {
-+    getTranslateTransform() { return []; }
-+    setValue() {}
-+  } },
-+  PanResponder: { create: () => ({ panHandlers: {} }) },
-   Keyboard: { dismiss: vi.fn() },
-   Pressable: ({
-     children,
-@@ -31,6 +42,11 @@
-     </button>
-   ),
- }));
-+vi.mock("../../components/ui/useAndroidControlSizing", () => ({
-+  useAndroidControlSizing: () => ({ scale: 1 }),
-+}));
-+vi.mock("react-native-safe-area-context", () => ({ SafeAreaProvider: "div", SafeAreaView: "div" }));
-+vi.mock("react-native-svg", () => ({ default: () => null, Line: () => null, Polyline: () => null }));
- vi.mock("../../components/ui/AppText", () => ({
-   AppText: ({ children, numberOfLines }: { children: ReactNode; numberOfLines?: number }) => (
-     <span data-lines={numberOfLines}>{children}</span>
-@@ -82,6 +98,7 @@
- });
- afterEach(async () => {
-   await act(() => root.unmount());
-+  native.window = { width: 390, fontScale: 1 };
-   vi.clearAllMocks();
- });
- const show = async (node: ReactNode) => act(() => root.render(node));
-@@ -166,6 +183,93 @@
-   expect(container.textContent).not.toMatch(/%|NaN/);
- });
-
-+it("inspects snapshots, opens the graph, checks a source and returns to the sheet", async () => {
-+  const parts = { system: 5, tools: 1, history: 6, results: 4, summaries: 0, other: 0 };
-+  const usage = { version: 1 as const, tokens: 16, contextWindow: 32, parts, active: 3, history: 6, toolCount: 1, autoCompact: true,
-+    snapshots: [{ at: 1700000000000, tokens: 10, contextWindow: 32, parts }],
-+    sources: [{ kind: "system" as const, label: "Instructions", tokens: 5, file: "AGENTS.md" }],
-+  };
-+  await show(<PiContext usage={usage}/>);
-+  await press("Context");
-+  expect(container.querySelector('[role="dialog"]')).toBeNull();
-+  expect(container.textContent).toContain("AGENTS.md");
-+  await press("Previous point");
-+  expect(container.textContent).toContain("Snapshot");
-+  expect(container.textContent).not.toContain("AGENTS.md");
-+  expect(button("Context,")?.textContent).toContain("10 / 3231%");
-+  await press("Context,");
-+  expect(button("Context,")?.textContent).toContain("16 / 3250%");
-+  expect(button("Open context graph")).toBeNull();
-+  await press("Context,");
-+  expect(container.textContent).toContain("Snapshot");
-+  expect(button("Context,")?.textContent).toContain("10 / 3231%");
-+  await press("Next point");
-+  expect(button("Context,")?.textContent).toContain("16 / 3250%");
-+  await press("Open context graph");
-+  expect(container.querySelector('[role="dialog"]')).not.toBeNull();
-+  await press("System prompt");
-+  await press("Instructions");
-+  expect(container.textContent).toContain("AGENTS.md");
-+  await press("Zoom in");
-+  await press("Reset view");
-+  vi.useFakeTimers();
-+  try {
-+    await press("Replay history");
-+    expect(button("Pause replay")).not.toBeNull();
-+    expect(button("Context,")?.textContent).toContain("10 / 3231%");
-+    await act(async () => { await vi.advanceTimersByTimeAsync(1200); });
-+    expect(button("Replay history")).not.toBeNull();
-+    expect(button("Context,")?.textContent).toContain("16 / 3250%");
-+  } finally {
-+    vi.useRealTimers();
-+  }
-+  await press("Back to details");
-+  expect(container.querySelector('[role="dialog"]')).toBeNull();
-+  expect(button("Open context graph")).not.toBeNull();
-+  await press("Context,");
-+  expect(button("Open context graph")).toBeNull();
-+});
-+
-+it("opens the matching user message when a FreeHand record has a run", async () => {
-+  const row = v2MessageRow("notice", 1);
-+  const projection = { ...v2Projection,
-+    runs: [{ id: "run", ordinal: 8, userMessageId: "message", status: "completed" }],
-+    visibleTurnItems: [{ ...row, item: { ...row.item, runId: "run", type: "system_notice", message: "FreeHand · Restored · 12k → 32k" } }],
-+  } as unknown as ThreadStructure;
-+  const usage: PiContextUsage = { version: 1, tokens: null, contextWindow: null, active: 3, history: 9, toolCount: 1, autoCompact: false,
-+    parts: { system: 10, tools: 1, history: 2, results: 0, summaries: 0, other: 0 } };
-+  const jump = vi.fn();
-+  await show(<PiContext usage={usage} projection={projection} onJump={jump}/>);
-+  await press("Context,");
-+  expect(container.textContent).toContain("Restored · ≈12k → 32k");
-+  expect(container.textContent).not.toContain("Sources by size");
-+  await press("Turn 8");
-+  expect(jump).toHaveBeenCalledWith("message");
-+  expect(button("Open context graph")).toBeNull();
-+});
-+
-+it.each([[320, 1], [320, 1.3], [360, 1.3]])("uses icons at %i dp with font scale %f", async (width, fontScale) => {
-+  native.window = { width, fontScale };
-+  const usage: PiContextUsage = {
-+    version: 1, tokens: 42, contextWindow: 100, active: 3, history: 9, toolCount: 2,
-+    autoCompact: true, parts: { system: 12, tools: 3, history: 20, results: 7, summaries: 0, other: 0 },
-+    sources: [{ kind: "history", label: "User #2", tokens: 20 }],
-+  };
-+  await show(<PiContext usage={usage} />);
-+  await press("Context,");
-+  expect(rows("Messages")).toHaveLength(0);
-+  expect(rows("Context")).toHaveLength(0);
-+  expect(container.querySelector('[data-name="bubble.left.and.bubble.right"]')).not.toBeNull();
-+  expect(container.textContent).toContain("20%");
-+  expect(container.textContent).toContain("User #2");
-+  await press("Open context graph");
-+  expect(rows("Messages")).toHaveLength(0);
-+  await press("Messages");
-+  expect(container.textContent).toContain("Messages · ≈20");
-+  await press("Back to details");
-+  expect(button("Open context graph")).not.toBeNull();
-+});
-+
- function queueModel(): ComponentProps<typeof PiQueue>["model"] {
-   return {
-     queue: {
 --- a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
 +++ b/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
-@@ -161,6 +161,7 @@
- import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
- import { collectProviderUsageLimits } from "@t3tools/shared/usageLimits";
- import type { ComposerEditorHandle } from "../../components/ComposerEditor";
-+import { ThreadImageTools } from "./ThreadImageTools";
- import type { StatusTone } from "../../components/StatusPill";
- import {
-   captureComposerDraftInsertion,
-@@ -1625,7 +1626,7 @@
-     feedTouchStartRef.current = null;
-   };
-
--  return (
-+  const content = (
-     <View className="flex-1" onLayout={handleScreenLayout}>
-       <ThreadViewEffects
-         threadRef={showContent && !props.draftMode ? props.selectedThreadDetailRef : null}
-@@ -2249,9 +2250,42 @@
-           }} />
-           {freehand ? <AppText className="py-2 text-sm text-foreground">{freehand}</AppText> : null}
-           {goalTasks ? <GoalTasks key={goalTasks.goalId} goal={goalTasks} /> : null}
--          {context ? <PiContext usage={context} /> : null}
-+          {context ? (
-+            <PiContext
-+              key={selectedThreadKey}
-+              usage={context}
-+              projection={progressProjection}
-+              jumpDisabled={pi.busy || pi.moving || (!!pi.mine && !pi.readOnly)}
-+              onJump={(id) => {
-+                pi.close();
-+                requestThreadMessageJump(selectedThreadKey, id);
-+              }}
-+            />
-+          ) : null}
-         </PiSheet>
+@@ -2754,4 +2754,26 @@
        ) : null}
      </View>
    );
@@ -5370,7 +4522,7 @@
 +              environmentId: props.environmentId,
 +              threadId: props.selectedThread.id,
 +              workspaceRoot: props.threadCwd,
-+              feed: selectedThreadFeed,
++              getFeed: () => selectedThreadFeed ?? appAtomRegistry.get(timeline),
 +            }
 +          : null
 +      }
@@ -5381,15 +4533,7 @@
  }
 --- a/apps/mobile/src/features/threads/ThreadFeed.tsx
 +++ b/apps/mobile/src/features/threads/ThreadFeed.tsx
-@@ -304,6 +304,7 @@
- import { resolveThreadFeedFixedItemSize } from "./thread-feed-item-size";
- import { htmlRenderFrameHeight } from "@t3tools/shared/htmlRender";
- import { htmlRenderRowHeight, ThreadHtmlRender } from "./HtmlRenderWebView";
-+import { DashboardPin } from "../../DashboardPin";
- import { ThreadMcpApp } from "./McpAppWebView";
- import { useSendProgress } from "../../ProgressPanel";
- import { useAppActive } from "../../lib/appState";
-@@ -2515,6 +2516,22 @@
+@@ -2929,6 +2929,22 @@
          environmentId={props.environmentId}
          threadId={props.threadId}
          render={entry.render}
@@ -5412,58 +4556,35 @@
          frameWidth={props.contentWidth}
          iconColor={iconSubtleColor}
        />
-@@ -3113,7 +3130,7 @@
-           onPlaybackStart={props.onPlaybackStart}
-         />
-         {showAssistantMeta ? (
--          <View className="mt-1 flex-row items-center gap-1" onTouchStart={props.onBlankTouch}>
-+          <View className="mt-1 flex-row flex-wrap items-center gap-1" onTouchStart={props.onBlankTouch}>
-             <CopyTextButton
-               accessibilityLabel={m(msg("Copy message"))}
-               text={renderedText}
-@@ -3126,6 +3143,15 @@
-               iconColor={iconSubtleColor}
-               buttonSize={props.replyActionSize.button}
-               iconSize={props.replyActionSize.icon}
-+            />
-+            <DashboardPin
-+              key={message.id}
-+              thread={{ environmentId: props.environmentId, threadId: props.threadId }}
-+              title={props.threadTitle}
-+              source={{ _tag: "note", text: renderedText }}
-+              iconColor={iconSubtleColor}
-+              buttonSize={props.replyActionSize.button}
-+              iconSize={props.replyActionSize.icon}
-             />
-             {message.projectedItem ? (
-               <AssistantForkButton
 --- /dev/null
 +++ b/apps/mobile/src/features/threads/ThreadImageTools.ts
 @@ -0,0 +1,13 @@
 +import { createContext } from "react";
-+import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
-+import type { ThreadFeedEntry } from "../../lib/threadActivity";
++import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
++import type { ThreadFeedEntry } from "@t3tools/client-runtime/work-log/thread-feed";
 +
 +export interface ThreadImageTarget {
 +  readonly draftKey: string;
 +  readonly environmentId: EnvironmentId;
 +  readonly threadId: ThreadId;
 +  readonly workspaceRoot: string | null | undefined;
-+  readonly feed: readonly ThreadFeedEntry[];
++  readonly getFeed: () => readonly ThreadFeedEntry[];
 +}
 +
 +export const ThreadImageTools = createContext<ThreadImageTarget | null>(null);
 --- a/apps/mobile/src/features/threads/ThreadNavigationSidebar.tsx
 +++ b/apps/mobile/src/features/threads/ThreadNavigationSidebar.tsx
-@@ -1,4 +1,5 @@
+@@ -11,6 +11,7 @@
+   threadListRowsAreEqual,
+ } from "@t3tools/client-runtime/state/thread-list";
  import { useGT, useMessages } from "gt-react-native";
 +import { useProjectDashboard } from "../../ProjectDashboard";
  import { useActiveNewTask } from "../../state/active-new-task";
  import { ThreadUndoNotice } from "../home/ThreadUndoNotice";
  import { useAndroidControlSizing } from "../../components/ui/useAndroidControlSizing";
-@@ -240,6 +241,10 @@
-   // identity; the hook keeps it stable.
-   const threadSearchMatchByKey = useThreadListSearchMatches(threads, threadSearch);
+@@ -295,6 +296,10 @@
+     selectedThreadKey,
+   });
    const selectedProjectKey = selectedProjectScope?.key ?? null;
 +  const dashboard = useProjectDashboard(
 +    selectedProjectScope?.projectRefs.length === 1 ? selectedProjectScope.projectRefs[0]! : null,
@@ -5472,7 +4593,7 @@
    const projectByKey = useMemo(() => {
      const map = new Map<string, EnvironmentProject>();
      for (const project of projects) {
-@@ -581,6 +586,7 @@
+@@ -821,6 +826,7 @@
            {
              environments,
              projects: projectFilterOptions,
@@ -5480,14 +4601,14 @@
              selectedEnvironmentId: options.selectedEnvironmentId,
              selectedProjectKey,
              onEnvironmentChange: setSelectedEnvironmentId,
-@@ -689,6 +695,7 @@
+@@ -954,6 +960,7 @@
    // Android: the bar floats below the list.
    return (
      <View testID="thread-navigation-sidebar" className="flex-1 bg-header">
 +      {dashboard.panel}
        <View
+         ref={bindContainer}
          className="flex-1"
-         style={{
 --- /dev/null
 +++ b/apps/mobile/src/features/threads/imageCanvas.test.ts
 @@ -0,0 +1,144 @@
@@ -5954,12 +5075,12 @@
 --- /dev/null
 +++ b/apps/mobile/src/features/threads/imageEditorSource.ts
 @@ -0,0 +1,89 @@
-+import { PROVIDER_SEND_TURN_MAX_IMAGE_BYTES } from "@t3tools/contracts";
++import { PROVIDER_SEND_TURN_MAX_IMAGE_BYTES } from "@t3tools/contracts/chatAttachment";
 +import { File } from "expo-file-system";
 +import { Image } from "expo-image";
 +import type { FilePreviewItem } from "../../components/ui/FilePreviewModal.types";
 +import { resolvePreviewUri } from "../../components/ui/FilePreviewSession";
-+import { assetImageCacheKey } from "../../lib/assetImageSource";
++import { assetImageCacheKey } from "@t3tools/client-runtime/state/asset-image-cache-key";
 +import { downloadAttachmentForPreview } from "../../lib/attachmentDownload";
 +import { renderPhoto } from "../../lib/composerImageFit";
 +import { estimateBase64ByteSize } from "../../lib/base64";
@@ -6045,9 +5166,9 @@
 +}
 --- a/apps/mobile/src/features/threads/incomingShareImport.test.ts
 +++ b/apps/mobile/src/features/threads/incomingShareImport.test.ts
-@@ -3,7 +3,11 @@
-
+@@ -4,7 +4,11 @@
  import type { DraftComposerAttachment } from "../../lib/composerImages";
+ import { IncomingShareInbox } from "../sharing/incoming-share-inbox";
  import type { IncomingShareDraft } from "../sharing/incoming-share-model";
 -import { undoComposerDraftMergeState, type ComposerDraft } from "../../state/use-composer-drafts";
 +import {
@@ -6058,7 +5179,7 @@
  import {
    makeIncomingShareImports,
    type ShareImportDeps,
-@@ -155,6 +159,128 @@
+@@ -144,6 +148,128 @@
      expect(deps.onWarnings).toHaveBeenCalledWith(["too big"]);
    });
 
@@ -6197,7 +5318,7 @@
      },
    ) => Promise<{ readonly skippedAttachmentCount: number }>;
    readonly selectAttachments: (
-@@ -134,6 +135,8 @@
+@@ -135,6 +136,8 @@
      target.draftKey,
      target.destination.environmentId,
      target.destination.projectId,
@@ -6206,7 +5327,7 @@
      target.shareId,
    ]);
  }
-@@ -207,28 +210,37 @@
+@@ -209,28 +212,37 @@
      try {
        await deps.reserve(shareId, destination);
        entry.reservedFor = destination;
@@ -6217,12 +5338,12 @@
        advance(entry, "reserved");
        const share = deps.getShare(shareId);
        if (!share) throw new Error(m(msg("The shared content is no longer in the inbox.")));
--      const selected = deps.selectAttachments(share, destination.environmentId);
+-      const selected = deps.selectAttachments(share, destination.environmentId, m);
 +      const current = deps.readDraft(draftKey);
 +      const received = current.importedShareIds?.includes(shareId);
 +      const selected = received
 +        ? { status: "ready" as const, attachments: [], warnings: [] }
-+        : deps.selectAttachments(share, destination.environmentId);
++        : deps.selectAttachments(share, destination.environmentId, m);
        if (selected.status === "pending") {
          throw new Error(m(msg("Server attachment support is still loading.")));
        }
@@ -6249,7 +5370,7 @@
        }
        if (stopped()) return;
        advance(entry, "attached");
-@@ -237,11 +249,11 @@
+@@ -239,11 +251,11 @@
        // The consumed inbox draft was the last owner of files that never made
        // it into the composer draft (unsupported server, oversize, limit
        // skips). Release them even when the route left meanwhile.
@@ -6265,7 +5386,7 @@
        );
        deps.registry.set(importedAtom, [
          ...deps.registry.get(importedAtom),
-@@ -274,7 +286,6 @@
+@@ -276,7 +288,6 @@
    }
 
    function begin(key: string, entry: Entry): void {
@@ -6273,13 +5394,15 @@
      advance(entry, "start");
      const { flowKey } = entry.target;
      deps.registry.set(runningAtom, [...deps.registry.get(runningAtom), flowKey]);
-@@ -342,13 +353,13 @@
-         // The sweep skips files a draft still holds.
-         if (entry.consumed) deps.releaseUnusedAttachments(merged.attachments);
-       }
--      if (entry.reservedFor) {
-+      if (entry.reservedFor && !entry.backup?.importedShareIds?.includes(shareId)) {
-         await deps.release(shareId, entry.reservedFor);
+@@ -354,13 +365,15 @@
+       );
+       const reservedFor =
+         entry.reservedFor ?? (heldByOther ? undefined : deps.getShare(shareId)?.destination);
+-      if (reservedFor) {
++      // An interrupted Android import can already have a durable receipt. Keep
++      // its destination until the inbox item has been consumed.
++      if (reservedFor && !entry.backup?.importedShareIds?.includes(shareId)) {
+         await deps.release(shareId, reservedFor);
          entry.reservedFor = null;
        }
        advance(entry, "cancelled");
@@ -6289,7 +5412,7 @@
      } catch (error) {
        advance(entry, "cancelFailed");
        deps.onCancelFailure(entry.target, error);
-@@ -385,6 +396,16 @@
+@@ -397,6 +410,16 @@
        begin(key, entry);
      },
      cancel,
@@ -6308,8 +5431,9 @@
       * A failed import keeps its retry and cancel until the user answers.
 --- a/apps/mobile/src/features/threads/messageImageGallery.ts
 +++ b/apps/mobile/src/features/threads/messageImageGallery.ts
-@@ -1,7 +1,9 @@
- import type { ChatAttachment, EnvironmentId, ThreadId } from "@t3tools/contracts";
+@@ -1,8 +1,10 @@
+ import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+ import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
  import { imageMimeType } from "@t3tools/shared/image";
 +import { resolveViewedImageAsset } from "@t3tools/client-runtime/work-log/presentation";
 +import type { ThreadImageTarget } from "./ThreadImageTools";
@@ -6319,7 +5443,7 @@
  import { markdownImageSources } from "../../lib/markdownImageSources";
  import { resolveMarkdownMediaPreview } from "../../lib/markdownMedia";
 
-@@ -24,3 +26,36 @@
+@@ -25,3 +27,37 @@
    }
    return images;
  }
@@ -6337,8 +5461,9 @@
 +  };
 +  // A new draft can have several pictures before any messages exist.
 +  for (const item of gallery) if (item.kind === "image") add(item);
-+  for (let i = target.feed.length - 1; i >= 0; i--) {
-+    const entry = target.feed[i]!;
++  const feed = target.getFeed();
++  for (let i = feed.length - 1; i >= 0; i--) {
++    const entry = feed[i]!;
 +    if (entry.type === "message") {
 +      for (const image of messageImageGallery(entry.message, target)) add(image);
 +    } else if (entry.type === "viewed-images") {
@@ -6358,12 +5483,12 @@
 +}
 --- a/apps/mobile/src/i18n/translations/zh.json
 +++ b/apps/mobile/src/i18n/translations/zh.json
-@@ -11726,5 +11726,94 @@
-   "0ee67c40e79362f8": "找不到工作区文件夹",
-   "2df76011417604dd": "此对话将在空文件夹中继续，对话记录会保留在这里。",
-   "9ed416604a3e6a5f": "对话记录会随对话保留，文件仍留在原文件夹中。",
--  "6837963e9a802a65": "当前文件夹"
-+  "6837963e9a802a65": "当前文件夹",
+@@ -7638,5 +7638,92 @@
+   "090873a9148d7a14": "请使用不超过 48 个字符。",
+   "e16b34af251301d1": "已有其他主题使用此名称。",
+   "b1735c6043d3add0": ["请输入颜色，例如 ", ["example"], "。"],
+-  "3bc863e1b606f92e": "粘贴 JSON"
++  "3bc863e1b606f92e": "粘贴 JSON",
 +  "82ec5844a645f920": "暂无数据",
 +  "9c8ca94450893b87": "折线图",
 +  "0e0e4ff7bcb6f72f": "柱状图",
@@ -6395,7 +5520,6 @@
 +  "bbcf66963cf420ae": "后移",
 +  "8c4a848629d9cee6": "保存尺寸",
 +  "c1f3151db48a3908": "从工作台移除这张卡片？",
-+  "690d8e6247bd9b38": "尚未更新",
 +  "0176bf9404fc627c": ["刷新失败 · ", ["time"]],
 +  "47c20d460b1880e9": ["上次更新于 ", ["time"]],
 +  "37d23362a58f6248": "长按编辑",
@@ -6426,7 +5550,6 @@
 +  "effd38f94f9c4f95": "矩形",
 +  "0252fbd84ab98099": "椭圆",
 +  "ee6c53419ed5c097": "编号批注",
-+  "9af41779502534ed": "文字",
 +  "0fbc5e03d31be96e": "遮盖",
 +  "1f2debe99830bf5b": "裁剪",
 +  "2b9465a7e9cf69e3": "选择并移动",
@@ -6456,7 +5579,7 @@
  }
 --- a/apps/mobile/src/lib/composerImages.test.ts
 +++ b/apps/mobile/src/lib/composerImages.test.ts
-@@ -92,8 +92,12 @@
+@@ -90,8 +90,12 @@
        files.set(this.uri, { base64: "", deleted: false });
      }
 
@@ -6471,15 +5594,14 @@
      }
 
      moveSync(destination: { readonly uri: string }): void {
-@@ -125,7 +129,26 @@
+@@ -134,7 +138,25 @@
    uuidv4: () => "attachment-id",
  }));
 
--import { convertPastedImagesToAttachments, persistComposerAttachmentFile } from "./composerImages";
+-import { convertPastedImagesToAttachments } from "./composerImages";
 +import {
 +  convertPastedImagesToAttachments,
 +  createAnnotatedImage,
-+  persistComposerAttachmentFile,
 +} from "./composerImages";
 +
 +it("persists exported PNG bytes in an independent owned attachment", async () => {
@@ -6499,48 +5621,32 @@
 
  const STORED = "file:///documents/t3-composer-attachments/attachment-id";
 
-@@ -354,10 +377,14 @@
-   it("keeps media beside a document rather than dropping the whole strip", async () => {
-     const { composerStripAttachments } = await import("./composerImages");
-     expect(
--      composerStripAttachments([doc, image, video] as never, () => ({
--        status: "uploading",
--        progress: 0.5,
--      }), inlineIds).map((a) => a.id),
-+      composerStripAttachments(
-+        [doc, image, video] as never,
-+        () => ({
-+          status: "uploading",
-+          progress: 0.5,
-+        }),
-+        inlineIds,
-+      ).map((a) => a.id),
-     ).toEqual(["img-1", "vid-1"]);
+@@ -323,4 +345,22 @@
+     ]);
+     expect(strip({ status: "ready" })).toEqual(["img-1"]);
    });
-
-@@ -366,7 +393,7 @@
-     const strip = (upload: ComposerAttachmentUploadState) =>
-       composerStripAttachments(
-         [doc, image] as never,
--        (a) => a.id === "doc-1" ? upload : undefined,
-+        (a) => (a.id === "doc-1" ? upload : undefined),
-         inlineIds,
-       ).map((a) => a.id);
-     expect(strip({ status: "failed", reason: "Service unavailable" })).toEqual(["doc-1", "img-1"]);
-@@ -389,7 +416,9 @@
-       sizeBytes: PROVIDER_SEND_TURN_MAX_IMAGE_BYTES + 1,
-     };
-
--    expect(composerStripAttachments([oversizedImage], () => undefined, new Set([oversizedImage.id]))).toEqual([oversizedImage]);
++
++  it("keeps oversized document-picked images visible while sending them as files", async () => {
++    const { composerStripAttachments, isComposerImageAttachment } =
++      await import("./composerImages");
++    const oversizedImage = {
++      ...video,
++      id: "large-image",
++      name: "large.png",
++      mimeType: "image/png",
++      fileUri: "file:///large.png",
++      sizeBytes: PROVIDER_SEND_TURN_MAX_IMAGE_BYTES + 1,
++    };
++
 +    expect(
 +      composerStripAttachments([oversizedImage], () => undefined, new Set([oversizedImage.id])),
 +    ).toEqual([oversizedImage]);
-     expect(isComposerImageAttachment(oversizedImage)).toBe(false);
-   });
++    expect(isComposerImageAttachment(oversizedImage)).toBe(false);
++  });
  });
 --- a/apps/mobile/src/lib/composerImages.ts
 +++ b/apps/mobile/src/lib/composerImages.ts
-@@ -231,6 +231,29 @@
+@@ -248,6 +248,29 @@
    return destination.uri;
  }
 
@@ -6574,9 +5680,9 @@
 +++ b/apps/mobile/src/lib/filePreviewGallery.test.ts
 @@ -1,15 +1,70 @@
  import { describe, expect, it, vi } from "vite-plus/test";
--import { ComposerContextId, EnvironmentId, ThreadId } from "@t3tools/contracts";
-+import { ComposerContextId, EnvironmentId, MessageId, ThreadId } from "@t3tools/contracts";
- import type { FilePreviewItem } from "../components/ui/FilePreviewModal.types";
+-import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
++import { EnvironmentId, MessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
+ import { ComposerContextId } from "@t3tools/contracts/composerContext";
  import type { DraftComposerAttachment } from "./composerImages";
  import { composerImageGallery } from "./composerImageGallery";
  import { contextImageGallery } from "./contextImageGallery";
@@ -6585,7 +5691,7 @@
 +  threadComparisonImages,
 +  messageImageGallery,
 +} from "../features/threads/messageImageGallery";
- import { filePreviewGallery, filePreviewKey, filePreviewName } from "./filePreviewGallery";
+ import { filePreviewGallery, filePreviewKey } from "./filePreviewGallery";
 
  vi.mock("./uuid", () => ({}));
 
@@ -6619,7 +5725,7 @@
 +        environmentId,
 +        workspaceRoot: null,
 +        draftKey: "demo",
-+        feed: [entry("one"), entry("two"), entry("two")],
++        getFeed: () => [entry("one"), entry("two"), entry("two")],
 +      },
 +      current,
 +    );
@@ -6634,7 +5740,7 @@
 +        environmentId: EnvironmentId.make("env"),
 +        workspaceRoot: null,
 +        draftKey: "demo",
-+        feed: [],
++        getFeed: () => [],
 +      },
 +      second,
 +      [first, { ...second }, first, { kind: "pdf", uri: "file:///report.pdf" }],
@@ -6642,31 +5748,28 @@
 +    expect(choices).toEqual([second, first]);
 +    expect(choices[0]).toBe(second);
 +  });
-   it.each([false, true])(
+   it.each([true])(
      "keeps one entry per image through upload and delivery (file: %s)",
      (fileBacked) => {
 --- a/apps/mobile/src/state/use-composer-drafts.test.ts
 +++ b/apps/mobile/src/state/use-composer-drafts.test.ts
-@@ -172,7 +172,7 @@
- }));
-
- vi.mock("../lib/attachmentUpload", async (original) => ({
--  ...await original<typeof import("../lib/attachmentUpload")>(),
-+  ...(await original<typeof import("../lib/attachmentUpload")>()),
-   releasePendingAttachmentUploads: composerAttachmentCleanupMocks.releaseUploads,
- }));
- vi.mock("../lib/composerContextClipboard", () => ({ downloadComposerAttachment: vi.fn() }));
-@@ -238,6 +238,7 @@
-   insertComposerDraftText,
+@@ -236,11 +236,13 @@
+   restoreCloudComposerDrafts,
+   retargetNewTaskDraft,
+   setComposerContextImporting,
++  saveSharedDraft,
+   setComposerDraftText,
+   cutComposerDraftImageIds,
+   insertComposerDraftContext,
    rememberComposerDraftSelection,
    setComposerDraftAttachmentUpload,
 +  saveAnnotatedDraftImage,
    waitForComposerDraftsLoaded,
-   setStickyComposerModelSelection,
    stickyComposerModelSelectionAtom,
-@@ -316,6 +317,61 @@
-   },
- );
+   undoComposerDraftMergeState,
+@@ -252,6 +254,61 @@
+   attachments: [],
+ };
 
 +describe("annotated images", () => {
 +  const key = "environment-1:thread-1";
@@ -6726,148 +5829,9 @@
  afterEach(() => {
    vi.useRealTimers();
    resetComposerDraftsLoadState();
-@@ -344,22 +400,45 @@
-   const environment = EnvironmentId.make("environment");
-   const stamp = { version: 4, digest: "test", hasAttachments: true };
-   await waitForComposerDraftsLoaded();
--  const image = { type: "image", id: "pending-41234567-1234-4321-aaaa-333333333333",
--    name: "test.png", mimeType: "image/png", sizeBytes: 6 } as const;
--  const file = { type: "file", id: "pending-41234567-1234-4321-aaaa-222222222222-pdf",
--    name: "example.pdf", mimeType: "application/pdf", sizeBytes: 7 } as const;
-+  const image = {
-+    type: "image",
-+    id: "pending-41234567-1234-4321-aaaa-333333333333",
-+    name: "test.png",
-+    mimeType: "image/png",
-+    sizeBytes: 6,
-+  } as const;
-+  const file = {
-+    type: "file",
-+    id: "pending-41234567-1234-4321-aaaa-222222222222-pdf",
-+    name: "example.pdf",
-+    mimeType: "application/pdf",
-+    sizeBytes: 7,
-+  } as const;
-   const text = "See " + formatReference(draftReference(file)) + " here";
-   const download = vi.mocked(downloadComposerAttachment);
--  download.mockResolvedValueOnce({ ...image, id: "image1", fileUri: "file:///test.png", previewUri: "file:///test.png" });
-+  download.mockResolvedValueOnce({
-+    ...image,
-+    id: "image1",
-+    fileUri: "file:///test.png",
-+    previewUri: "file:///test.png",
-+  });
-   download.mockResolvedValueOnce({ ...file, id: "file2", fileUri: "file:///example.pdf" });
-   const content = { text, attachments: [image, file] };
--  const commit = await prepareSharedComposer(key, environment, content, new AbortController().signal);
-+  const commit = await prepareSharedComposer(
-+    key,
-+    environment,
-+    content,
-+    new AbortController().signal,
-+  );
-   expect(getComposerDraftSnapshot(key).attachments).toHaveLength(0);
-   commit(stamp);
-   const draft = getComposerDraftSnapshot(key);
-   expect(draft.text).toContain("/file/file2");
-   expect(draft.context?.records).toMatchObject([{ attachmentId: "file2" }]);
--  expect(draft.attachments[0]).toMatchObject({ previewUri: "file:///test.png", uploadedAttachmentId: image.id });
-+  expect(draft.attachments[0]).toMatchObject({
-+    previewUri: "file:///test.png",
-+    uploadedAttachmentId: image.id,
-+  });
-   expect(readSharedComposer(key, environment)).toEqual({ ...content, stamp });
-   expect(readSharedComposer(key, EnvironmentId.make("other"))).toBeNull();
-   await flushComposerDrafts();
-@@ -367,7 +446,12 @@
-   appAtomRegistry.set(composerDraftsAtom, {});
-   await waitForComposerDraftsLoaded();
-   expect(readSharedComposer(key, environment)).toEqual({ ...content, stamp });
--  const clear = await prepareSharedComposer(key, environment, { text: "" }, new AbortController().signal);
-+  const clear = await prepareSharedComposer(
-+    key,
-+    environment,
-+    { text: "" },
-+    new AbortController().signal,
-+  );
-   clear({ version: 5, digest: "clear" });
-   expect(getComposerDraftSnapshot(key)).toMatchObject({ text: "", attachments: [] });
-   expect(getComposerDraftSnapshot(key).context).toBeUndefined();
-@@ -378,15 +462,25 @@
-   const environment = EnvironmentId.make("environment");
-   const stamp = { version: 2, digest: "shared", hasAttachments: true };
-   const file = {
--    type: "file", id: "pending-41234567-1234-4321-aaaa-222222222222-pdf",
--    name: "example.pdf", mimeType: "application/pdf", sizeBytes: 7,
-+    type: "file",
-+    id: "pending-41234567-1234-4321-aaaa-222222222222-pdf",
-+    name: "example.pdf",
-+    mimeType: "application/pdf",
-+    sizeBytes: 7,
-   } as const;
-   await waitForComposerDraftsLoaded();
-   vi.mocked(downloadComposerAttachment).mockResolvedValueOnce({
--    ...file, id: "file2", fileUri: "file:///example.pdf",
-+    ...file,
-+    id: "file2",
-+    fileUri: "file:///example.pdf",
-   });
-   const content = { text: "", attachments: [file] };
--  const commit = await prepareSharedComposer(key, environment, content, new AbortController().signal);
-+  const commit = await prepareSharedComposer(
-+    key,
-+    environment,
-+    content,
-+    new AbortController().signal,
-+  );
-   commit(stamp);
-   expect(readSharedComposer(key, environment)).toEqual({ ...content, stamp });
-   await flushComposerDrafts();
-@@ -401,10 +495,24 @@
-   const key = "environment:interrupted";
-   await waitForComposerDraftsLoaded();
-   setComposerDraftText(key, "local");
--  const file = { type: "file", id: "pending-41234567-1234-4321-aaaa-222222222222-pdf",
--    name: "example.pdf", mimeType: "application/pdf", sizeBytes: 7 } as const;
--  vi.mocked(downloadComposerAttachment).mockResolvedValueOnce({ ...file, id: "file2", fileUri: "file:///tmp.pdf" }).mockRejectedValueOnce(new Error("offline"));
--  await expect(prepareSharedComposer(key, environment, { text: "remote", attachments: [file, { ...file, id: file.id.replace("4123", "bbbb") }] }, new AbortController().signal)).rejects.toThrow("offline");
-+  const file = {
-+    type: "file",
-+    id: "pending-41234567-1234-4321-aaaa-222222222222-pdf",
-+    name: "example.pdf",
-+    mimeType: "application/pdf",
-+    sizeBytes: 7,
-+  } as const;
-+  vi.mocked(downloadComposerAttachment)
-+    .mockResolvedValueOnce({ ...file, id: "file2", fileUri: "file:///tmp.pdf" })
-+    .mockRejectedValueOnce(new Error("offline"));
-+  await expect(
-+    prepareSharedComposer(
-+      key,
-+      environment,
-+      { text: "remote", attachments: [file, { ...file, id: file.id.replace("4123", "bbbb") }] },
-+      new AbortController().signal,
-+    ),
-+  ).rejects.toThrow("offline");
-   expect(getComposerDraftSnapshot(key)).toMatchObject({ text: "local", attachments: [] });
-   expect(composerAttachmentCleanupMocks.remove).toHaveBeenCalledWith("file:///tmp.pdf");
- });
 --- a/apps/mobile/src/state/use-composer-drafts.ts
 +++ b/apps/mobile/src/state/use-composer-drafts.ts
-@@ -38,7 +38,11 @@
-
- import { writeFileAtomically } from "../lib/atomic-file";
- import { notifyBackupChange } from "../features/backup/backup-change";
--import { createComposerContextHistory, referencedComposerContext } from "../lib/composerContext";
-+import {
-+  assistantCitationDraftWithinLimit,
-+  createComposerContextHistory,
-+  referencedComposerContext,
-+} from "../lib/composerContext";
- import { isQueuedEditDraftKey } from "./queued-edit-draft-key";
- import {
-   collectComposerContextReferences,
-@@ -475,6 +479,7 @@
+@@ -566,6 +566,7 @@
    readonly context?: OrchestrationMessageContext;
    readonly attachments: ReadonlyArray<DraftComposerAttachment>;
    readonly sourceShareId?: string;
@@ -6875,22 +5839,11 @@
  }
 
  export interface ComposerDraftWorkspaceSelection {
-@@ -790,7 +795,9 @@
-   now: string,
- ): readonly [key: string, draft: ComposerDraft] {
-   // A shared file may be intentionally attached outside the text. Do not edit its synced prompt.
--  const restored = draft.syncStamp?.hasAttachments ? draft : restoreMissingComposerFileReferences(draft);
-+  const restored = draft.syncStamp?.hasAttachments
-+    ? draft
-+    : restoreMissingComposerFileReferences(draft);
-   const legacy = draft.project === undefined ? parseLegacyNewTaskDraftKey(key) : null;
-   if (legacy === null) {
-     return [key, restored];
-@@ -835,7 +842,10 @@
+@@ -1042,7 +1043,10 @@
            ),
          )
          // Retain contentless drafts with import receipts to prevent re-importing native shares after restart.
--        .filter(([, draft]) => draft.syncStamp || !isEmptyDraft(draft) || (draft.importedShareIds?.length ?? 0) > 0)
+-        .filter(([, draft]) => !isEmptyDraft(draft) || (draft.importedShareIds?.length ?? 0) > 0)
 +        .filter(
 +          ([, draft]) =>
 +            draft.syncStamp || !isEmptyDraft(draft) || (draft.importedShareIds?.length ?? 0) > 0,
@@ -6898,19 +5851,7 @@
          // Queued-edit sessions are memory-only; persisted drafts would outlive their run association and become unreachable.
          .filter(([key]) => !isQueuedEditDraftKey(key)),
      ),
-@@ -1476,7 +1486,10 @@
-     draft.context = referencedComposerContext(draft.text, { version: 1, records });
-   }
-   updateComposerDrafts((current) => withComposerDraft(current, draftKey, draft));
--  if (attachments) scheduleUnusedComposerAttachmentCleanup(existing.attachments.filter((item) => !attachments.includes(item)));
-+  if (attachments)
-+    scheduleUnusedComposerAttachmentCleanup(
-+      existing.attachments.filter((item) => !attachments.includes(item)),
-+    );
- }
-
- export function setComposerDraftText(draftKey: string, value: string): void {
-@@ -1634,6 +1647,68 @@
+@@ -1909,6 +1913,68 @@
    return rejected.length;
  }
 
@@ -6979,7 +5920,7 @@
  export function replaceComposerDraftAttachments(
    draftKey: string,
    attachments: ReadonlyArray<DraftComposerAttachment>,
-@@ -1926,6 +2001,14 @@
+@@ -2238,6 +2304,14 @@
      attachmentIds.add(attachment.id);
      return true;
    });
@@ -6989,12 +5930,12 @@
 +    content.requireAllAttachments &&
 +    existing.attachments.length + incomingAttachments.length > PROVIDER_SEND_TURN_MAX_ATTACHMENTS
 +  ) {
-+    throw new Error(m(msg("Attachment limit reached")));
++    throw new Error(mSource(msg("Attachment limit reached")));
 +  }
    const attachments = [...existing.attachments, ...incomingAttachments].slice(
      0,
      PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
-@@ -1971,12 +2054,12 @@
+@@ -2283,12 +2357,12 @@
    if (loadPromise !== null) {
      await loadPromise;
    }
@@ -7009,7 +5950,7 @@
    const currentAttachmentIds = new Set(
      normalizeDraft(current[draftKey]).attachments.map((attachment) => attachment.id),
    );
-@@ -2047,9 +2130,17 @@
+@@ -2359,9 +2433,17 @@
        : insertedText.length > 0 && existing.text.endsWith(insertedText)
          ? existing.text.slice(0, existing.text.length - insertedText.length)
          : existing.text;
@@ -7027,13 +5968,14 @@
      context: referencedComposerContext(text, existing.context),
      attachments: existing.attachments.filter(
        (attachment) => !insertedAttachmentIds.has(attachment.id),
---- a/apps/mobile/vite.config.ts
-+++ b/apps/mobile/vite.config.ts
-@@ -4,6 +4,7 @@
- import "vite-plus/test/config";
+--- a/packages/client-runtime/src/state/workspace.ts
++++ b/packages/client-runtime/src/state/workspace.ts
+@@ -149,7 +149,7 @@
+ }
 
- const reactTests = [
-+  "src/ProjectDashboard.test.tsx",
-   "src/TurnChanges.test.tsx",
-   "src/features/threads/thread-switcher-input.test.tsx",
-   "src/features/threads/RecentChatRefresh.test.tsx",
+ // Reconnecting environments keep their last failure, so an error alone does not end the wait.
+-function isWorkspaceCatalogPending(state: WorkspaceState): boolean {
++export function isWorkspaceCatalogPending(state: WorkspaceState): boolean {
+   return (
+     state.networkStatus !== "offline" &&
+     (state.hasConnectingEnvironment || state.hasSyncingConnectedEnvironment)

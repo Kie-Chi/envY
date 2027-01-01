@@ -1,7 +1,7 @@
 import { createContext, useState, type ReactNode } from "react";
 import { toServerClock } from "@t3tools/client-runtime/clock";
 import { activityStart, progressClock } from "@t3tools/client-runtime/progress";
-import type { EnvironmentId, RunId } from "@t3tools/contracts";
+import type { EnvironmentId, RunId } from "@t3tools/contracts/baseSchemas";
 import type { ThreadStructure } from "@t3tools/client-runtime/state/models";
 
 export const ProgressClock = createContext<{

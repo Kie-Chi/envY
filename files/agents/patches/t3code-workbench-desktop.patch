@@ -1,58 +1,6 @@
---- a/apps/server/src/auth/RpcAuthorization.test.ts
-+++ b/apps/server/src/auth/RpcAuthorization.test.ts
-@@ -169,6 +169,28 @@
-   }),
- );
-
-+it.effect("requires all three project dashboard scopes to read or edit", () =>
-+  Effect.gen(function* () {
-+    const tags = [WS_METHODS.subscribeDashboard, WS_METHODS.changeDashboard] as const;
-+    const group = WsRpcGroup.omit(...[...WsRpcGroup.requests.keys()].filter(
-+      (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, typeof tags[number]> => !tags.some((t) => t === tag),
-+    ));
-+    const required = [AuthOrchestrationReadScope, AuthSettingsWriteScope, AuthFilesystemReadScope];
-+    for (const missing of required) {
-+      const client = yield* RpcTest.makeClient(group).pipe(Effect.provide(Layer.mergeAll(
-+        group.toLayerHandler(WS_METHODS.subscribeDashboard, () => Stream.die("unexpected read")),
-+        group.toLayerHandler(WS_METHODS.changeDashboard, () => Effect.die("unexpected write")),
-+        RpcAuthorization.layer(required.filter((scope) => scope !== missing)),
-+      )));
-+      const projectId = ProjectId.make("test");
-+      const denied = yield* client[WS_METHODS.changeDashboard]({projectId,action:{_tag:"refresh"}}).pipe(Effect.flip);
-+      expect(denied._tag).toBe("EnvironmentAuthorizationError");
-+      const blocked = yield* client[WS_METHODS.subscribeDashboard]({projectId}).pipe(Stream.runDrain, Effect.flip);
-+      expect(blocked._tag).toBe("EnvironmentAuthorizationError");
-+    }
-+  }),
-+);
-+
- describe("RPC scope middleware", () => {
-   const tested = [WS_METHODS.serverProbe, WS_METHODS.serverRetryResourceTelemetry] as const;
-   const group = WsRpcGroup.omit(
---- a/apps/server/src/auth/RpcAuthorization.ts
-+++ b/apps/server/src/auth/RpcAuthorization.ts
-@@ -97,6 +97,8 @@
-   [WS_METHODS.serverRemoveKeybinding]: AuthSettingsWriteScope,
-   [WS_METHODS.serverGetStorageCleanupReport]: AuthOrchestrationReadScope,
-   [WS_METHODS.serverGetDatabaseStorage]: AuthOrchestrationReadScope,
-+  [WS_METHODS.subscribeDashboard]: AuthSettingsWriteScope,
-+  [WS_METHODS.changeDashboard]: AuthSettingsWriteScope,
-   [WS_METHODS.progressExchange]: AuthSettingsWriteScope,
-   [WS_METHODS.subscribeDraft]: AuthSettingsWriteScope,
-   [WS_METHODS.writeDraft]: AuthSettingsWriteScope,
---- a/apps/server/src/environment/ServerEnvironment.ts
-+++ b/apps/server/src/environment/ServerEnvironment.ts
-@@ -311,6 +311,7 @@
-       mcpHostedApproval: true,
-       shellThreadFamilies: true,
-       shellOlderSettled: true,
-+      projectDashboard: true,
-       progressExchange: true,
-       sharedDrafts: true,
-       draftAttachments: true,
 --- a/apps/server/src/mcp/McpHttpServer.ts
 +++ b/apps/server/src/mcp/McpHttpServer.ts
-@@ -60,7 +60,7 @@
+@@ -81,7 +81,7 @@
  import * as McpToolExposure from "./McpToolExposure.ts";
  import * as ToolFailures from "./ToolFailures.ts";
  import * as McpWebhookTransport from "./McpWebhookTransport.ts";
@@ -61,7 +9,7 @@
  import {
    compactT3McpToolOutput,
    MAX_TOOL_OUTPUT_IMAGE_BASE64_LENGTH,
-@@ -1326,7 +1326,7 @@
+@@ -1581,7 +1581,7 @@
      addTool: Effect.fn("McpServer.addTool", { attributes: routineSpan })(function (options) {
        const toolName = options.tool.name;
        // html_render tracks its own path/hash recovery with publish cleanup in HtmlRender.
@@ -72,7 +20,7 @@
        return server.addTool({
 --- a/apps/server/src/mcp/toolkits/core.test.ts
 +++ b/apps/server/src/mcp/toolkits/core.test.ts
-@@ -370,6 +370,15 @@
+@@ -321,6 +321,15 @@
      expect(
        htmlRenderFromToolItem({ toolName: "mcp__t3-code__html_render", output: result.content }),
      ).toEqual(reference);
@@ -86,30 +34,48 @@
 +    expect(htmlRenderFromToolItem({toolName:"t3-code.dashboard_preview", output:card.structuredContent}))
 +      .toMatchObject({title:"Build",height:200});
      // Only a full-access thread may have the server read a file for it.
-     const byPath = (name: string, caller: McpInvocationContext.McpInvocationScope) =>
+     const byPath = (name: string, caller: McpInvocationContext.McpInvocationScope, html?: string) =>
        server
-@@ -377,7 +386,7 @@
-           name,
+@@ -329,7 +338,7 @@
            arguments: {
              path: "/t3-missing-dir/revenue.html",
+             ...(html === undefined ? {} : { html }),
 -            ...(name === "html_render" ? { title: "Revenue", height: 240 } : {}),
 +            ...(name !== "html_preview" ? { title: "Revenue", height: 240 } : {}),
            },
          })
          .pipe(
-@@ -387,7 +396,7 @@
+@@ -339,7 +348,7 @@
            Effect.map((result) => (result.isError ? JSON.stringify(result.content) : undefined)),
          );
      const fullAccess = { ...scope, thread: { ...scope.thread!, threadId: fullAccessThreadId } };
 -    for (const name of ["html_preview", "html_render"]) {
 +    for (const name of ["html_preview", "html_render", "dashboard_preview"]) {
        expect(yield* byPath(name, scope), name).toContain("only full-access threads");
-       expect(yield* byPath(name, fullAccess), name).toContain("not a readable HTML document");
-     }
+       expect(yield* byPath(name, fullAccess), name).toContain("does not exist");
+       // A blank html beside a path is not a second page.
+@@ -358,7 +367,7 @@
+           name,
+           arguments: {
+             html,
+-            ...(name === "html_render" ? { title: "Revenue", height: 240 } : {}),
++            ...(name !== "html_preview" ? { title: "Revenue", height: 240 } : {}),
+           },
+         })
+         .pipe(
+@@ -370,7 +379,7 @@
+       '<img src="/t3-missing-dir/private.png">',
+       '<p title="<head>">"/t3-missing-dir/private.png"</p>',
+     ];
+-    for (const name of ["html_preview", "html_render"]) {
++    for (const name of ["html_preview", "html_render", "dashboard_preview"]) {
+       for (const html of localImagePages) {
+         expect(yield* withLocalImage(name, scope, html), `${name}: ${html}`).toContain(
+           "Only full-access threads may pass a local image path",
 --- a/apps/server/src/mcp/toolkits/html/handlers.ts
 +++ b/apps/server/src/mcp/toolkits/html/handlers.ts
-@@ -47,6 +47,37 @@
-   return { path: input.path } satisfies HtmlRender.HtmlRenderSource;
+@@ -71,6 +71,37 @@
+   return { path: input.path, localImages };
  });
 
 +const render = (name: "html_render" | "dashboard_preview") =>
@@ -146,7 +112,7 @@
  const handlers = {
    // Local-file access limits this host browser to T3-launched agents.
    html_preview: McpToolAccess.readsAsCaller((input) =>
-@@ -73,22 +104,8 @@
+@@ -97,22 +128,8 @@
        };
      }),
    ),
@@ -171,7 +137,7 @@
  } satisfies McpToolAccess.Handlers<typeof HtmlToolkit.tools>;
 
  export const layerPreview = McpToolAccess.toLayer(HtmlPreviewToolkit, {
-@@ -97,4 +114,5 @@
+@@ -121,4 +138,5 @@
 
  export const layerRender = McpToolAccess.toLayer(HtmlRenderToolkit, {
    html_render: handlers.html_render,
@@ -186,8 +152,8 @@
 +  DASHBOARD_PREVIEW_TOOL_NAME,
  } from "@t3tools/shared/htmlRender";
  import * as Schema from "effect/Schema";
- import { McpSchema, Tool, Toolkit } from "effect/ai";
-@@ -76,45 +77,57 @@
+ import * as McpSchema from "effect/ai/McpSchema";
+@@ -79,45 +80,57 @@
    .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
  // This affects only the caller's thread, not its workspace, so read-only sandboxes and plan mode may use it.
@@ -281,40 +247,85 @@
 
 -export const HtmlToolkit = Toolkit.make(HtmlPreviewTool, HtmlRenderTool);
 +export const HtmlToolkit = Toolkit.make(HtmlPreviewTool, HtmlRenderTool, DashboardPreviewTool);
---- a/apps/server/src/observability/RpcInstrumentation.ts
-+++ b/apps/server/src/observability/RpcInstrumentation.ts
-@@ -78,6 +78,8 @@
-   [WS_METHODS.peerLinksThreadItem]: "peerLinks",
-   [WS_METHODS.peerLinksPairClient]: "peerLinks",
-   [WS_METHODS.peerLinksPairLink]: "peerLinks",
-+  [WS_METHODS.subscribeDashboard]: "server",
-+  [WS_METHODS.changeDashboard]: "server",
-   [WS_METHODS.progressExchange]: "server",
-   [WS_METHODS.subscribeDraft]: "server",
-   [WS_METHODS.writeDraft]: "server",
---- a/apps/server/src/persistence/Sqlite.ts
-+++ b/apps/server/src/persistence/Sqlite.ts
-@@ -89,6 +89,11 @@
-       yield* sql.unsafe(`PRAGMA journal_size_limit = ${WAL_SIZE_LIMIT_BYTES};`);
-       yield* migrate;
-       // Keep existing text-only databases readable without changing upstream migration ids.
+--- /dev/null
++++ b/apps/server/src/persistence/EnvyUpgrade.test.ts
+@@ -0,0 +1,66 @@
++import { assert, it } from "@effect/vitest";
++import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
++import * as NodeServices from "@effect/platform-node/NodeServices";
++import * as Effect from "effect/Effect";
++import * as SqlClient from "effect/sql/SqlClient";
++import * as FileSystem from "effect/FileSystem";
++import { ThreadId } from "@t3tools/contracts/baseSchemas";
++import { runMigrations } from "./Migrations.ts";
++import { layerFromPath } from "./Sqlite.ts";
++import { makeSharedDrafts, availableDraftFiles } from "../sharedDrafts.ts";
++import { createPendingAttachmentId, resolveAttachmentPath } from "../attachmentStore.ts";
++
++it.effect("migrates a 5719 snapshot, retains the board and draft upload, and restores the pre-upgrade database", () =>
++  Effect.gen(function* () {
++    const fs = yield* FileSystem.FileSystem;
++    const dir = yield* fs.makeTempDirectoryScoped();
++    const original = dir + "/old.db";
++    const filename = dir + "/upgrade.db";
++    const restored = dir + "/restored.db";
++    const id = createPendingAttachmentId("txt");
++    const file = { type: "file" as const, id, name: "test.txt", mimeType: "text/plain", sizeBytes: 5 };
++    const path = resolveAttachmentPath({ attachmentsDir: dir, attachment: file })!;
++    const threadId = ThreadId.make("draft");
++    yield* fs.writeFileString(path, "hello");
++    yield* Effect.gen(function* () {
++      const sql = yield* SqlClient.SqlClient;
++      yield* runMigrations({ toMigrationInclusive: 127 });
 +      yield* sql`CREATE TABLE IF NOT EXISTS envy_project_dashboards (
 +        environment_id TEXT NOT NULL, project_id TEXT NOT NULL,
 +        version INTEGER NOT NULL, cards TEXT NOT NULL,
 +        PRIMARY KEY (environment_id, project_id)
 +      )`;
-       yield* sql`CREATE TABLE IF NOT EXISTS envy_shared_drafts (
-         environment_id TEXT NOT NULL, thread_id TEXT NOT NULL,
-         version INTEGER NOT NULL, text TEXT NOT NULL, edit_id TEXT NOT NULL,
++      yield* sql`CREATE TABLE IF NOT EXISTS envy_shared_drafts (
++        environment_id TEXT NOT NULL, thread_id TEXT NOT NULL,
++        version INTEGER NOT NULL, text TEXT NOT NULL, edit_id TEXT NOT NULL,
++        PRIMARY KEY (environment_id, thread_id)
++      )`;
++      yield* sql`CREATE TABLE IF NOT EXISTS envy_shared_draft_attachments (
++        environment_id TEXT NOT NULL, thread_id TEXT NOT NULL, attachments TEXT NOT NULL,
++        PRIMARY KEY (environment_id, thread_id),
++        FOREIGN KEY (environment_id, thread_id) REFERENCES envy_shared_drafts ON DELETE CASCADE
++      )`;
++      yield* sql`INSERT INTO envy_project_dashboards VALUES ('env','proj',3,'[{"title":"Example"}]')`;
++      yield* sql`INSERT INTO envy_shared_drafts VALUES ('env','draft',1,'draft text','edit')`;
++      yield* sql`INSERT INTO envy_shared_draft_attachments VALUES ('env','draft',${JSON.stringify([file])})`;
++    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: original })));
++    yield* fs.copyFile(original, filename);
++    const check = (expected: number) => Effect.gen(function* () {
++      const sql = yield* SqlClient.SqlClient;
++      const rows = yield* sql<{ head: number }>`SELECT MAX(migration_id) AS head FROM effect_sql_migrations`;
++      assert.equal(rows[0]?.head, expected);
++      assert.deepStrictEqual(yield* sql`PRAGMA foreign_key_check`, []);
++      assert.equal((yield* sql`PRAGMA integrity_check`)[0]?.integrity_check, "ok");
++      const drafts = yield* makeSharedDrafts;
++      const draft = yield* drafts.read("env", threadId);
++      assert.deepStrictEqual(draft, { version: 1, text: "draft text", editId: "edit", attachments: [file] });
++      assert.isTrue(availableDraftFiles(threadId, draft.attachments!, dir));
++      assert.equal(yield* fs.readFileString(path), "hello");
++      const boards = yield* sql`SELECT cards FROM envy_project_dashboards WHERE version=3 AND environment_id='env' AND project_id='proj'`;
++      assert.equal(boards[0]?.cards, '[{"title":"Example"}]');
++      assert.deepStrictEqual(yield* runMigrations({ toMigrationInclusive: expected }), []);
++    });
++    yield* check(192).pipe(Effect.provide(layerFromPath(filename)));
++    yield* fs.copyFile(original, restored);
++    yield* check(127).pipe(Effect.provide(NodeSqliteClient.layer({ filename: restored })));
++  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)), 30000);
 --- /dev/null
 +++ b/apps/server/src/projectDashboard.test.ts
-@@ -0,0 +1,202 @@
+@@ -0,0 +1,203 @@
 +// @effect-diagnostics nodeBuiltinImport:off
 +import * as NodeFS from "node:fs";
 +import * as NodeOS from "node:os";
 +import * as NodePath from "node:path";
 +import { expect, it } from "@effect/vitest";
-+import { ProjectId, ThreadId, type DashboardChange } from "@t3tools/contracts";
++import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
++import { type DashboardChange } from "@t3tools/contracts/projectDashboard";
 +import { Effect, Stream, Deferred, Fiber } from "effect";
 +import * as SqlClient from "effect/sql/SqlClient";
 +import * as Sqlite from "./persistence/Sqlite.ts";
@@ -513,22 +524,13 @@
 +);
 --- /dev/null
 +++ b/apps/server/src/projectDashboard.ts
-@@ -0,0 +1,290 @@
+@@ -0,0 +1,281 @@
 +// @effect-diagnostics nodeBuiltinImport:off -- Non-blocking, bounded reads of local workspace files.
 +import * as NodeFS from "node:fs";
 +import * as NodeFSP from "node:fs/promises";
 +import * as NodePath from "node:path";
-+import {
-+  DASHBOARD_LIMIT,
-+  Dashboard,
-+  DashboardData,
-+  type DashboardChange,
-+  type DashboardResult,
-+  type BoardCard,
-+  type BoardContent,
-+  type BoardSource,
-+  type ProjectId,
-+} from "@t3tools/contracts";
++import { DASHBOARD_LIMIT, Dashboard, DashboardData, type DashboardChange, type DashboardResult, type BoardCard, type BoardContent, type BoardSource } from "@t3tools/contracts/projectDashboard";
++import { type ProjectId } from "@t3tools/contracts/baseSchemas";
 +import { imageMimeTypeFromBytes } from "@t3tools/shared/image";
 +import { isNetworkPath } from "@t3tools/shared/path";
 +import { DateTime, Effect, Equal, PubSub, Schema, Stream } from "effect";
@@ -806,80 +808,30 @@
 +});
 --- a/apps/server/src/ws.ts
 +++ b/apps/server/src/ws.ts
-@@ -212,6 +212,9 @@
- import * as ManagedProviders from "./policy/managedProviders.ts";
- import * as ServerSettings from "./serverSettings.ts";
- import { makeSharedDrafts } from "./sharedDrafts.ts";
+@@ -297,7 +297,12 @@
+   createDeterministicAttachmentId,
+ } from "./attachmentStore.ts";
+ import { parseBase64DataUrl } from "./imageMime.ts";
+-import { deletePendingAttachment, issueAttachmentUploadUrl } from "./assets/AttachmentUpload.ts";
++import { answerPreview, noAnswer, makeLiveProgressExchange, unavailable } from "./progressExchange.ts";
++import { makeSharedDrafts } from "./sharedDrafts.ts";
 +import { makeProjectDashboards, htmlCardPath } from "./projectDashboard.ts";
 +import { makeIsServerInternalPath } from "./auth/serverInternalPaths.ts";
 +import { htmlRenderFromToolItem } from "@t3tools/shared/toolOutput";
- import { answerPreview, noAnswer, makeLiveProgressExchange, makeProgressExchange, unavailable } from "./progressExchange.ts";
- import { invalidateSettingsSecrets } from "./sourceControl/sourceControlHostSecrets.ts";
- import * as DatabaseStorage from "./persistence/DatabaseStorage.ts";
-@@ -1495,6 +1498,7 @@
-   settingsClient: ServerSettings.SettingsClient,
-   exchangeProgress = makeProgressExchange(),
-   sharedDrafts?: Effect.Success<typeof makeSharedDrafts>,
-+  projectDashboards?: Effect.Success<typeof makeProjectDashboards>,
- ) =>
-   Layer.effectContext(
-     Effect.gen(function* () {
-@@ -1625,6 +1629,9 @@
-       const databaseStorage = yield* DatabaseStorage.DatabaseStorage;
-       const serverSettings = yield* ServerSettings.ServerSettingsService;
-       const drafts = sharedDrafts ?? (yield* makeSharedDrafts);
-+      const dashboards = projectDashboards ?? (yield* makeProjectDashboards);
-+      const internal = yield* makeIsServerInternalPath;
-+      const boardFiles = yield* FileSystem.FileSystem;
-       const hostEnvironment = yield* HostProcess.Environment;
-       const secretResolver = yield* SecretResolver.SecretResolver;
-       const peerLinks = yield* PeerLinks.PeerLinks;
-@@ -3008,6 +3015,29 @@
-             Effect.andThen(threadHandoff.cancel(input)),
-             Effect.as({}),
-           ),
-+        [WS_METHODS.subscribeDashboard]: ({ projectId }) => Stream.unwrap(
-+          serverEnvironment.getEnvironmentId.pipe(
-+            Effect.map((id) => dashboards.subscribe(id, projectId)),
-+            Effect.orElseSucceed(() => Stream.succeed(null)),
-+          ),
-+        ),
-+        [WS_METHODS.changeDashboard]: (input) => Effect.gen(function* () {
-+          const environmentId = yield* serverEnvironment.getEnvironmentId;
-+          return yield* dashboards.change(environmentId, input, {
-+            internal,
-+            published: Effect.fn("Dashboard.published")(function* (projectId, source) {
-+              const path = htmlCardPath(config.attachmentsDir, source);
-+              if (!path || !(yield* boardFiles.exists(path))) return false;
-+              const shell = yield* threadManagement.getThreadShell(source.threadId);
-+              if (shell?.projectId !== projectId) return false;
-+              const { turnItems } = yield* threadManagement.getThreadRecords(source.threadId, ["turnItems"], {
-+                turnItemTypes: ["dynamic_tool"],
-+              });
-+              return turnItems.some(item => item.type === "dynamic_tool" &&
-+                htmlRenderFromToolItem(item)?.attachmentId === source.attachmentId);
-+            }, Effect.orElseSucceed(() => false)),
-+          }, yield* random.uuidV4());
-+        }).pipe(Effect.orElseSucceed(() => "unavailable" as const)),
-         [WS_METHODS.subscribeDraft]: ({ threadId, includeAttachments }) => Stream.unwrap(Effect.gen(function* () {
-           const environmentId = yield* serverEnvironment.getEnvironmentId;
-           return drafts.watch(environmentId, threadId).pipe(Stream.mapEffect(() => Effect.gen(function* () {
-@@ -4083,6 +4113,7 @@
-     const sql = yield* SqlClient.SqlClient;
-     const exchangeProgress = yield* makeLiveProgressExchange;
-     const sharedDrafts = yield* makeSharedDrafts;
-+    const projectDashboards = yield* makeProjectDashboards;
-     // The database must be open before expiring uploads held by drafts.
-     yield* sweepPendingUploads;
-     return HttpRouter.add(
-@@ -4161,6 +4192,7 @@
-               readSettingsClient(url.value),
-               exchangeProgress,
-               sharedDrafts,
-+              projectDashboards,
-             ).pipe(
-               Layer.provideMerge(RpcSerialization.layerJson),
-               // Handler-context reporters see only request defects, not server-wide defects.
++import { deletePendingAttachment, sweepPendingUploads, issueAttachmentUploadUrl } from "./assets/AttachmentUpload.ts";
+ import * as PortScanner from "./preview/PortScanner.ts";
+ import * as WorkspaceEntries from "./workspace/WorkspaceEntries.ts";
+ import * as WorkspaceFolders from "./workspace/WorkspaceFolders.ts";
+@@ -3446,6 +3451,9 @@
+     layerTerminalWsRpc,
+     Layer.effectContext(
+       Effect.gen(function* () {
++        const serverEnvironment = yield* ServerEnvironment.ServerEnvironment;
++        const internal = yield* makeIsServerInternalPath;
++        const boardFiles = yield* FileSystem.FileSystem;
+         const currentSessionId = currentSession.sessionId;
+         const sql = yield* SqlClient.SqlClient;
+         const threadManagement = yield* ThreadManagementService.ThreadManagementService;
 --- /dev/null
 +++ b/apps/web/src/DashboardContent.tsx
 @@ -0,0 +1,270 @@
@@ -1156,7 +1108,7 @@
 --- /dev/null
 +++ b/apps/web/src/DashboardPinButton.tsx
 @@ -0,0 +1,56 @@
-+import type { ScopedThreadRef } from "@t3tools/contracts";
++import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 +import { useGT } from "gt-react";
 +import { PinIcon } from "lucide-react";
 +import { useState } from "react";
@@ -1215,7 +1167,7 @@
 --- /dev/null
 +++ b/apps/web/src/ProjectDashboard.browser.test.tsx
 @@ -0,0 +1,200 @@
-+import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
++import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 +import { describe, expect, it, vi } from "vite-plus/test";
 +import { page, userEvent } from "vite-plus/test/browser";
 +import "./index.css";
@@ -1544,13 +1496,12 @@
 +}
 --- /dev/null
 +++ b/apps/web/src/ProjectDashboard.test.tsx
-@@ -0,0 +1,49 @@
-+import { EnvironmentId } from "@t3tools/contracts";
+@@ -0,0 +1,47 @@
++import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 +import { GTProvider } from "gt-react";
 +import { renderToStaticMarkup } from "react-dom/server";
 +import { expect, it, vi } from "vite-plus/test";
 +import type { BoardCard, BoardContent } from "./useDashboard";
-+import { initializeI18n } from "./i18n/initializeI18n";
 +import DashboardContent from "./DashboardContent";
 +
 +vi.mock("./components/chat/HtmlRenderFrame", () => ({ HtmlRenderFrame: () => null }));
@@ -1558,7 +1509,6 @@
 +vi.mock("./browser/useOpenInSystemBrowser", () => ({ useOpenInSystemBrowser: () => vi.fn() }));
 +
 +function renderData(content: BoardContent) {
-+  initializeI18n();
 +  const card: BoardCard = {
 +    id: "1",
 +    title: "Plot",
@@ -2323,30 +2273,12 @@
 +    </li>
 +  );
 +}
---- a/apps/web/src/components/ChatView.tsx
-+++ b/apps/web/src/components/ChatView.tsx
-@@ -4482,6 +4482,7 @@
-                     contextWindow: activeContextWindow,
-                   }}
-                   piContext={piContext}
-+                  piProjection={piContext ? serverProjection : null}
-                   taskList={detailsTaskList}
-                 />
-
 --- a/apps/web/src/components/Sidebar.tsx
 +++ b/apps/web/src/components/Sidebar.tsx
-@@ -180,6 +180,7 @@
- import { cn } from "~/lib/utils";
- import { ProjectEnvironmentBadge } from "./ProjectEnvironmentBadge";
- import { ProjectRowActions } from "./ProjectComboboxRow";
-+import { DashboardEntry, ProjectDashboard, type DashboardTarget } from "../ProjectDashboard";
- import {
-   buildDraftActionMenuItems,
-   buildThreadActionMenuItems,
-@@ -1333,16 +1334,30 @@
-       openProjectSettings(projectGroup);
-     },
-   );
+@@ -1442,16 +1442,28 @@
+       );
+     setDraggedProjectKey(null);
+   });
 -  const startThreadInProjectFolder = useStableCallback((group: SidebarProjectSnapshot) => {
 -    if (isMobile) setOpenMobile(false);
 -    const [entry] = buildSidebarProjectPickerEntries({
@@ -2364,8 +2296,6 @@
 +  const openDashboard = useStableCallback((group: SidebarProjectSnapshot) => {
 +    const target = projectTargets.get(group.projectKey);
 +    if (!target) return;
-+    suppressNextScopeChangeRef.current = true;
-+    dispatchProjectScopeMenu({ type: "open-changed", open: false });
 +    setDashboard({
 +      project: scopeProjectRef(target.environmentId, target.id),
 +      name: group.displayName,
@@ -2376,10 +2306,10 @@
 +  const startThreadInProjectFolder = useStableCallback((group: SidebarProjectSnapshot) => {
 +    if (isMobile) setOpenMobile(false);
 +    const target = projectTargets.get(group.projectKey) ?? group;
-     void handleNewThread(scopeProjectRef(target.environmentId, target.id));
+     void handleNewThread(readNewThreadProjectRef(scopeProjectRef(target.environmentId, target.id)));
    });
    const handleProjectFolderContextMenu = useStableCallback(
-@@ -1350,6 +1365,7 @@
+@@ -1459,6 +1471,7 @@
        group: SidebarProjectSnapshot,
        position: { x: number; y: number },
        source: ContextMenuSource,
@@ -2387,7 +2317,7 @@
      ) => {
        const api = readLocalApi();
        if (!api) return;
-@@ -1358,6 +1374,7 @@
+@@ -1467,6 +1480,7 @@
            api.contextMenu.show(
              [
                { id: "new-thread", label: gt`New thread` },
@@ -2395,7 +2325,7 @@
                { id: "copy-path", label: gt`Copy path` },
                ...(canPinProject(group)
                  ? [
-@@ -1384,6 +1401,9 @@
+@@ -1493,6 +1507,9 @@
            case "unpin":
              setProjectGroupPinned(group, clicked.value === "pin");
              return;
@@ -2405,82 +2335,16 @@
            case "project-settings":
              openProjectSettings(group);
              return;
-@@ -3253,6 +3273,7 @@
+@@ -3899,6 +3916,7 @@
    return (
      <SidebarFolderDrop>
        <SidebarChromeHeader isElectron={isElectron} />
 +      {dashboard && <ProjectDashboard target={dashboard} onClose={() => setDashboard(null)} />}
        <SidebarContent
          ref={sidebarContentRef}
-         className="min-h-full"
-@@ -3371,6 +3392,20 @@
-                         }
-                         const scopeKey = highlightedProjectScopeKeyRef.current;
-                         const project = scopeKey ? projectGroupByScopeKey.get(scopeKey) : null;
-+                        if (project && event.altKey && event.key === "Enter") {
-+                          const row = event.currentTarget.getAttribute("aria-activedescendant");
-+                          const action =
-+                            row &&
-+                            document
-+                              .getElementById(row)
-+                              ?.querySelector<HTMLButtonElement>("[data-open-dashboard]");
-+                          if (action) {
-+                            event.preventDefault();
-+                            event.stopPropagation();
-+                            action.click();
-+                            return;
-+                          }
-+                        }
-                         // The thread pin shortcut pins the highlighted project here.
-                         if (
-                           project &&
-@@ -3473,19 +3508,31 @@
-                                   ) : null
-                                 }
-                                 settings={
--                                  <Button
--                                    size="icon-xs"
--                                    variant="ghost-muted"
--                                    tabIndex={-1}
--                                    aria-hidden="true"
--                                    title={gt`Project settings for ${{ project: project.displayName }}`}
--                                    onPointerDown={(event) => event.stopPropagation()}
--                                    onClick={(event) => {
--                                      void handleProjectSettings(event, project);
--                                    }}
--                                  >
--                                    <SettingsIcon className="size-3.5" />
--                                  </Button>
-+                                  <>
-+                                    <span className="flex empty:hidden pointer-coarse:me-4">
-+                                      <DashboardEntry
-+                                        environmentId={
-+                                          projectTargets.get(project.projectKey)?.environmentId ??
-+                                          null
-+                                        }
-+                                        name={project.displayName}
-+                                        onOpen={() => openDashboard(project)}
-+                                      />
-+                                    </span>
-+                                    <Button
-+                                      size="icon-xs"
-+                                      variant="ghost-muted"
-+                                      tabIndex={-1}
-+                                      aria-hidden="true"
-+                                      title={gt`Project settings for ${{ project: project.displayName }}`}
-+                                      onPointerDown={(event) => event.stopPropagation()}
-+                                      onClick={(event) => {
-+                                        void handleProjectSettings(event, project);
-+                                      }}
-+                                    >
-+                                      <SettingsIcon className="size-3.5" />
-+                                    </Button>
-+                                  </>
-                                 }
-                               />
-                             ) : (
-@@ -3854,6 +3901,9 @@
-                               hiddenThreads={folder.hiddenThreads}
+         className={cn(
+@@ -4463,10 +4481,13 @@
+                               onDropProject={dropProject}
                                onToggle={toggleProjectFolder}
                                onNewThread={startThreadInProjectFolder}
 +                              dashboardEnvironmentId={
@@ -2489,25 +2353,30 @@
                                onContextMenu={handleProjectFolderContextMenu}
                              />,
                            );
+-                          for (const thread of folder.threads) {
++                          for (const thread of visible) {
+                             items.push(renderThreadRow(thread, "active", folderRow));
+                           }
+                           if (showMore || folder.canShowLess) {
 --- a/apps/web/src/components/chat/HtmlRenderFrame.tsx
 +++ b/apps/web/src/components/chat/HtmlRenderFrame.tsx
-@@ -9,6 +9,7 @@
+@@ -15,6 +15,7 @@
  import { Maximize2Icon } from "lucide-react";
- import { useEffect, useState } from "react";
+ import { type ComponentProps, useEffect, useState } from "react";
 
 +import { DashboardPinButton } from "~/DashboardPinButton";
  import { useAssetUrlRefresh } from "~/assets/assetUrls";
  import { useLongLivedAssetUrl } from "~/assets/longLivedAssetUrls";
-
-@@ -37,6 +38,7 @@
- export function HtmlRenderFrame(props: {
+ import { useOpenAssetUrlState } from "~/assets/openAssetUrl";
+@@ -63,6 +64,7 @@
+     | undefined;
    readonly environmentId: EnvironmentId;
    readonly htmlRender: HtmlRenderReference;
 +  readonly dashboard?: boolean;
    readonly threadRef: ScopedThreadRef | undefined;
    readonly onFullscreenChange?: (fullscreen: boolean) => void;
  }) {
-@@ -99,38 +101,52 @@
+@@ -134,39 +136,52 @@
              }}
              onFullscreenChange={onFullscreenChange}
            />
@@ -2523,8 +2392,9 @@
 -                      loaded !== null && loaded.expiresAt - Date.now() > MIN_URL_LIFE_MS
 -                        ? src
 -                        : await refresh().catch(() => null);
--                    if (url !== null) setExpandedSrc(url);
--                    else
+-                    if (url !== null) {
+-                      setExpandedSrc(previewSrc(url, true));
+-                    } else
 -                      toastManager.add({
 -                        type: "error",
 -                        title: gt`Page unavailable`,
@@ -2566,7 +2436,7 @@
 +                        loaded !== null && loaded.expiresAt - Date.now() > MIN_URL_LIFE_MS
 +                          ? src
 +                          : await refresh().catch(() => null);
-+                      if (url !== null) setExpandedSrc(url);
++                      if (url !== null) setExpandedSrc(previewSrc(url, true));
 +                      else
 +                        toastManager.add({
 +                          type: "error",
@@ -2588,12 +2458,12 @@
 +            </div>
 +          )}
            {expandedSrc !== null ? (
-             <HtmlRenderDialog
-               src={expandedSrc}
+             <ExpandedHtmlRender
+               environmentId={props.environmentId}
 --- /dev/null
 +++ b/apps/web/src/components/chat/PiContextInspector.browser.test.tsx
 @@ -0,0 +1,65 @@
-+import type { PiContextUsage } from "@t3tools/contracts";
++import type { PiContextUsage } from "@t3tools/contracts/orchestrationV2";
 +import { expect, it } from "vite-plus/test";
 +import { page, userEvent } from "vite-plus/test/browser";
 +import "../../index.css";
@@ -2660,9 +2530,10 @@
 +});
 --- /dev/null
 +++ b/apps/web/src/components/chat/PiContextInspector.tsx
-@@ -0,0 +1,567 @@
+@@ -0,0 +1,568 @@
 +import type { ThreadStructure } from "@t3tools/client-runtime/state/models";
-+import type { MessageId, PiContextUsage } from "@t3tools/contracts";
++import type { MessageId } from "@t3tools/contracts/baseSchemas";
++import type { PiContextUsage } from "@t3tools/contracts/orchestrationV2";
 +import { useGT, useLocale, useMessages } from "gt-react";
 +import {
 +  ArrowUpRightIcon,
@@ -3228,47 +3099,94 @@
 +    </Dialog>
 +  );
 +}
---- a/apps/web/src/components/chat/PiContextRow.test.tsx
+--- /dev/null
 +++ b/apps/web/src/components/chat/PiContextRow.test.tsx
-@@ -47,4 +47,5 @@
-   expect(summary.replace(/<[^>]+>/g, "")).not.toContain("%");
-   expect(html).toContain("System prompt");
-   expect(html).toContain("114k");
+@@ -0,0 +1,51 @@
++import type { PiContextUsage } from "@t3tools/contracts/orchestrationV2";
++import { renderToStaticMarkup } from "react-dom/server";
++import { expect, it } from "vite-plus/test";
++import { PiContextRow } from "./PiContextRow";
++
++const usage: PiContextUsage = {
++  version: 1, tokens: 158000, contextWindow: 272000, toolCount: 12,
++  parts: { system: 20000, tools: 5000, history: 90000, results: 38000, summaries: 5000, other: 0 },
++  active: 85, history: 473, autoCompact: false,
++};
++
++it.each([
++  [0.1, "emerald"],
++  [49.9, "emerald"],
++  [50, "amber"],
++  [50.1, "amber"],
++  [79.9, "amber"],
++  [80, "amber"],
++  [80.1, "red"],
++  [90, "red"],
++  [99.9, "red"],
++  [100, "red"],
++  [110, "red"],
++] as const)(
++  "renders the Usage icon and colored meter at %s percent", (used, color) => {
++    const html = renderToStaticMarkup(<PiContextRow usage={{ ...usage, tokens: used * 10, contextWindow: 1000 }} />);
++    const summary = html.split("</summary>")[0]!;
++    expect(summary).toContain("lucide-chart-no-axes-column");
++    expect(summary).toContain("bg-" + color + "-500");
++    expect(summary).toContain("width:max(" + Math.min(100, used) + "%, 6px)");
++  },
++);
++
++it.each([0, null])("leaves the track empty for %s tokens", (tokens) => {
++  const html = renderToStaticMarkup(<PiContextRow usage={{ ...usage, tokens }} />);
++  const summary = html.split("</summary>")[0]!;
++  expect(summary).toContain("lucide-chart-no-axes-column");
++  expect(summary).toContain("h-[3px]");
++  expect(summary).not.toContain("width:max(");
++});
++
++it("uses a collapsed native disclosure with counts in its summary", () => {
++  const html = renderToStaticMarkup(<PiContextRow usage={usage} />);
++  expect(html).not.toContain("<details open");
++  const summary = html.split("</summary>")[0]!;
++  expect(summary).toMatch(/lucide-chart-no-axes-column.*h-\[3px\].*158k \/ 272k/);
++  expect(summary.replace(/<[^>]+>/g, "")).not.toContain("%");
++  expect(html).toContain("System prompt");
++  expect(html).toContain("114k");
 +  expect(html).toContain("Inspect context");
- });
---- a/apps/web/src/components/chat/PiContextRow.tsx
++});
+--- /dev/null
 +++ b/apps/web/src/components/chat/PiContextRow.tsx
-@@ -1,11 +1,20 @@
--import type { PiContextUsage } from "@t3tools/contracts";
--import { ChartNoAxesColumnIcon } from "lucide-react";
-+import type { MessageId, PiContextUsage } from "@t3tools/contracts";
+@@ -0,0 +1,129 @@
++import type { MessageId } from "@t3tools/contracts/baseSchemas";
++import type { PiContextUsage } from "@t3tools/contracts/orchestrationV2";
 +import type { ThreadStructure } from "@t3tools/client-runtime/state/models";
 +import { lazy, Suspense, useState } from "react";
 +import { ChartNoAxesColumnIcon, ChevronRightIcon } from "lucide-react";
- import { formatContextWindowTokens } from "../../lib/contextWindow";
--import { THREAD_DETAILS_PANEL_ICON_CLASS, THREAD_DETAILS_PANEL_ROW_CLASS } from "./threadDetailsPanelStyles";
++import { getFormattingLocale } from "../../i18n/runtime";
++import { formatContextWindowTokens } from "../../lib/contextWindow";
 +import {
 +  THREAD_DETAILS_PANEL_ICON_CLASS,
 +  THREAD_DETAILS_PANEL_ROW_CLASS,
 +} from "./threadDetailsPanelStyles";
-
- const categories = [
--  ["system", "System prompt"], ["tools", "Tool definitions"], ["history", "Messages"],
--  ["results", "Tool results"], ["summaries", "Summaries"], ["other", "Other"],
++
++const categories = [
 +  ["system", "System prompt"],
 +  ["tools", "Tool definitions"],
 +  ["history", "Messages"],
 +  ["results", "Tool results"],
 +  ["summaries", "Summaries"],
 +  ["other", "Other"],
- ] as const;
-
- function tokens(value: number | null) {
-@@ -18,40 +27,101 @@
-   return "bg-red-500";
- }
-
--export function PiContextRow({ usage }: { readonly usage: PiContextUsage }) {
++] as const;
++
++function tokens(value: number | null) {
++  return value === null ? "—" : formatContextWindowTokens(value, getFormattingLocale());
++}
++
++function meterColor(percent: number) {
++  if (percent < 50) return "bg-emerald-500";
++  if (percent <= 80) return "bg-amber-500";
++  return "bg-red-500";
++}
++
 +const Inspector = lazy(() => import("./PiContextInspector"));
 +
 +export function PiContextRow({
@@ -3281,23 +3199,14 @@
 +  readonly onJump?: (id: MessageId) => void;
 +}) {
 +  const [open, setOpen] = useState(false);
-   const capacity = usage.contextWindow;
--  const percent = usage.tokens !== null && capacity !== null && capacity > 0
--    ? Math.min(100, 100 * usage.tokens / capacity) : null;
--  const free = capacity === null || usage.tokens === null ? null : Math.max(0, capacity - usage.tokens);
++  const capacity = usage.contextWindow;
 +  const percent =
 +    usage.tokens !== null && capacity !== null && capacity > 0
 +      ? Math.min(100, (100 * usage.tokens) / capacity)
 +      : null;
 +  const free =
 +    capacity === null || usage.tokens === null ? null : Math.max(0, capacity - usage.tokens);
-   return (
--    <details className="px-2 py-1.5">
--      <summary title="Context window" className={THREAD_DETAILS_PANEL_ROW_CLASS + " flex cursor-pointer list-none items-center focus-visible:outline-ring [&::-webkit-details-marker]:hidden"}>
--        <span className="sr-only">Pi context window, tokens used / capacity </span>
--        <ChartNoAxesColumnIcon aria-hidden className={THREAD_DETAILS_PANEL_ICON_CLASS} />
--        <span aria-hidden className="relative h-[3px] min-w-0 flex-1 overflow-hidden rounded-full bg-muted-foreground/30 dark:bg-muted-foreground/20">
--          {percent !== null && percent > 0 ? (
++  return (
 +    <>
 +      <details className="group/context px-2 py-1.5">
 +        <summary
@@ -3317,29 +3226,7 @@
 +          >
 +            <span className="sr-only">Inspect context, tokens used / capacity </span>
 +            <ChartNoAxesColumnIcon aria-hidden className={THREAD_DETAILS_PANEL_ICON_CLASS} />
-             <span
--              className={"absolute inset-y-0 left-0 rounded-full " + meterColor(percent)}
--              style={{ width: `max(${percent}%, 6px)` }}
--            />
--          ) : null}
--        </span>
--        <span className="whitespace-nowrap text-end text-xs tabular-nums">{tokens(usage.tokens)} / {tokens(capacity)}</span>
--      </summary>
--      <div className="space-y-1.5 px-2.5 pt-1.5 pb-2 text-xs text-muted-foreground">
--        <dl className="grid grid-cols-[1fr_auto_auto] items-baseline gap-x-2 gap-y-1 tabular-nums">
--          {categories.map(([key, label]) => (
--            <div key={key} className="col-span-3 grid grid-cols-subgrid">
--              <dt>{label}{key === "tools" ? " (" + usage.toolCount + ")" : ""}</dt>
--              <dd className="text-end">≈{tokens(usage.parts[key])}</dd>
--              <dd className="text-end">{capacity ? Math.round(100 * usage.parts[key] / capacity) + "%" : "—"}</dd>
--            </div>
--          ))}
--          <dt>Free</dt><dd className="text-end">{tokens(free)}</dd>
--          <dd className="text-end">{free !== null && capacity ? Math.round(100 * free / capacity) + "%" : "—"}</dd>
--        </dl>
--        <p>Shares of window · {usage.active} active / {usage.history} entries · auto-compact {usage.autoCompact ? "on" : "off"}</p>
--      </div>
--    </details>
++            <span
 +              aria-hidden
 +              className="relative h-[3px] min-w-0 flex-1 overflow-hidden rounded-full bg-muted-foreground/30 dark:bg-muted-foreground/20"
 +            >
@@ -3396,33 +3283,47 @@
 +        </Suspense>
 +      ) : null}
 +    </>
-   );
- }
++  );
++}
 --- a/apps/web/src/components/chat/ThreadDetailsPanel.tsx
 +++ b/apps/web/src/components/chat/ThreadDetailsPanel.tsx
-@@ -32,6 +32,9 @@
+@@ -1,7 +1,8 @@
+-import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+ import type { EditorId } from "@t3tools/contracts/editor";
+-import type { ResolvedKeybindingsConfig } from "@t3tools/contracts/keybindings";
++import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+ import type { ProjectScript } from "@t3tools/contracts/project";
++import type { PiContextUsage } from "@t3tools/contracts/orchestrationV2";
++import type { ResolvedKeybindingsConfig } from "@t3tools/contracts/keybindings";
+
+ import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+ import { isScratchProject } from "@t3tools/client-runtime/state/projects";
+@@ -26,6 +27,10 @@
+   ThreadDetailsUsage,
    type ThreadDetailsUsageInput,
  } from "./ThreadDetailsUsage";
- import { PiContextRow } from "./PiContextRow";
++import { PiContextRow } from "./PiContextRow";
 +import type { ThreadStructure } from "@t3tools/client-runtime/state/models";
 +import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 +import { requestThreadMessageJump } from "../../threadMessageJump";
  import { ThreadDetailsTasks } from "./ThreadDetailsTasks";
  import type { TaskListPlan } from "../../session-logic";
  import { ThreadDetailsItemsMenuItems } from "./ThreadDetailsItemsMenu";
-@@ -100,6 +103,7 @@
+@@ -99,6 +104,8 @@
+   onUpdateProjectScript: ComponentProps<typeof ProjectScriptsControl>["onUpdateScript"];
    onDeleteProjectScript: (scriptId: string) => Promise<ProjectScriptActionResult>;
    usage: ThreadDetailsUsageInput;
-   piContext: PiContextUsage | undefined;
++  piContext: PiContextUsage | undefined;
 +  piProjection?: ThreadStructure | null;
    taskList: TaskListPlan | null;
  }
 
-@@ -319,7 +323,15 @@
+@@ -353,7 +360,17 @@
+             />
            ) : null,
            context:
-             visible.context && props.piContext ? (
--              <PiContextRow key={`${props.environmentId}:${props.threadId}`} usage={props.piContext} />
+-            visible.context && props.usage.contextWindow ? (
++            visible.context && props.piContext ? (
 +              <PiContextRow
 +                key={scopedThreadKey(activeThreadRef)}
 +                usage={props.piContext}
@@ -3432,12 +3333,13 @@
 +                  requestThreadMessageJump(scopedThreadKey(activeThreadRef), id);
 +                }}
 +              />
-             ) : visible.context && props.usage.contextWindow ? (
++            ) : visible.context && props.usage.contextWindow ? (
                <ThreadDetailsContext usage={props.usage.contextWindow} />
              ) : null,
+           machineLoad: visible.machineLoad ? (
 --- a/apps/web/src/components/chat/TimelineAssistantRows.tsx
 +++ b/apps/web/src/components/chat/TimelineAssistantRows.tsx
-@@ -14,6 +14,7 @@
+@@ -30,6 +30,7 @@
  import { HtmlRenderFrame } from "./HtmlRenderFrame";
  import { McpAppFrame } from "./McpAppFrame";
  import { readResponseSubagents, useAssistantMessageText } from "../../state/entities";
@@ -3445,7 +3347,7 @@
  import { MessageCopyButton } from "./MessageCopyButton";
  import { AssistantCitationSource } from "./AssistantCitationSource";
  import { resolveAssistantMessageCopyState } from "./MessagesTimeline.logic";
-@@ -236,6 +237,13 @@
+@@ -305,6 +306,13 @@
        {projectedItem?.item.type === "assistant_message" ? (
          <AssistantForkButton projectedItem={projectedItem} />
        ) : null}
@@ -3461,18 +3363,17 @@
        ) : null}
 --- a/apps/web/src/components/sidebar/SidebarProjectFolderHeader.tsx
 +++ b/apps/web/src/components/sidebar/SidebarProjectFolderHeader.tsx
-@@ -1,7 +1,8 @@
- import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
+@@ -2,6 +2,8 @@
  import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
  import { groupIconFallbacks } from "@t3tools/client-runtime/state/project-grouping";
--import type { ContextMenuSource } from "@t3tools/contracts";
-+import type { ContextMenuSource, EnvironmentId } from "@t3tools/contracts";
+ import type { ContextMenuSource } from "@t3tools/contracts/ipc";
++import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 +import { useDashboardAccess } from "../../useDashboard";
- import { ChevronDownIcon, PlusIcon } from "lucide-react";
+ import { ChevronDownIcon, PinIcon, PlusIcon } from "lucide-react";
  import { msg, T, useGT, useMessages, Var } from "gt-react";
- import { memo } from "react";
-@@ -45,15 +46,18 @@
-   hiddenThreads: readonly EnvironmentThreadShell[];
+ import { memo, useState } from "react";
+@@ -56,15 +58,18 @@
+   onDropProject: (group: SidebarProjectSnapshot) => void;
    onToggle: (group: SidebarProjectSnapshot) => void;
    onNewThread: (group: SidebarProjectSnapshot) => void;
 +  dashboardEnvironmentId: EnvironmentId | null;
@@ -3487,25 +3388,97 @@
    const m = useMessages();
    const { group, collapsed, hiddenThreads } = props;
 +  const canOpenDashboard = useDashboardAccess(props.dashboardEnvironmentId);
-   const rowId = sidebarFolderRowId(group.projectKey);
-   const localLastVisitedAtById = useUiStateStore((state) => state.threadLastVisitedAtById);
-   const hasHiddenThreads = hiddenThreads.length > 0;
-@@ -87,6 +91,7 @@
+   const [dragOver, setDragOver] = useState(false);
+   const [cutOffName, setCutOffName] = useState<string | null>(null);
+   const canDrop =
+@@ -135,6 +140,7 @@
              group,
              { x: event.clientX, y: event.clientY },
              contextMenuSourceOf(event),
 +            canOpenDashboard,
            );
          }}
-         className="flex h-8 w-full cursor-pointer items-center gap-2.5 rounded-(--control-radius) px-(--sidebar-row-content-inset) text-left outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+         className="flex h-8 w-full cursor-pointer [&[draggable=true]]:cursor-grab items-center gap-2.5 rounded-(--control-radius) px-(--sidebar-row-content-inset) text-left outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring data-thread-move-over:bg-sidebar-row-hover data-thread-move-over:ring-1 data-thread-move-over:ring-inset data-thread-move-over:ring-primary/70"
+--- a/apps/web/src/components/sidebar/SidebarProjectScopeMenu.tsx
++++ b/apps/web/src/components/sidebar/SidebarProjectScopeMenu.tsx
+@@ -18,6 +18,7 @@
+ import { useOrderWhileOpen } from "~/hooks/useOrderWhileOpen";
+ import { useProjectPin } from "~/hooks/useProjectGroupUpdate";
+ import { shortcutLabelForCommand } from "~/keybindings";
++import { DashboardEntry } from "~/ProjectDashboard";
+ import type { SidebarProjectSnapshot } from "~/sidebarProjectGrouping";
+ import { textDirection } from "~/textDirection";
+ import { SidebarEnvironmentFilter } from "./SidebarEnvironmentFilter";
+@@ -78,6 +79,8 @@
+   readonly keybindings: ResolvedKeybindingsConfig;
+   readonly onSetProjectScopeKeys: (keys: readonly string[]) => void;
+   readonly onToggleProjectScopeKey: (key: string) => void;
++  readonly projectTargets: ReadonlyMap<string, { readonly environmentId: EnvironmentId } | null>;
++  readonly onOpenDashboard: (projectGroup: SidebarProjectSnapshot) => void;
+   readonly onOpenProjectSettings: (projectGroup: SidebarProjectSnapshot) => void;
+   readonly onOpenAddProject: () => void;
+ }
+@@ -100,6 +103,8 @@
+   keybindings,
+   onSetProjectScopeKeys,
+   onToggleProjectScopeKey,
++  projectTargets,
++  onOpenDashboard,
+   onOpenProjectSettings,
+   onOpenAddProject,
+ }: SidebarProjectScopeMenuProps) {
+@@ -339,6 +344,16 @@
+             }
+             const scopeKey = combobox.getHighlightedKey();
+             const project = scopeKey ? projectGroupByScopeKey.get(scopeKey) : null;
++            if (project && event.altKey && event.key === "Enter") {
++              const row = event.currentTarget.getAttribute("aria-activedescendant");
++              const action = row && event.currentTarget.ownerDocument.getElementById(row)?.querySelector<HTMLButtonElement>("[data-open-dashboard]");
++              if (action) {
++                event.preventDefault();
++                event.stopPropagation();
++                action.click();
++                return;
++              }
++            }
+             // The thread pin shortcut pins the highlighted project here.
+             if (
+               project &&
+@@ -458,6 +473,18 @@
+                       ) : null
+                     }
+                     settings={
++                      <>
++                      <span className="flex empty:hidden pointer-coarse:me-4">
++                        <DashboardEntry
++                          environmentId={projectTargets.get(project.projectKey)?.environmentId ?? null}
++                          name={project.displayName}
++                          onOpen={() => {
++                            suppressNextScopeChangeRef.current = true;
++                            dispatchMenu({ type: "open-changed", open: false });
++                            onOpenDashboard(project);
++                          }}
++                        />
++                      </span>
+                       <Button
+                         size="icon-xs"
+                         variant="ghost-muted"
+@@ -471,6 +498,7 @@
+                       >
+                         <SettingsIcon className="size-3.5" />
+                       </Button>
++                      </>
+                     }
+                   />
+                 ) : (
 --- a/apps/web/src/i18n/translations/zh.json
 +++ b/apps/web/src/i18n/translations/zh.json
-@@ -20905,5 +20905,49 @@
-         "other": ["此筛选之外还有 ", ["count"], " 个在等待。"]
-       }
-     ]
--  ]
-+  ],
+@@ -12311,5 +12311,49 @@
+   "b6a3887f9f88accc": ["不一致 · 已连接 ", ["count"], " / ", ["total"]],
+   "48f84d1e9a268072": ["不一致 · 已登录 ", ["count"], " / ", ["total"]],
+   "e093287cf174e3bb": "无权更改",
+-  "2b2a670d42a82cb0": "已关闭"
++  "2b2a670d42a82cb0": "已关闭",
 +  "9c8ca94450893b87": "折线图",
 +  "0e0e4ff7bcb6f72f": "柱状图",
 +  "45befddbe5a8053c": "无法打开链接",

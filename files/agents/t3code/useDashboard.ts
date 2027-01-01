@@ -1,24 +1,16 @@
 import { useRef, useState } from "react";
 import * as Equal from "effect/Equal";
-import {
-  AuthFilesystemReadScope,
-  AuthOrchestrationReadScope,
-  AuthSettingsWriteScope,
-  type BoardCard,
-  type BoardSource,
-  type DashboardChange,
-  type DashboardResult,
-  type EnvironmentId,
-  type ProjectId,
-  type ScopedThreadRef,
-} from "@t3tools/contracts";
+import { AuthFilesystemReadScope, AuthOrchestrationReadScope, AuthSettingsWriteScope } from "@t3tools/contracts/auth";
+import { type BoardCard, type BoardSource, type DashboardChange, type DashboardResult } from "@t3tools/contracts/projectDashboard";
+import { type EnvironmentId, type ProjectId } from "@t3tools/contracts/baseSchemas";
+import { type ScopedThreadRef } from "@t3tools/contracts/environment";
 import { useServerConfigs, useThreadShell } from "./state/entities";
 import { useEnvironmentScope } from "./state/session";
 import { serverEnvironment } from "./state/server";
 import { useAtomCommand } from "./state/use-atom-command";
 import { useEnvironmentQuery } from "./state/query";
 
-export type { BoardCard, BoardContent, BoardSource } from "@t3tools/contracts";
+export type { BoardCard, BoardContent, BoardSource } from "@t3tools/contracts/projectDashboard";
 export type BoardProject = { readonly environmentId: EnvironmentId; readonly projectId: ProjectId };
 type Action = DashboardChange["action"];
 const empty: readonly BoardCard[] = [];

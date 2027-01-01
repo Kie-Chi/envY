@@ -1,444 +1,15 @@
---- a/packages/client-runtime/src/draftSync.ts
-+++ b/packages/client-runtime/src/draftSync.ts
-@@ -93,10 +93,33 @@
-   read: () => DraftLocal | null;
-   save: (stamp: DraftStamp, text?: string) => void;
-   // Stage downloads privately. Commit the entire editor only after checking both versions again.
--  prepare?: (draft: DraftContent, signal: AbortSignal) => Promise<(stamp: DraftStamp) => void>;
-+  prepare?: (draft: DraftContent, signal: AbortSignal) => Promise<(stamp: DraftStamp | undefined) => void>;
-   subscribe: (change: () => void) => () => void;
-   newId: () => string;
- };
-+export async function appendHandoff(source: DraftSource, incoming: DraftContent, request: AbortController) {
-+  const local = source.read();
-+  if (!local || !source.prepare) return "busy";
-+  const duplicateText = !incoming.text || local.text === incoming.text || local.text.endsWith("\n\n" + incoming.text);
-+  const merged = combine(local, duplicateText ? { ...incoming, text: "" } : incoming);
-+  if (same(local, merged)) return "duplicate";
-+  if (merged.text.length > 32768) return "tooLong";
-+  if (!validDraft(merged.text, merged.attachments)) return "invalid";
-+  try {
-+    const commit = await source.prepare(merged, request.signal);
-+    const live = source.read();
-+    if (request.signal.aborted || !live || !same(local, live) || local.stamp !== live.stamp) {
-+      request.abort();
-+      return "busy";
-+    }
-+    commit(local.stamp);
-+    return "added";
-+  } catch {
-+    request.abort();
-+    return "expired";
-+  }
-+}
-+
- export type DraftStatus =
-   | { state: "offline" | "syncing" | "synced" | "paused" | "limit" }
-   | { state: "conflict"; local: DraftContent; remote: SharedDraft; canCombine: boolean };
---- a/packages/client-runtime/src/progress.test.ts
-+++ b/packages/client-runtime/src/progress.test.ts
-@@ -1,3 +1,5 @@
-+import { activityCommandLabel } from "./work-log/turnActivity.ts";
-+import { scopedThreadKey } from "./environment/scoped.ts";
- import { DateTime } from "effect";
- import { describe, expect, it, vi, onTestFinished } from "vite-plus/test";
- import {
-@@ -28,6 +30,7 @@
-   threadLabel,
-   readingPosition,
-   receiveTransfer,
-+  appendHandoff,
-   createDraftSync,
-   draftBase,
-   deliveredDraft,
-@@ -124,6 +127,26 @@
-     onTestFinished(() => { stop(); vi.clearAllTimers(); vi.useRealTimers(); });
-     return { ...sync, local, write, prepare, stop, status: () => status };
-   }
-+  it("keeps the local editor and deduplicates handoff files without creating a sync version", async () => {
-+    let local: DraftLocal = { text: "local", stamp: undefined, attachments: [photo] };
-+    const source: DraftSource = {
-+      read: () => local, newId: () => "unused", save: vi.fn(), subscribe: () => () => {},
-+      prepare: async (content) => (stamp) => { local = { ...content, stamp }; },
-+    };
-+    const mixed = { text: "remote", attachments: [photo, report] };
-+    expect(await appendHandoff(source, mixed, new AbortController())).toBe("added");
-+    expect(local).toEqual({ text: "local\n\nremote", attachments: [photo, report], stamp: undefined });
-+    expect(await appendHandoff(source, mixed, new AbortController())).toBe("duplicate");
-+    const controller = new AbortController();
-+    const pending = appendHandoff(source, { text: "new", attachments: [report] }, controller);
-+    local = { ...local, text: "changed" };
-+    expect(await pending).toBe("busy");
-+    expect(controller.signal.aborted).toBe(true);
-+    expect(local.text).toBe("changed");
-+    expect(await appendHandoff({ ...source, prepare: async () => { throw new Error("gone"); } },
-+      mixed, new AbortController())).toBe("expired");
-+    expect(local.text).toBe("changed");
-+  });
-   it("publishes attachment-only edits, resolves conflicts by id and observes a peer clear", async () => {
-     const device = withFiles();
-     device.receive(snapshot(0, ""));
-@@ -372,6 +395,22 @@
-     run,
-   );
-
-+it("summarizes multiline and long commands without losing the final argument", () => {
-+  expect(activityCommandLabel("pwd")).toBe("pwd");
-+  expect(activityCommandLabel("echo start\r\n\r\nexit 3\r\n")).toBe("3 lines · echo start … exit 3");
-+  const label = activityCommandLabel("rg " + "🔎".repeat(100) + " --fixed-strings");
-+  expect(label).toMatch(/^rg .* … .* --fixed-strings$/);
-+  expect(label).not.toMatch(/[\ud800-\udfff]/u);
-+});
-+
-+it("keeps the latest revision per execution, preserving reruns of the same command", () => {
-+  const start = { ...base, threadId: "t" };
-+  const ended = { ...start, updatedAt: time(3000), status: "failed", exitCode: 7 };
-+  const stats = data(start, ended, start, { ...base, id: "retry" });
-+  expect(stats.commands).toBe("2");
-+  expect(stats.log).toEqual([ended, { ...base, id: "retry" }]);
-+});
-+
- describe("Turn report", () => {
-   const previous = {
-     ...run,
-@@ -649,7 +688,7 @@
-   expect(sections.map((section) => section.rows.length)).toEqual([1, 1, 1]);
- });
- 
--it("uses the same page for rendering and marking results across groups", () => {
-+it("only marks visible successful results in a batch", () => {
-   const row = (status: string, index: number) =>
-     ({
-       id: status + index,
-@@ -672,28 +711,26 @@
-     [5, 7],
-     [5, 7],
-   ]);
--  expect(first.unread).toEqual([...first.groups[1]!.rows, ...first.groups[2]!.rows]);
-+  expect(first.unread).toEqual(first.groups[2]!.rows);
-   expect(first.unread.map((r) => r.id)).toEqual([
--    "failed0",
--    "failed1",
--    "failed2",
--    "failed3",
--    "failed4",
-     "completed0",
-     "completed1",
-     "completed2",
-     "completed3",
-     "completed4",
-   ]);
-+  const pinned = new Map(first.groups.flatMap((group) => group.rows).map((r, i) => [
-+    scopedThreadKey({ environmentId: r.environmentId, threadId: r.id }), i,
-+  ]));
-+  const fresh = { ...row("completed", 9), updatedAt: "2030-01-01T00:00:00Z" };
-+  expect(catchUpPage([fresh, ...rows], 5, pinned).unread).toEqual(first.unread);
-   const expanded = catchUpPage(rows, 10);
-   expect(expanded.more).toBe(false);
--  expect(expanded.unread).toHaveLength(14);
-+  expect(expanded.unread).toHaveLength(7);
-   const afterVisit = rows.map((r) =>
-     first.unread.includes(r) ? { ...r, lastVisitedAt: begin } : r,
-   );
-   expect(catchUpPage(afterVisit, 5).unread.map((r) => r.id)).toEqual([
--    "failed5",
--    "failed6",
-     "completed5",
-     "completed6",
-   ]);
---- a/packages/client-runtime/src/progress.ts
-+++ b/packages/client-runtime/src/progress.ts
-@@ -1,4 +1,5 @@
--import { formatActivityDuration as duration } from "./work-log/turnActivity.ts";
-+import { formatActivityDuration as duration, uniqueExecutions } from "./work-log/turnActivity.ts";
-+import { scopedThreadKey } from "./environment/scoped.ts";
- import { commandProgress } from "@t3tools/shared/toolOutput";
- import {
-   isListedThreadLineage,
-@@ -95,9 +96,12 @@
- }
-
- export function report(p: ThreadStructure, run: Run, history?: ReportHistory) {
--  const entries = p.turnItems
--    .filter((item) => item.runId === run.id && !item.toolNonExecutionKind)
--    .sort((a, b) => a.ordinal - b.ordinal);
-+  const entries = uniqueExecutions(
-+    p.turnItems
-+      .filter((item) => item.runId === run.id && !item.toolNonExecutionKind)
-+      .sort((a, b) => a.ordinal - b.ordinal),
-+    (item) => item.type === "command_execution" ? item : undefined,
-+  );
-   const commands = entries.filter((item) => item.type === "command_execution");
-   const calls = entries.filter((item) => tools.has(item.type));
-   const pending = entries.some(
-@@ -241,7 +245,7 @@
-   );
- }
- 
--function needsInput(thread: EnvironmentThreadShell) {
-+export function needsInput(thread: EnvironmentThreadShell) {
-   return (
-     thread.hasPendingApprovals ||
-     thread.hasPendingUserInput ||
-@@ -333,16 +337,24 @@
-   return sections;
- }
- 
--export function catchUpPage(threads: readonly EnvironmentThreadShell[], limit: number) {
--  const groups = catchUp(threads).map(({ title, rows }) => ({
--    title,
--    total: rows.length,
--    rows: rows.slice(0, limit),
--  }));
-+export function catchUpPage(
-+  threads: readonly EnvironmentThreadShell[],
-+  limit: number,
-+  order?: ReadonlyMap<string, number>,
-+) {
-+  const groups = catchUp(threads).map(({ title, rows }) => {
-+    if (order?.size) {
-+      const rank = (row: EnvironmentThreadShell) => order.get(scopedThreadKey({environmentId: row.environmentId, threadId: row.id})) ?? Infinity;
-+      rows.sort((a, b) => rank(a) - rank(b));
-+    }
-+    return { title, total: rows.length, rows: rows.slice(0, limit) };
-+  });
-   return {
-     groups,
-     count: groups.reduce((n, group) => n + group.total, 0),
--    unread: groups.flatMap(({ rows }) => rows.filter((row) => resultVisit(row) !== null)),
-+    unread: groups.flatMap(({ title, rows }) =>
-+      title === "Completed" ? rows.filter((row) => resultVisit(row) !== null) : [],
-+    ),
-     more: groups.some((group) => group.total > group.rows.length),
-   };
- }
---- a/packages/contracts/src/environment.ts
-+++ b/packages/contracts/src/environment.ts
-@@ -229,6 +229,8 @@
-   progressExchange: Schema.optionalKey(Schema.Boolean),
-   sharedDrafts: Schema.optionalKey(Schema.Boolean),
-   draftAttachments: Schema.optionalKey(Schema.Boolean),
-+  handoffAttachments: Schema.optionalKey(Schema.Boolean),
-+  threadAlerts: Schema.optionalKey(Schema.Boolean),
-   mobileCompletion: Schema.optionalKey(Schema.Boolean),
-   htmlPreviewTheme: Schema.optionalKey(Schema.Boolean),
-   /** Publishes a pull request refresh when linked-thread answers change; older servers need polling. */
---- a/packages/contracts/src/rpc.ts
-+++ b/packages/contracts/src/rpc.ts
-@@ -1175,12 +1175,13 @@
-   error: EnvironmentAuthorizationError,
- });
- const ProgressTransfer = Schema.Union([
--  Schema.TaggedStruct("draft", { text: ProgressText }),
-+  Schema.TaggedStruct("draft", { text: ProgressText, attachments: Schema.optionalKey(DraftAttachments) }),
-   Schema.TaggedStruct("quote", { text: ProgressText }),
-   Schema.TaggedStruct("location", { location: ProgressLocation }),
- ]);
- export type ProgressTransfer = typeof ProgressTransfer.Type;
- const ProgressRequest = Schema.Struct({
-+  includeAttachments: Schema.optionalKey(Schema.Boolean),
-   threadId: ThreadId,
-   device: Schema.Literals(["desktop", "mobile"]),
-   action: Schema.Union([
-@@ -1188,13 +1189,17 @@
-     Schema.TaggedStruct("send", { transfer: ProgressTransfer, automatic: Schema.Boolean }),
-     Schema.TaggedStruct("dismiss", { id: TrimmedNonEmptyString }),
-     Schema.TaggedStruct("clearAuto", {}),
--    Schema.TaggedStruct("read", {}),
-+    Schema.TaggedStruct("read", { receivedId: Schema.optionalKey(TrimmedNonEmptyString) }),
-   ]),
- });
- export type ProgressRequest = typeof ProgressRequest.Type;
- const ProgressResponse = Schema.Struct({
-   messageId: Schema.NullOr(MessageId),
--  incoming: Schema.Array(Schema.Struct({ id: TrimmedNonEmptyString, transfer: ProgressTransfer, at: NonNegativeInt })),
-+  incoming: Schema.Array(Schema.Struct({
-+    id: TrimmedNonEmptyString, transfer: ProgressTransfer, at: NonNegativeInt,
-+    received: Schema.optionalKey(Schema.Boolean),
-+  })),
-+  full: Schema.optionalKey(Schema.Boolean),
-   accepted: Schema.Boolean,
- });
- export type ProgressResponse = typeof ProgressResponse.Type;
---- a/packages/contracts/src/settings.ts
-+++ b/packages/contracts/src/settings.ts
-@@ -1436,6 +1436,7 @@
- });
- 
- export const ProgressPreferences = Schema.Struct({
-+  attentionOnlyThreads: Schema.optionalKey(Schema.Array(ThreadId)),
-   idleMinutes: Schema.Literals([0, 2, 5, 10, 15, 30]),
-   delaySeconds: Schema.Literals([5, 15, 30, 60]),
-   quietNights: Schema.Boolean,
---- a/packages/client-runtime/src/work-log/turnActivity.ts
-+++ b/packages/client-runtime/src/work-log/turnActivity.ts
-@@ -1,5 +1,6 @@
- import * as DateTime from "effect/DateTime";
--import type { OrchestrationV2ProjectedTurnItem, OrchestrationV2RunAttempt, RunId } from "@t3tools/contracts";
-+import type { EnvironmentId, OrchestrationV2ProjectedTurnItem, OrchestrationV2RunAttempt, OrchestrationV2TurnItem, RunId } from "@t3tools/contracts";
-+import { deadlineAfter, deadlineStore, toServerClock, type ClockStore } from "../clock.ts";
- import { msg, type M } from "gt-i18n";
- import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
- import { collectToolFilePaths } from "@t3tools/shared/toolActivity";
-@@ -21,6 +22,83 @@
-   return work.projectedItem?.item ?? work.structuredPayload;
- }
-
-+type RetryItem = Extract<OrchestrationV2TurnItem, { type: "error" }>;
-+
-+export function providerRetryItem(work: ActivityWork) {
-+  const item = source(work);
-+  return item?.type === "error" && item.retry ? item : undefined;
-+}
-+
-+// Some adapters only supply a message. Never echo arbitrary diagnostics or
-+// infer an HTTP status from unrelated numbers in the error text.
-+function retryReason({ code, message, class: kind }: RetryItem["failure"], resolve: M) {
-+  const status = /^(?:api_error_|HTTP[ _])?([45]\d\d)$/i.exec(code ?? "")?.[1] ??
-+    /^(?:HTTP(?: error)? |API error \(?)([45]\d\d)\b/i.exec(message)?.[1] ??
-+    /^(?:Error: )?([45]\d\d)(?= (?:too many requests|rate limit|(?:still )?overloaded|service unavailable|bad gateway|gateway timeout|internal server error)\b)/i.exec(message)?.[1];
-+  if (status === "429") return resolve(msg("Rate limited"));
-+  if (status === "529" || code === "serverOverloaded" || code === "overloaded_error")
-+    return resolve(msg("Overloaded"));
-+  if (status) return `HTTP ${status}`;
-+  if (kind === "usage_limit") return resolve(msg("Usage limit"));
-+  if (kind === "permission_error") return resolve(msg("Permission denied"));
-+  if (kind === "validation_error") return resolve(msg("Validation error"));
-+  if (code === "ETIMEDOUT" || /^(?:request |connection )?timed? ?out\b/i.test(message))
-+    return resolve(msg("Timeout"));
-+  if (kind === "transport_error" || code === "responseStreamDisconnected")
-+    return resolve(msg("Connection error"));
-+  if (/^rate limit(?:ed| exceeded)?\b/i.test(message)) return resolve(msg("Rate limited"));
-+  return null;
-+}
-+
-+export function retryPresentation(item: RetryItem, live: boolean, resolve: M) {
-+  if (!item.retry) return null;
-+  const { attempt, maxAttempts, retryDelayMs } = item.retry;
-+  const progress = maxAttempts !== null && maxAttempts >= attempt
-+    ? String(attempt) + "/" + maxAttempts : String(attempt);
-+  const running = live && item.status === "running" && !item.completedAt;
-+  const label = running ? resolve(msg("Retrying"))
-+    : item.status === "completed" ? resolve(msg("Recovered"))
-+    : item.status === "failed" ? resolve(msg("Retry failed"))
-+    : resolve(msg("Retry stopped"));
-+  const reason = retryReason(item.failure, resolve);
-+  // startedAt belongs to the whole retry chain. Each attempt updates this same item.
-+  const deadline = running && retryDelayMs !== null && retryDelayMs > 0 && Number.isSafeInteger(retryDelayMs)
-+    ? DateTime.toEpochMillis(item.updatedAt) + retryDelayMs : null;
-+  return { label, reason, progress, running, deadline };
-+}
-+
-+// Wake at the attempt's own second boundaries. No subscription remains after zero.
-+export function retryCountdown(environmentId: EnvironmentId, deadline: number): ClockStore<number> {
-+  const getSnapshot = () => {
-+    const remaining = deadline - toServerClock(environmentId, deadlineAfter(0));
-+    return Math.max(0, Math.ceil(remaining / 1000));
-+  };
-+  return {
-+    getSnapshot,
-+    subscribe(listener) {
-+      let cancel: (() => void) | undefined;
-+      function schedule() {
-+        const seconds = getSnapshot();
-+        if (seconds <= 0) return;
-+        const next = deadline - toServerClock(environmentId, 0) - (seconds - 1) * 1000;
-+        const boundary = deadlineStore(next);
-+        cancel = boundary.subscribe(() => {
-+          cancel?.();
-+          schedule();
-+          listener();
-+        });
-+        // A boundary crossed during subscription has no timer to notify us.
-+        if (boundary.getSnapshot()) {
-+          cancel();
-+          schedule();
-+        }
-+      }
-+      schedule();
-+      return () => cancel?.();
-+    },
-+  };
-+}
-+
- export interface TurnActivity {
-   live: boolean;
-   commands: number;
-@@ -220,8 +298,35 @@
-   return { recent, hidden };
- }
-
-+// A streamed execution can appear in both the recent and projected snapshots.
-+// Equal commands with distinct item IDs are independent executions.
-+export function uniqueExecutions<T>(rows: readonly T[], get: (row: T) => {
-+  type: string; threadId: string; runId: string | null; id: string; updatedAt: DateTime.Utc;
-+} | undefined) {
-+  const seen = new Map<string, number>();
-+  let result: T[] | undefined;
-+  for (let i = 0; i < rows.length; i++) {
-+    const row = rows[i]!;
-+    const item = get(row);
-+    if (item?.type === "command_execution" && item.id && item.runId && item.threadId) {
-+      const key = JSON.stringify([item.threadId, item.runId, item.id]);
-+      const index = seen.get(key);
-+      if (index !== undefined) {
-+        result ??= rows.slice(0, i);
-+        const previous = get(result[index]!)!;
-+        if (item.updatedAt.epochMilliseconds > previous.updatedAt.epochMilliseconds) result[index] = row;
-+        continue;
-+      }
-+      seen.set(key, result?.length ?? i);
-+    }
-+    result?.push(row);
-+  }
-+  return result ?? rows;
-+}
-+
- // A parent can finish successfully after one of its child tools failed.
--export function activitySummary(entries: readonly ActivityWork[], live: boolean, options: PreviewOptions): TurnActivity {
-+export function activitySummary(input: readonly ActivityWork[], live: boolean, options: PreviewOptions): TurnActivity {
-+  const entries = uniqueExecutions(input, source);
-   const parents = new Set<string>();
-   for (const entry of entries) {
-     if (!isActivityTool(entry)) continue;
-@@ -246,7 +351,7 @@
-     for (let i = entries.length - 1; i >= 0; i--) {
-       const work = entries[i]!;
-       const item = source(work);
--      if (i === entries.length - 1 && item?.type === "error" && item.retry && item.status === "running") {
-+      if (item?.type === "error" && item.retry && item.status === "running" && !item.completedAt) {
-         result.retrying = true;
-       }
-       if (work.itemType === "reasoning" && work.toolLifecycleStatus === "inProgress") result.running++;
-@@ -418,9 +523,19 @@
-   return (hours ? hours + "h " : "") + (Math.floor(ms / 60000) % 60) + "m " + Math.floor((ms % 60000) / 1000) + "s";
- }
-
--// Only shorten known, single commands. Preserve shell expressions and full inspector input.
-+// Summaries are display-only. Keep the inspector and clipboard on the original input.
- export function activityCommandLabel(raw: string) {
-   const command = commandDisplayText(raw);
-+  const lines = command.split(/\r\n?|\n/u);
-+  const line = lines.length > 1
-+    ? lines.length + " lines · " + lines[0]!.trim() + " … " + lines.at(-1)!.trim()
-+    : simpleCommand(command);
-+  if (line.length <= 64) return line;
-+  const chars = Array.from(line);
-+  return chars.length <= 64 ? line : chars.slice(0, 36).join("").trimEnd() + " … " + chars.slice(-24).join("").trimStart();
-+}
-+
-+function simpleCommand(command: string) {
-   if (/[;&|\n\r<>$`]/.test(command)) return command;
-   const clean = command.replace(/^\/nix\/store\/[^/ ]+\/bin\//, "");
-   const test =
 --- a/packages/client-runtime/src/work-log/commandLabel.test.ts
 +++ b/packages/client-runtime/src/work-log/commandLabel.test.ts
-@@ -1,6 +1,49 @@
+@@ -1,10 +1,49 @@
  import { describe, expect, it } from "vite-plus/test";
 
--import { commandDisplayText, commandProgramName } from "./commandLabel.ts";
+-import {
+-  commandDisplayText,
+-  commandHighlightLanguage,
+-  commandProgramName,
+-} from "./commandLabel.ts";
 +import { TERMINAL_PALETTES, terminalOutputSpans } from "@t3tools/shared/terminalOutput";
-+import { commandDisplayText, commandProgramName, findCommandOutput } from "./commandLabel.ts";
++import { commandDisplayText, commandProgramName, commandHighlightLanguage, findCommandOutput } from "./commandLabel.ts";
 +
 +describe("findCommandOutput", () => {
 +  const spans = terminalOutputSpans(
@@ -489,10 +60,10 @@
 @@ -1,3 +1,5 @@
 +import type { TerminalSpan } from "@t3tools/shared/terminalOutput";
 +
- type CommandWrapper = "env" | "sudo";
- type CommandProgramContext = "exec" | "shell";
-
-@@ -1939,6 +1941,77 @@
+ import {
+   SHELL_PROGRAMS,
+   SHELL_COMMAND_WRAPPERS,
+@@ -1898,6 +1900,77 @@
    return cmdlet !== null && POWERSHELL_VERBS.has(cmdlet[1]!);
  }
 
@@ -572,10 +143,11 @@
    const name = (program?.[1] ?? program?.[2] ?? program?.[3] ?? "")
 --- /dev/null
 +++ b/packages/client-runtime/src/work-log/turnActivity.test.ts
-@@ -0,0 +1,84 @@
-+import { EnvironmentId, ThreadId, TurnItemId, type OrchestrationV2TurnItem } from "@t3tools/contracts";
+@@ -0,0 +1,85 @@
++import { EnvironmentId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
++import { type OrchestrationV2TurnItem } from "@t3tools/contracts/orchestrationV2";
 +import * as DateTime from "effect/DateTime";
-+import { mFallback } from "gt-i18n";
++import { mSource } from "gt-i18n";
 +import { describe, expect, it, vi } from "vite-plus/test";
 +import { recordServerClock } from "../clock.ts";
 +import { retryCountdown, retryPresentation } from "./turnActivity.ts";
@@ -602,15 +174,15 @@
 +
 +describe("provider retry presentation", () => {
 +  it("uses the current attempt and stops the countdown when either the item or turn settles", () => {
-+    expect(retryPresentation(retry, true, mFallback)).toMatchObject({
++    expect(retryPresentation(retry, true, mSource)).toMatchObject({
 +      reason: "Overloaded", progress: "2/5", deadline: 16_500, running: true,
 +    });
 +    for (const status of ["completed", "failed", "interrupted", "cancelled"] as const) {
-+      expect(retryPresentation({ ...retry, status }, true, mFallback)).toMatchObject({
++      expect(retryPresentation({ ...retry, status }, true, mSource)).toMatchObject({
 +        deadline: null, running: false,
 +      });
 +    }
-+    expect(retryPresentation(retry, false, mFallback)).toMatchObject({ deadline: null, running: false });
++    expect(retryPresentation(retry, false, mSource)).toMatchObject({ deadline: null, running: false });
 +  });
 +
 +  it("omits unknown totals, delay and unclassified diagnostics without guessing a cause", () => {
@@ -619,14 +191,14 @@
 +        ...retry,
 +        failure: { ...retry.failure, message: "request 429 failed after 503 ms" },
 +        retry: { attempt: 3, maxAttempts: null, retryDelayMs },
-+      }, true, mFallback)).toMatchObject({ reason: null, progress: "3", deadline: null });
++      }, true, mSource)).toMatchObject({ reason: null, progress: "3", deadline: null });
 +    }
 +    expect(retryPresentation({
 +      ...retry, failure: { ...retry.failure, message: "500 ms without a response" },
-+    }, true, mFallback)?.reason).toBeNull();
++    }, true, mSource)?.reason).toBeNull();
 +    expect(retryPresentation({
 +      ...retry, failure: { ...retry.failure, code: "api_error_429", message: "Request failed" },
-+    }, true, mFallback)?.reason).toBe("Rate limited");
++    }, true, mSource)?.reason).toBe("Rate limited");
 +  });
 +
 +  it("uses the server clock, counts partial seconds, and releases all timers on pause and expiry", () => {

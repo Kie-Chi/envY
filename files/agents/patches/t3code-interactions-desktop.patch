@@ -1,54 +1,6 @@
---- a/apps/server/src/assets/AttachmentUpload.test.ts
-+++ b/apps/server/src/assets/AttachmentUpload.test.ts
-@@ -9,6 +9,7 @@
- import * as NodeServices from "@effect/platform-node/NodeServices";
- import { describe, expect, it } from "@effect/vitest";
- import { ChatAttachmentId, ThreadId } from "@t3tools/contracts";
-+import { makeProgressExchange } from "../progressExchange.ts";
- import { makeSharedDrafts } from "../sharedDrafts.ts";
- import * as TestClock from "effect/testing/TestClock";
- import * as Deferred from "effect/Deferred";
-@@ -67,6 +68,37 @@
- );
- 
- describe("AttachmentUpload", () => {
-+  it.effect.each(["desktop", "mobile"] as const)("keeps a manual attachment from %s until dismissal or expiry", (device) =>
-+    Effect.gen(function* () {
-+      const { attachmentsDir } = yield* ServerConfig.ServerConfig;
-+      const threadId = ThreadId.make("manual");
-+      const issued = yield* issueAttachmentUploadUrl(uploadInput);
-+      const claims = yield* validateAttachmentUploadToken(issued.relativeUrl.split("/").at(-1)!);
-+      expect(yield* storeAttachmentUpload(claims!, new Uint8Array(6))).toEqual({ ok: true });
-+      const image = { ...uploadInput, type: "image", id: issued.attachmentId } as const;
-+      const path = NodePath.join(attachmentsDir, image.id + ".png");
-+      const exchange = makeProgressExchange();
-+      const receive = { threadId, device: device === "desktop" ? "mobile" : "desktop", action: { _tag: "read" } } as const;
-+      const transfer = { _tag: "draft", text: device === "mobile" ? "note" : "", attachments: [image] } as const;
-+      const send = { threadId, device, includeAttachments: true, action: { _tag: "send", automatic: false, transfer } } as const;
-+      expect(exchange("home", "a", send, 0, "1").accepted).toBe(false);
-+      expect(exchange("home", "a", send, 0, "1", attachmentsDir).accepted).toBe(true);
-+      expect(exchange("home", "b", receive, 1, "2").incoming).toEqual([]);
-+      const capable = { ...receive, includeAttachments: true };
-+      expect(exchange("home", "b", capable, 2, "3").incoming[0]?.transfer).toEqual(transfer);
-+      yield* deletePendingAttachment(image.id);
-+      expect(NodeFS.existsSync(path)).toBe(true);
-+      if (device === "desktop") {
-+        exchange.prune(86400000);
-+        expect(exchange("home", "b", capable, 86400001, "4", attachmentsDir).incoming).toEqual([]);
-+      }
-+      else exchange("home", "b", { ...capable, action: { _tag: "dismiss", id: "1" } }, 3, "4");
-+      yield* deletePendingAttachment(image.id);
-+      expect(NodeFS.existsSync(path)).toBe(false);
-+      expect(exchange("home", "a", send, 4, "5", attachmentsDir).accepted).toBe(false);
-+    }).pipe(Effect.provide(layerTest)),
-+  );
-+
-   it.effect("keeps referenced uploads until the last version releases them", () =>
-     Effect.gen(function* () {
-       const { attachmentsDir } = yield* ServerConfig.ServerConfig;
 --- a/apps/server/src/assets/AttachmentUpload.ts
 +++ b/apps/server/src/assets/AttachmentUpload.ts
-@@ -22,6 +22,7 @@
+@@ -24,6 +24,7 @@
  import {
    attachmentFileExtension,
    createPendingAttachmentId,
@@ -56,21 +8,30 @@
    parseThreadSegmentFromAttachmentId,
    PENDING_ATTACHMENT_THREAD_SEGMENT,
    resolveAttachmentPathById,
-@@ -302,7 +303,7 @@
- 
+@@ -380,9 +381,12 @@
+   }
+
    const fileSystem = yield* FileSystem.FileSystem;
-   yield* withRetainedUploads((ids) => Effect.gen(function* () {
--    if (ids.has(attachmentId)) return;
+-  yield* Effect.forEach(
+-    attachmentStoragePaths(attachmentPath),
+-    (path) => fileSystem.remove(path, { force: true }).pipe(Effect.ignore),
+-    { discard: true },
+-  );
++  yield* withRetainedUploads((ids) => Effect.gen(function* () {
 +    if (ids.has(attachmentId) || hasHandoffFile(config.attachmentsDir, attachmentId)) return;
-     yield* fileSystem.remove(attachmentPath, { force: true }).pipe(Effect.ignore);
-     yield* fileSystem.remove(`${attachmentPath}.txt`, { force: true }).pipe(Effect.ignore);
-   }));
++    yield* Effect.forEach(
++      attachmentStoragePaths(attachmentPath),
++      (path) => fileSystem.remove(path, { force: true }).pipe(Effect.ignore),
++      { discard: true },
++    );
++  }));
+ });
 --- a/apps/server/src/attachmentStore.ts
 +++ b/apps/server/src/attachmentStore.ts
-@@ -260,6 +260,27 @@
+@@ -295,8 +295,31 @@
    };
  }
- 
+
 +// Manual transfers live in memory. Retain their existing uploads until dismissal or expiry.
 +const handedOff = new Map<string, Map<string, number>>();
 +
@@ -93,1301 +54,49 @@
 +}
 +
  export function sweepStalePendingAttachments(input: {
-   readonly retainedIds?: ReadonlySet<string>;
++  readonly retainedIds?: ReadonlySet<string>;
    readonly attachmentsDir: string;
-@@ -282,6 +303,7 @@
-       if (
-         !attachmentId ||
-         input.retainedIds?.has(attachmentId) ||
-+        hasHandoffFile(input.attachmentsDir, attachmentId) ||
-         parseThreadSegmentFromAttachmentId(attachmentId) !== PENDING_ATTACHMENT_THREAD_SEGMENT
-       ) {
-         continue;
---- a/apps/server/src/environment/ServerEnvironment.ts
-+++ b/apps/server/src/environment/ServerEnvironment.ts
-@@ -314,6 +314,8 @@
-       progressExchange: true,
-       sharedDrafts: true,
-       draftAttachments: true,
-+      handoffAttachments: true,
-+      threadAlerts: true,
-       mobileCompletion: true,
-       htmlPreviewTheme: true,
-       agentFeedback: true,
---- a/apps/server/src/progressExchange.ts
-+++ b/apps/server/src/progressExchange.ts
-@@ -1,3 +1,6 @@
-+import { validDraft } from "@t3tools/shared/draftText";
-+import { availableDraftFiles } from "./sharedDrafts.ts";
-+import { retainHandoffFiles } from "./attachmentStore.ts";
- import { DateTime, Effect, Queue } from "effect";
- import type {
-   MessageId,
-@@ -35,10 +38,11 @@
- }
- 
- export const unavailable: ProgressResponse = { accepted: false, incoming: [], messageId: null };
-+
- const lifetime = 24 * 3600_000;
- type Entry = { sender: string; device: ProgressRequest["device"]; at: number; id: string } & (
-   | { kind: "position"; messageId: MessageId | null }
--  | { kind: "transfer"; transfer: ProgressTransfer; automatic: boolean }
-+  | { kind: "transfer"; transfer: ProgressTransfer; automatic: boolean; received?: boolean; release?: (() => void) | undefined }
- );
- 
- // One process, no disk, and no session identifiers in client payloads. An automatic
-@@ -47,7 +51,11 @@
-   const entries = new Map<string, Entry[]>();
-   function prune(now: number) {
-     for (const [key, values] of entries) {
--      const live = values.filter((value) => now - value.at < lifetime);
-+      const live = values.filter((value) => {
-+        if (now - value.at < lifetime) return true;
-+        if (value.kind === "transfer") value.release?.();
-+        return false;
-+      });
-       if (!live.length) entries.delete(key);
-       else if (live.length !== values.length) entries.set(key, live);
-     }
-@@ -58,6 +66,7 @@
-     request: ProgressRequest,
-     now: number,
-     id: string,
-+    attachmentsDir?: string,
-   ): ProgressResponse => {
-     prune(now);
-     const { threadId, device, action } = request;
-@@ -69,7 +78,12 @@
-     if (action._tag === "clearAuto") {
-       rows = rows.filter((row) => !ownAutomatic(row));
-     } else if (action._tag === "dismiss") {
--      rows = rows.filter((row) => !remote(row) || row.id !== action.id);
-+      rows = rows.filter((row) => {
-+        if (row.kind !== "transfer" || !remote(row) || row.id !== action.id) return true;
-+        if (row.release && !request.includeAttachments) return true;
-+        row.release?.();
-+        return false;
-+      });
-     } else if (action._tag !== "read") {
-       if (!rows.length && entries.size >= 256) return unavailable;
-       const base = { sender, at: now, device, id };
-@@ -91,6 +105,9 @@
-             Boolean(runId) !== (turn !== undefined)
-           )
-             return unavailable;
-+        } else if (transfer._tag === "draft" && transfer.attachments?.length) {
-+          if (automatic || !request.includeAttachments || !validDraft(transfer.text, transfer.attachments) ||
-+            !availableDraftFiles(threadId, transfer.attachments, attachmentsDir)) return unavailable;
-         } else if (
-           transfer.text.length > 32768 ||
-           !transfer.text.trim() ||
-@@ -98,21 +115,43 @@
-         )
-           return unavailable;
-         if (automatic) rows = rows.filter((row) => !ownAutomatic(row));
--        if (rows.filter((row) => row.kind === "transfer").length >= 8) return unavailable;
--        rows.push({ ...base, kind: "transfer", transfer, automatic });
-+        // Keep received items available for reuse until a new transfer needs the slot.
-+        const transfers = rows.filter((row) => row.kind === "transfer");
-+        if (transfers.length >= 8) {
-+          const oldest = transfers.find((row) => row.received);
-+          if (!oldest) return { ...unavailable, full: true };
-+          oldest.release?.();
-+          rows = rows.filter((row) => row !== oldest);
-+        }
-+        const release = attachmentsDir && transfer._tag === "draft" && transfer.attachments?.length
-+          ? retainHandoffFiles(attachmentsDir, transfer.attachments) : undefined;
-+        rows.push({ ...base, kind: "transfer", transfer, automatic, release });
-       }
-     }
-+    // A pending upload may already have been claimed by a sent message.
-+    if (action._tag === "read" && request.includeAttachments && attachmentsDir) {
-+      rows = rows.filter((row) => {
-+        if (!remote(row) || row.kind !== "transfer" || row.transfer._tag !== "draft" || !row.transfer.attachments?.length) return true;
-+        if (availableDraftFiles(threadId, row.transfer.attachments, attachmentsDir)) return true;
-+        row.release?.();
-+        return false;
-+      });
-+    }
-     if (rows.length) {
-       if (!entries.size) wake?.();
-       entries.set(key, rows);
-     } else entries.delete(key);
--    const pending = rows.filter(remote);
-+    const pending = rows.filter((row) => remote(row) && (row.kind !== "transfer" || !row.release || request.includeAttachments));
-     const position = pending.find((row) => row.kind === "position");
-+    if (action._tag === "read" && action.receivedId) {
-+      const match = pending.find((row) => row.id === action.receivedId);
-+      if (match?.kind === "transfer") match.received = true;
-+    }
-     return {
-       accepted: true,
-       messageId: position?.messageId ?? null,
-       incoming: pending.flatMap((row) =>
--        row.kind === "transfer" ? [{ id: row.id, at: row.at, transfer: row.transfer }] : [],
-+        row.kind === "transfer" ? [{ id: row.id, at: row.at, transfer: row.transfer, ...(row.received && { received: true }) }] : [],
-       ),
-     };
-   };
-@@ -129,6 +168,7 @@
- export const makeLiveProgressExchange = Effect.gen(function* () {
-   const wake = yield* Queue.dropping<void>(1);
-   const exchange = makeProgressExchange(() => Queue.offerUnsafe(wake, undefined));
-+  yield* Effect.addFinalizer(() => Effect.sync(() => exchange.prune(Infinity)));
-   yield* Effect.forkScoped(
-     Effect.gen(function* () {
-       while (true) {
---- a/apps/server/src/relay/AgentAwarenessRelay.test.ts
-+++ b/apps/server/src/relay/AgentAwarenessRelay.test.ts
-@@ -878,7 +878,7 @@
-     }),
-   );
- 
--  it.effect.each(["automatic", "explicit", "previous", "always", "off"] as const)(
-+  it.effect.each(["automatic", "explicit", "previous", "always", "off", "attention", "other"] as const)(
-     "applies mobile completion policy to a main thread (%s)",
-     (scenario) => Effect.gen(function* () {
-       const { currentShell, publications, relay } = yield* makeTestRelay().pipe(
-@@ -886,6 +886,9 @@
-           progressPreferences: {
-             ...defaultProgressPreferences,
-             ...(scenario === "always" || scenario === "off" ? { mobileCompletion: scenario } : {}),
-+            ...(scenario === "attention" || scenario === "other" ? {
-+              attentionOnlyThreads: [scenario === "attention" ? THREAD_ID : SECOND_THREAD_ID],
-+            } : {}),
-           },
-         })),
-       );
-@@ -898,7 +901,7 @@
-       yield* Ref.set(currentShell, {
-         ...result,
-         lastVisitedAt: now,
--        ...(scenario === "automatic" || scenario === "off" ? {} : {
-+        ...(scenario === "automatic" || scenario === "off" || scenario === "attention" || scenario === "other" ? {} : {
-           acknowledgedRunId: scenario === "previous" ? RunId.make("old") : latestRunId,
-         }),
-       });
-@@ -908,7 +911,7 @@
-       yield* TestClock.adjust("5 seconds");
-       yield* relay.drain;
-       assert.deepEqual(publications.map((p) => p.state?.phase),
--        scenario === "explicit" || scenario === "off" ? [] : ["completed"]);
-+        scenario === "explicit" || scenario === "off" || scenario === "attention" ? [] : ["completed"]);
-     }),
-   );
- 
---- a/apps/server/src/relay/AgentAwarenessRelay.ts
-+++ b/apps/server/src/relay/AgentAwarenessRelay.ts
-@@ -860,6 +860,7 @@
-       // Focused windows advance lastVisitedAt without any user interaction.
-       const mode = prefs.mobileCompletion ?? "optimized";
-       return (
-+        (row && prefs.attentionOnlyThreads?.includes(row.id)) ||
-         mode === "off" ||
-         (mode === "optimized" && row?.latestRunId != null && row.acknowledgedRunId === row.latestRunId) ||
-         quietCompletion(prefs, at) ||
---- a/apps/server/src/sharedDrafts.ts
-+++ b/apps/server/src/sharedDrafts.ts
-@@ -1,5 +1,6 @@
- import {
-   DraftAttachments,
-+  type DraftAttachment,
-   type DraftWrite,
-   type SharedDraft,
-   type ThreadId,
-@@ -14,6 +15,19 @@
- 
- const decode = Schema.decodeUnknownSync(Schema.fromJsonString(DraftAttachments));
- const encode = Schema.encodeSync(Schema.fromJsonString(DraftAttachments));
-+
-+export function availableDraftFiles(threadId: ThreadId, files: readonly DraftAttachment[], attachmentsDir?: string) {
-+  if (!attachmentsDir) return false;
-+  return files.every((file) => {
-+    const plan = planAttachmentClaim({ attachmentsDir, threadId, attachmentId: file.id });
-+    if (!plan.ok) return false;
-+    const attachment = file.type === "file" && isSvgAttachment(file) && !/\.svg$/i.test(file.name)
-+      ? { ...file, name: file.name + ".svg" } : file;
-+    const info = NodeFS.lstatSync(plan.currentPath, { throwIfNoEntry: false });
-+    return info?.isFile() && info.size === file.sizeBytes &&
-+      resolveAttachmentPath({ attachmentsDir, attachment }) === plan.currentPath;
-+  });
-+}
- 
- export const makeSharedDrafts = Effect.gen(function* () {
-   const sql = yield* SqlClient.SqlClient;
-@@ -46,22 +60,7 @@
-         ) {
-           return { updated: false, draft: head };
-         }
--        for (const file of attachments ?? []) {
--          if (!attachmentsDir) return null;
--          const plan = planAttachmentClaim({ attachmentsDir, threadId, attachmentId: file.id });
--          if (!plan.ok) return null;
--          const attachment =
--            file.type === "file" && isSvgAttachment(file) && !/\.svg$/i.test(file.name)
--              ? { ...file, name: file.name + ".svg" }
--              : file;
--          const info = NodeFS.lstatSync(plan.currentPath, { throwIfNoEntry: false });
--          if (
--            !info?.isFile() ||
--            info.size !== file.sizeBytes ||
--            resolveAttachmentPath({ attachmentsDir, attachment }) !== plan.currentPath
--          )
--            return null;
--        }
-+        if (attachments?.length && !availableDraftFiles(threadId, attachments, attachmentsDir)) return null;
-         // BEGIN IMMEDIATE serializes version checks, reference updates and the upload sweep.
-         const next = head.version + 1;
-         yield* sql`INSERT INTO envy_shared_drafts (environment_id, thread_id, version, text, edit_id)
---- a/apps/server/src/ws.ts
-+++ b/apps/server/src/ws.ts
-@@ -3034,11 +3034,24 @@
-           const shell = yield* threadManagement.getThreadShell(input.threadId);
-           if (!shell || shell.archivedAt) return unavailable;
-           const environmentId = yield* serverEnvironment.getEnvironmentId;
--          return exchangeProgress(environmentId, currentSessionId, input, (yield* DateTime.now).epochMilliseconds, yield* random.uuidV4());
-+          return exchangeProgress(environmentId, currentSessionId, input, (yield* DateTime.now).epochMilliseconds, yield* random.uuidV4(), config.attachmentsDir);
-         }).pipe(Effect.orElseSucceed(() => unavailable)),
-         [WS_METHODS.progressPreview]: ({ threadId, runId }) => Effect.gen(function* () {
-           const shell = yield* threadManagement.getThreadShell(threadId);
--          if (!shell || shell.archivedAt || shell.latestRunId !== runId || !(shell.latestRunCompletedAt ?? shell.nativeProgress?.completedAt)) return noAnswer;
-+          if (!shell || shell.archivedAt || shell.latestRunId !== runId) return noAnswer;
-+          const pending = shell.pendingRuntimeRequest;
-+          if (pending?.kind === "user_input") {
-+            const { turnItems } = yield* threadManagement.getThreadRecords(threadId, ["turnItems"], {
-+              turnItemRunIds: [runId], turnItemTypes: ["user_input_request"],
-+            });
-+            for (const item of turnItems) {
-+              if (item.type !== "user_input_request" || item.requestId !== pending.id) continue;
-+              const text = item.questions[0]?.question.trim().replace(/\s+/g, " ").slice(0, 140);
-+              return { text: text ?? "", messageId: null };
-+            }
-+            return noAnswer;
-+          }
-+          if (!(shell.latestRunCompletedAt ?? shell.nativeProgress?.completedAt)) return noAnswer;
-           const { turnItems } = yield* threadManagement.getThreadRecords(threadId, ["turnItems"], {
-             turnItemRunIds: [runId], turnItemTypes: ["assistant_message"],
-           });
---- a/apps/web/src/ProgressPanel.browser.test.tsx
-+++ b/apps/web/src/ProgressPanel.browser.test.tsx
-@@ -5,7 +5,7 @@
- import { scopedThreadKey } from "@t3tools/client-runtime/environment";
- import * as DateTime from "effect/DateTime";
- import { CatchUp, DraftSyncProvider, ProgressPanel, useCatchUp } from "./ProgressPanel";
--import { Menu } from "./ProgressUI";
-+import { CommandDetail, Menu } from "./ProgressUI";
- import "~/index.css";
- 
- const client = vi.hoisted(() => ({
-@@ -29,6 +29,8 @@
-             capabilities: {
-               progressExchange: client.supported,
-               sharedDrafts: true,
-+              threadAlerts: true,
-+              handoffAttachments: true,
-               mobileCompletion: true,
-             },
-           },
-@@ -37,8 +39,11 @@
-       ],
-     ]),
- }));
--vi.mock("./hooks/useTheme", () => ({ useRenderedAppearance: () => "light" }));
--vi.mock("./state/session", () => ({ useEnvironmentScope: () => client.allowed }));
-+vi.mock("./hooks/useTheme", () => ({ useRenderedAppearance: () => "light", useTheme: () => ({resolvedTheme: "light"}) }));
-+vi.mock("./state/session", async (original) => ({
-+  ...(await original<typeof import("./state/session")>()),
-+  useEnvironmentScope: () => client.allowed,
-+}));
- vi.mock("./state/server", () => ({
-   serverEnvironment: {
-     progressExchange: "exchange",
-@@ -294,6 +299,10 @@
-     Array.from(popup().querySelectorAll("button")).find((element) => element.textContent === text)!;
-   await act(() => button("Alerts").click());
-   expect(popup().textContent).toContain("Mobile completion notifications");
-+  await clickControl("This chat · Needs attention only");
-+  expect(client.request).toHaveBeenCalledWith(expect.objectContaining({
-+    input: { patch: { progressPreferences: expect.objectContaining({ attentionOnlyThreads: [makeThreadFixture().id] }) } },
-+  }));
-   expect(button("Optimized").getAttribute("aria-pressed")).toBe("true");
-   await act(async () => button("Always").click());
-   expect(client.request).toHaveBeenCalledWith(
-@@ -336,6 +345,38 @@
-   expect(last.bottom).toBeLessThanOrEqual(popup().getBoundingClientRect().bottom);
- });
-
-+it("keeps the compact command and the output scroller independent at a narrow width", async () => {
-+  const command = "rg -n --hidden '" + "long/path/".repeat(14) + "' | head";
-+  const output = Array.from({ length: 90 }, (_, i) => "output-" + i).join("\n");
-+  const view = (text: string) => (
-+    <div style={{ width: 288 }}>
-+      <CommandDetail command="pwd" repeatsLabel text="/tmp" />
-+      <CommandDetail command={command} text={text} exitCode={2} />
-+    </div>
-+  );
-+  await using screen = await render(view(output), { router: false });
-+  const root = screen.container.firstElementChild!;
-+  expect(root.scrollWidth).toBeLessThanOrEqual(root.clientWidth);
-+  expect(root.textContent).not.toContain("pwd");
-+  expect(root.textContent).toContain("exit 2");
-+  expect(root.querySelectorAll('[aria-label="Copy output"]')).toHaveLength(2);
-+  expect(root.querySelectorAll('[aria-label="Copy command"]')).toHaveLength(2);
-+  const log = root.querySelectorAll<HTMLElement>(".overflow-y-auto")[2]!;
-+  expect(log.scrollTop).toBeGreaterThan(0);
-+  log.scrollTop = 0;
-+  log.dispatchEvent(new Event("scroll"));
-+  await screen.rerender(view(output + "\nnew"));
-+  expect(log.scrollTop).toBe(0);
-+  log.scrollTop = log.scrollHeight;
-+  log.dispatchEvent(new Event("scroll"));
-+  await screen.rerender(view(output + "\nnew\nend"));
-+  expect(log.scrollHeight - log.scrollTop - log.clientHeight).toBeLessThan(2);
-+  await act(() => root.querySelector<HTMLButtonElement>('[aria-label="Expand output"]')!.click());
-+  await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')?.textContent).toContain("output-89"));
-+  await screen.rerender(view(output + "\nstreaming"));
-+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain("streaming");
-+});
-+
- it("keeps manual draft handoff when disabled and updates the shared preference separately", async () => {
-   using _timers = fakeTimers();
-   let composer = "A";
-@@ -364,7 +405,15 @@
-   await clickControl("Send to mobile");
-   await clickControl("Append to composer");
-   expect(composer).toBe("A\n\nB");
--  await clickControl("Send draft");
-+  expect(client.request).toHaveBeenCalledWith(expect.objectContaining({ input: expect.objectContaining({
-+    action: { _tag: "read", receivedId: "mobile" },
-+  }) }));
-+  const send = document.querySelector<HTMLButtonElement>('[aria-label="Send draft"]') ??
-+    Array.from(document.querySelectorAll("button")).find((el) => el.textContent === "Send draft");
-+  expect(send).toBeDefined();
-+  client.request.mockClear();
-+  await act(async () => { send!.click(); send!.click(); });
-+  expect(client.request).toHaveBeenCalledTimes(1);
-   expect(client.request).toHaveBeenLastCalledWith(
-     expect.objectContaining({
-       input: expect.objectContaining({
-@@ -372,6 +421,10 @@
-       }),
-     }),
-   );
-+  client.request.mockResolvedValueOnce({ _tag: "Success", value: { accepted: false, full: true, incoming: [], messageId: null } });
-+  await clickControl("Send draft");
-+  expect(document.body.textContent).toContain("Handoff full (8/8)");
-+  expect(document.body.textContent).toContain("Applies to all chats in this environment");
-   await clickControl("Auto-sync draft");
-   expect(client.request).toHaveBeenLastCalledWith({
-     environmentId: "environment-test",
-@@ -380,6 +433,44 @@
-   expect(screen.container.textContent).not.toContain("Conflict");
- });
-
-+it("sends an attachment-only draft, previews a file and appends it once", async () => {
-+  using _timers = fakeTimers();
-+  const thread = makeThreadFixture();
-+  const photo = { type: "image", name: "pic.png", mimeType: "image/png", sizeBytes: 64,
-+    id: "pending-41234567-1234-4321-aaaa-333333333333" } as const;
-+  const file = { type: "file", name: "report.pdf", mimeType: "application/pdf", sizeBytes: 128,
-+    id: "pending-41234567-1234-4321-aaaa-222222222222-pdf" } as const;
-+  const incoming = [{ id: "1", at: 123, transfer: { _tag: "draft", text: "test", attachments: [file] } }];
-+  client.request.mockReset().mockResolvedValue({ _tag: "Success", value: { accepted: true, incoming, messageId: null } });
-+  let local: import("@t3tools/client-runtime/progress").DraftLocal = {
-+    text: "", attachments: [photo], stamp: undefined,
-+  };
-+  const commit = vi.fn();
-+  await using screen = await render(
-+    <DraftSyncProvider connected thread={thread} blocked={false} source={{
-+      read: () => local,
-+      subscribe: () => () => {}, newId: () => "unused", save: vi.fn(),
-+      prepare: async (content) => (stamp) => { local = { ...content, stamp }; commit(); },
-+    }}>
-+      <ProgressPanel thread={thread} connected projection={makeThreadProjectionFixture()}
-+        getDraft={() => local.text} setDraft={vi.fn()} position={() => undefined}
-+        history={undefined} openFile={vi.fn()} openDiff={vi.fn()} />
-+    </DraftSyncProvider>, { router: false },
-+  );
-+  await clickControl("Send to mobile");
-+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain("report.pdf");
-+  await clickControl("Send draft");
-+  expect(client.request).toHaveBeenLastCalledWith(expect.objectContaining({ input: expect.objectContaining({
-+    includeAttachments: true, action: { _tag: "send", automatic: false,
-+      transfer: { _tag: "draft", text: "", attachments: [photo] } },
-+  }) }));
-+  await clickControl("Append to composer");
-+  await clickControl("Append to composer");
-+  expect(commit).toHaveBeenCalledTimes(1);
-+  expect(local).toEqual({ text: "test", attachments: [photo, file], stamp: undefined });
-+  expect(screen.container.textContent).not.toContain("Conflict");
-+});
-+
- async function clickControl(label: string) {
-   const button = Array.from(document.querySelectorAll<HTMLElement>("button, label")).find(
-     (el) => el.textContent?.includes(label) || el.ariaLabel?.startsWith(label),
---- a/apps/web/src/ProgressUI.tsx
-+++ b/apps/web/src/ProgressUI.tsx
-@@ -1,3 +1,4 @@
-+export { CommandDetail } from "./components/chat/CommandOutputPanel";
- import type {
-   MenuProps,
-   CatchUpProps,
-@@ -11,6 +12,7 @@
- } from "./ProgressTypes";
- import {
-   CircleCheckIcon,
-+  ImageIcon,
-   CircleAlertIcon,
-   CircleDashedIcon,
-   ClockIcon,
-@@ -88,6 +90,7 @@
-   draft: PencilLineIcon,
-   sync: RefreshCwIcon,
-   file: FileTextIcon,
-+  image: ImageIcon,
-   diff: FileDiffIcon,
-   quote: QuoteIcon,
-   open: ArrowUpRightIcon,
-@@ -211,7 +214,7 @@
-         aria-hidden
-         className={cn("size-3.5 shrink-0", status ? tones[status] : "text-icon-muted")}
-       />
--      <span className="text-muted-foreground">{label}</span>
-+      <span className="min-w-0 wrap-anywhere text-muted-foreground">{label}</span>
-       {value && (
-         <span
-           className={cn(
-@@ -322,7 +325,7 @@
-           className={cn(
-             "text-start",
-             status && "font-mono",
--            expanded ? "whitespace-normal wrap-anywhere" : "truncate",
-+            expanded && !status ? "whitespace-normal wrap-anywhere" : "truncate",
-           )}
-         >
-           {children}
-@@ -396,16 +399,18 @@
-     </>
-   );
- }
--export function Result({ title, text, onPress, onRead }: ResultProps) {
-+export function Result({ title, text, waiting, onPress, onRead }: ResultProps) {
-   const gt = useGT();
-   return (
--    <div className="flex min-w-0 items-center gap-1 pr-1 pl-(--sidebar-row-content-inset) text-xs text-sidebar-muted-foreground">
-+    <div className="-mt-0.5 mb-1 flex min-w-0 items-center gap-1 pr-1 pl-(--sidebar-row-content-inset) text-xs text-sidebar-muted-foreground">
-       {text && (
-         <button
-           type="button"
-           onClick={onPress}
-           dir="auto"
--          className="min-w-0 flex-1 cursor-pointer truncate py-1 text-start hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
-+          title={text}
-+          className={cn("min-w-0 flex-1 cursor-pointer py-0.5 text-start leading-relaxed hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70",
-+            waiting ? "line-clamp-2 wrap-anywhere text-sidebar-foreground/85" : "truncate")}
-         >
-           {text}
-         </button>
-@@ -417,8 +422,8 @@
-             <Button
-               type="button"
-               variant="ghost-muted"
--              size="icon-sm"
--              className="ml-auto"
-+              size="icon-xs"
-+              className="ml-auto shrink-0"
-               aria-label={gt`Mark read · ${{ title }}`}
-               onClick={onRead}
-             >
---- a/apps/web/src/components/ThreadNotificationCoordinator.tsx
-+++ b/apps/web/src/components/ThreadNotificationCoordinator.tsx
-@@ -352,6 +352,7 @@
-                 document.visibilityState === "visible" &&
-                 document.hasFocus();
-               if (
-+                prefs.attentionOnlyThreads?.includes(threadId) ||
-                 completionSeen(viewing, state.thread.lastVisitedAt, state.completedAt) ||
-                 (state.completedAt !== null && quietCompletion(prefs, state.completedAt))
-               )
---- a/apps/web/src/components/chat/CommandOutputPanel.tsx
-+++ b/apps/web/src/components/chat/CommandOutputPanel.tsx
-@@ -1,8 +1,24 @@
- import type { CommandOutputView } from "@t3tools/client-runtime/state/command-output";
-+import { findCommandOutput } from "@t3tools/client-runtime/work-log/command-label";
- import type { EnvironmentId, ThreadId, TurnItemId } from "@t3tools/contracts";
- import { TERMINAL_PALETTES, terminalOutputSpans } from "@t3tools/shared/terminalOutput";
--import { T, Var } from "gt-react";
--import { useLayoutEffect, useRef } from "react";
-+import { T, Var, useGT } from "gt-react";
-+import { Dialog, DialogPopup, DialogTitle } from "~/components/ui/dialog";
-+import { Button } from "~/components/ui/button";
-+import { InputGroup, InputGroupAddon, InputGroupInput } from "~/components/ui/input-group";
-+import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
-+import {
-+  ChevronDownIcon,
-+  ChevronUpIcon,
-+  Maximize2Icon,
-+  SearchIcon,
-+  TerminalIcon,
-+  XIcon,
-+  type LucideIcon,
-+} from "lucide-react";
-+import { MessageCopyButton } from "./MessageCopyButton";
-+import { ShellCommandBlock } from "./ShellCommandBlock";
-+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
- 
- import { useTheme } from "../../hooks/useTheme";
- import { useServerConfigs } from "../../state/entities";
-@@ -12,6 +28,12 @@
- 
- const FOLLOW_SLACK_PX = 8;
-
-+type CommandProps = {
-+  readonly command?: string | undefined;
-+  readonly repeatsLabel?: boolean | undefined;
-+  readonly exitCode?: number | undefined;
-+};
-+
- export function useCommandOutputStreaming(environmentId: EnvironmentId): boolean {
-   return (
-     useServerConfigs().get(environmentId)?.environment.capabilities.commandOutputStreaming === true
-@@ -24,54 +46,109 @@
-  * or a `source` serves the output.
-  * It subscribes only while mounted, so collapsed rows and other threads receive nothing.
-  */
--export function CommandOutputPanel(props: {
--  readonly environmentId: EnvironmentId;
--  readonly threadId: ThreadId;
--  readonly itemId: TurnItemId;
--  readonly source?: TurnItemSource["commandOutput"] | undefined;
--}) {
-+export function CommandOutputPanel(
-+  props: CommandProps & {
-+    readonly environmentId: EnvironmentId;
-+    readonly threadId: ThreadId;
-+    readonly itemId: TurnItemId;
-+    readonly source?: TurnItemSource["commandOutput"] | undefined;
-+  },
-+) {
-   const input = { threadId: props.threadId, itemId: props.itemId };
-   const { data, error } = useEnvironmentQuery<CommandOutputView, unknown>(
-     props.source
-       ? props.source(input)
-       : orchestrationEnvironment.v2.commandOutput({ environmentId: props.environmentId, input }),
-   );
-+  return (
-+    <CommandDetail
-+      command={props.command}
-+      repeatsLabel={props.repeatsLabel}
-+      exitCode={props.exitCode}
-+      text={data?.output.text ?? ""}
-+      truncated={data?.output.truncated}
-+      fallback={
-+        error ? (
-+          <div className="text-destructive">
-+            <T>
-+              Couldn&apos;t load output: <Var>{error}</Var>
-+            </T>
-+          </div>
-+        ) : data === null ? (
-+          <T>Loading output…</T>
-+        ) : data.running ? null : (
-+          <T>No output.</T>
-+        )
-+      }
-+    />
-+  );
-+}
-+
-+function OutputAction({
-+  label,
-+  icon: Icon,
-+  onClick,
-+  disabled,
-+  buttonRef,
-+}: {
-+  label: string;
-+  icon: LucideIcon;
-+  onClick: () => void;
-+  disabled?: boolean;
-+  buttonRef?: React.Ref<HTMLButtonElement>;
-+}) {
-+  return (
-+    <SharedTooltipTrigger
-+      label={label}
-+      render={
-+        <Button
-+          ref={buttonRef}
-+          size="icon-xs"
-+          variant="ghost-muted"
-+          aria-label={label}
-+          onClick={onClick}
-+          disabled={disabled}
-+        />
-+      }
-+    >
-+      <Icon aria-hidden />
-+    </SharedTooltipTrigger>
-+  );
-+}
-+
-+type OutputSearch = { query: string; index: number };
-+
-+function OutputText({
-+  parts,
-+  search,
-+  large,
-+  truncated,
-+}: {
-+  parts: ReturnType<typeof findCommandOutput>["parts"];
-+  search: OutputSearch | null;
-+  large: boolean;
-+  truncated: boolean | undefined;
-+}) {
-   const scrollRef = useRef<HTMLDivElement>(null);
-   const followRef = useRef(true);
--  const text = data?.output.text ?? "";
--  const { resolvedTheme } = useTheme();
-
--  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- pins the output scroller's scrollTop to the bottom after each commit while the user follows
-+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- only a user search or step moves this scroller, never a refreshed result count
-+  useLayoutEffect(() => {
-+    const element = scrollRef.current;
-+    if (!element || !search) return;
-+    const match = element.querySelector('[data-output-match="active"]');
-+    if (!match) return;
-+    const rect = match.getBoundingClientRect();
-+    const top = rect.top - element.getBoundingClientRect().top;
-+    element.scrollTop += top - (element.clientHeight - rect.height) / 2;
-+  }, [search]);
-+
-+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- pins the output scroller to the bottom while following live output
-   useLayoutEffect(() => {
-     const element = scrollRef.current;
--    if (element && followRef.current) element.scrollTop = element.scrollHeight;
-+    if (element && !search && followRef.current) element.scrollTop = element.scrollHeight;
-   });
-
--  if (text.length === 0) {
--    if (error) {
--      return (
--        <div className="text-destructive">
--          <T>
--            Couldn&apos;t load output: <Var>{error}</Var>
--          </T>
--        </div>
--      );
--    }
--    if (data === null) {
--      return (
--        <div className="text-muted-foreground italic">
--          <T>Loading output…</T>
--        </div>
--      );
--    }
--    return data.running ? null : (
--      <div className="text-muted-foreground italic">
--        <T>No output.</T>
--      </div>
--    );
--  }
--  // Parse after all hooks to preserve the text/theme compiler cache.
--  const spans = terminalOutputSpans(text, TERMINAL_PALETTES[resolvedTheme]);
-   return (
-     <div
-       ref={scrollRef}
-@@ -80,24 +157,233 @@
-         followRef.current =
-           element.scrollHeight - element.scrollTop - element.clientHeight <= FOLLOW_SLACK_PX;
-       }}
--      className="max-h-80 overflow-auto text-muted-foreground"
-+      className={
-+        large
-+          ? "scrollbar-thin max-h-[58dvh] min-w-0 flex-1 overflow-y-auto text-sm"
-+          : "scrollbar-thin max-h-56 min-w-0 flex-1 overflow-y-auto text-muted-foreground"
-+      }
-     >
--      {data?.output.truncated ? (
-+      {truncated ? (
-         <div className="italic">
-           <T>Earlier output not shown</T>
-         </div>
++  readonly partialOnly?: boolean;
+   readonly nowMs: number;
+ }): { readonly deleted: number } {
+   let entries: string[];
+--- a/apps/web/src/components/chat/AssistantSelectionMenu.tsx
++++ b/apps/web/src/components/chat/AssistantSelectionMenu.tsx
+@@ -1,5 +1,5 @@
+ import { useGT } from "gt-react";
+-import { MessagesSquareIcon, QuoteIcon, Volume2Icon } from "lucide-react";
++import { MessagesSquareIcon, QuoteIcon, SmartphoneIcon, Volume2Icon } from "lucide-react";
+ import { Button } from "../ui/button";
+ import { use, type ComponentPropsWithRef, type MouseEventHandler, type Ref } from "react";
+ import { HiddenThreadContext } from "./backgroundThread";
+@@ -14,12 +14,14 @@
+   onCite,
+   onAskInSideChat,
+   onRead,
++  onSendToMobile,
+   dismiss,
+ }: Pick<ComponentPropsWithRef<"div">, "ref" | "className" | "onBlur" | "onKeyUp"> & {
+   citeButtonRef?: Ref<HTMLButtonElement>;
+   tooLong: boolean;
+   onCite: MouseEventHandler<HTMLButtonElement> | undefined;
+   onAskInSideChat: (() => void) | undefined;
++  onSendToMobile?: (() => void) | undefined;
+   onRead?: (() => void) | undefined;
+   dismiss: () => void;
+ }) {
+@@ -73,6 +75,12 @@
+           {gt`Ask in side chat`}
+         </Button>
        ) : null}
--      {spans.map((span, index) =>
--        span.style === null ? (
-+      {parts.map((span, index) =>
-+        !span.match && span.style === null ? (
-           span.text
-         ) : (
-           // Spans never reorder and are rebuilt on each update.
-           // oxlint-disable-next-line react/no-array-index-key
--          <span key={index} style={span.style}>
--            {span.text}
-+          <span key={index} style={span.style ?? undefined}>
-+            {span.match ? (
-+              <span
-+                data-output-match={span.match}
-+                className={
-+                  span.match === "active"
-+                    ? "bg-warning/45 underline decoration-warning decoration-2"
-+                    : "bg-warning/20"
-+                }
-+              >
-+                {span.text}
-+              </span>
-+            ) : (
-+              span.text
-+            )}
-           </span>
-         ),
-       )}
-     </div>
-   );
- }
-+
-+export function CommandDetail({
-+  command,
-+  repeatsLabel,
-+  exitCode,
-+  text,
-+  truncated,
-+  fallback,
-+}: CommandProps & {
-+  readonly text: string;
-+  readonly truncated?: boolean | undefined;
-+  readonly fallback?: ReactNode;
-+}) {
-+  const gt = useGT();
-+  const [large, setLarge] = useState(false);
-+  const failed = !!exitCode;
-+  const compact = !!(
-+    !large &&
-+    repeatsLabel &&
-+    text &&
-+    command &&
-+    command.length <= 72 &&
-+    !/[\n\r]/.test(command)
-+  );
-+  const [search, setSearch] = useState<OutputSearch | null>(null);
-+  const searchButton = useRef<HTMLButtonElement>(null);
-+  const searchInput = useRef<HTMLInputElement>(null);
-+  const { resolvedTheme } = useTheme();
-+  const spans = terminalOutputSpans(text, TERMINAL_PALETTES[resolvedTheme]);
-+  const result = findCommandOutput(spans, search?.query ?? "", search?.index ?? 0);
-+  const findLabel = gt`Find in output`;
-+  const step = (index: number) => {
-+    if (search && result.count) setSearch({ query: search.query, index });
-+  };
-+  const closeSearch = () => {
-+    setSearch(null);
-+    searchButton.current?.focus({ preventScroll: true });
-+  };
-+  const copy = command && (
-+    <MessageCopyButton
-+      text={command}
-+      label={gt`Copy command`}
-+      size="icon-xs"
-+      variant="ghost"
-+      {...(compact ? { icon: TerminalIcon } : {})}
-+    />
-+  );
-+  const body = (
-+    <div className="group/command min-w-0 space-y-1.5 py-0.5 font-mono text-(length:--font-size-code,var(--text-2xs)) leading-relaxed whitespace-pre-wrap wrap-anywhere select-text">
-+      {command && !compact && (
-+        <div className="flex items-start gap-1.5">
-+          <span
-+            aria-hidden
-+            className={
-+              failed ? "text-destructive select-none" : "text-muted-foreground select-none"
-+            }
-+          >
-+            $
-+          </span>
-+          <div className="scrollbar-thin max-h-48 min-w-0 flex-1 overflow-y-auto">
-+            <ShellCommandBlock command={command} />
-+          </div>
-+          <div className="-my-0.5 opacity-60 group-focus-within/command:opacity-100 group-hover/command:opacity-100">
-+            {copy}
-+          </div>
-+        </div>
-+      )}
-+      {failed && (
-+        <div className="text-destructive">
-+          <T>
-+            exit <Var>{exitCode}</Var>
-+          </T>
-+        </div>
-+      )}
-+      {search && (
-+        <InputGroup
-+          role="search"
-+          aria-label={findLabel}
-+          onKeyDown={(event) => {
-+            if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
-+            if (event.key === "Escape") {
-+              event.preventDefault();
-+              event.stopPropagation();
-+              closeSearch();
-+            } else if (event.key === "Enter" && event.target === searchInput.current) {
-+              event.preventDefault();
-+              event.stopPropagation();
-+              step(event.shiftKey ? result.previous : result.next);
-+            }
-+          }}
-+        >
-+          <InputGroupInput
-+            ref={searchInput}
-+            autoFocus
-+            type="search"
-+            size="sm"
-+            aria-label={findLabel}
-+            placeholder={findLabel}
-+            maxLength={200}
-+            spellCheck={false}
-+            autoComplete="off"
-+            value={search.query}
-+            onChange={(event) => setSearch({ query: event.target.value, index: 0 })}
-+          />
-+          <InputGroupAddon align="inline-end" inset="pill">
-+            <span
-+              aria-live="polite"
-+              className={
-+                result.count
-+                  ? "px-1 text-xs whitespace-nowrap text-muted-foreground tabular-nums"
-+                  : "px-1 text-xs whitespace-nowrap text-destructive tabular-nums"
-+              }
-+            >
-+              {result.label}
-+            </span>
-+            <OutputAction
-+              label={gt`Previous match`}
-+              icon={ChevronUpIcon}
-+              disabled={!result.count}
-+              onClick={() => step(result.previous)}
-+            />
-+            <OutputAction
-+              label={gt`Next match`}
-+              icon={ChevronDownIcon}
-+              disabled={!result.count}
-+              onClick={() => step(result.next)}
-+            />
-+            <OutputAction label={gt`Close find`} icon={XIcon} onClick={closeSearch} />
-+          </InputGroupAddon>
-+        </InputGroup>
-+      )}
-+      {text || search ? (
-+        <div className="flex items-start gap-1.5">
-+          <OutputText parts={result.parts} search={search} large={large} truncated={truncated} />
-+          <div className="-my-0.5 flex flex-wrap justify-end opacity-60 group-focus-within/command:opacity-100 group-hover/command:opacity-100">
-+            <OutputAction
-+              buttonRef={searchButton}
-+              label={findLabel}
-+              icon={SearchIcon}
-+              onClick={() => {
-+                if (search) {
-+                  searchInput.current?.focus();
-+                  searchInput.current?.select();
-+                } else {
-+                  setSearch({ query: "", index: 0 });
-+                }
-+              }}
-+            />
-+            {!large && (text.length > 160 || text.includes("\n")) && (
-+              <OutputAction
-+                label={gt`Expand output`}
-+                icon={Maximize2Icon}
-+                onClick={() => setLarge(true)}
-+              />
-+            )}
-+            {compact && copy}
-+            <MessageCopyButton text={text} label={gt`Copy output`} size="icon-xs" variant="ghost" />
-+          </div>
-+        </div>
-+      ) : fallback ? (
-+        <div className="text-muted-foreground">{fallback}</div>
++      {onSendToMobile ? (
++        <Button type="button" size="sm" variant="ghost" disabled={tooLong} onClick={onSendToMobile}>
++          <SmartphoneIcon aria-hidden="true" />
++          {gt`Send to mobile`}
++        </Button>
 +      ) : null}
-+    </div>
-+  );
-+  return large ? (
-+    <Dialog
-+      open
-+      onOpenChange={(open, details) => {
-+        if (search && details.reason === "escape-key") {
-+          details.cancel();
-+          closeSearch();
-+          return;
-+        }
-+        setLarge(open);
-+      }}
-+    >
-+      <DialogPopup
-+        className="max-w-6xl overflow-y-auto"
-+        {...(search ? { initialFocus: searchInput } : {})}
-+      >
-+        <div className="min-w-0 p-5">
-+          <DialogTitle>
-+            <T>Command output</T>
-+          </DialogTitle>
-+          {body}
-+        </div>
-+      </DialogPopup>
-+    </Dialog>
-+  ) : (
-+    body
-+  );
-+}
---- a/apps/web/src/components/chat/TimelineWorkEntryRow.tsx
-+++ b/apps/web/src/components/chat/TimelineWorkEntryRow.tsx
-@@ -29,7 +29,7 @@
- } from "@t3tools/client-runtime/work-log/item-detail";
- import { claudeSkillInvocation } from "@t3tools/shared/toolActivity";
- import { msg, T, useGT, useMessages, Var, select, part } from "gt-react";
--import { memo, use, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
-+import { memo, use, useLayoutEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent } from "react";
- import {
-   workEntryDisplayIndicatesToolFailure,
-   workEntrySignalsSevereFailure,
-@@ -42,8 +42,10 @@
- import { McpSignInAction } from "./McpSignInAction";
- import * as DateTime from "effect/DateTime";
- import {
-+  CheckIcon,
-   ChevronRightIcon,
-   CircleAlertIcon,
-+  CircleStopIcon,
-   ExternalLinkIcon,
-   XIcon,
-   RotateCcwIcon,
-@@ -51,6 +53,7 @@
- import { Button, InlineButton } from "../ui/button";
- import { useAssetUrls } from "../../assets/assetUrls";
- import { observeResize } from "../../lib/observeResize";
-+import { getDocumentActivity, subscribeDocumentActivity } from "../../lib/documentActivity";
- import { useThreadShell } from "../../state/entities";
- import { useAtomValue } from "@effect/atom-react";
- import { AsyncResult, Atom } from "effect/reactivity";
-@@ -60,7 +63,7 @@
- import { useEnvironmentQuerySelector } from "../../state/query";
- import { formatDiffCount } from "@t3tools/client-runtime/diff-count";
- import { observeVisibleAnimation } from "../../lib/visibleAnimation";
--import { activityCommandLabel, activityDuration, activityThought } from "./turnActivity";
-+import { activityCommandLabel, activityDuration, activityThought, retryCountdown, retryPresentation } from "./turnActivity";
- import { workEntryDisplayLabel, workEntryReadOutput } from "./MessagesTimeline.logic";
- import { cn } from "~/lib/utils";
- import type { MessageResolver } from "~/i18n/messages";
-@@ -358,6 +361,23 @@
-   );
- }
-
-+const subscribeNever = () => () => undefined;
-+
-+function RetryCountdown({ deadline }: { deadline: number }) {
-+  const { activeThreadEnvironmentId } = use(TimelineRowCtx);
-+  const gt = useGT();
-+  const { visible } = useSyncExternalStore(subscribeDocumentActivity, getDocumentActivity);
-+  const clock = retryCountdown(activeThreadEnvironmentId, deadline);
-+  const seconds = useSyncExternalStore(
-+    visible ? clock.subscribe : subscribeNever,
-+    clock.getSnapshot,
-+    clock.getSnapshot,
-+  );
-+  return seconds > 0 ? (
-+    <span className="max-w-1/4 truncate text-xs text-warning tabular-nums">{gt`${{ seconds }}s`}</span>
-+  ) : null;
-+}
-+
- function WorkEntryLogRow(props: WorkEntryRowProps) {
-   const { workEntry, workspaceRoot, displayLabel, groupAnchorKey } = props;
-   const ctx = use(TimelineRowCtx);
-@@ -397,28 +417,33 @@
-     ? getQuestionTextPreview(workEntry.questionAnswer)
-     : "";
-   const payloadItem = workEntry.projectedItem?.item;
--  const recovered = payloadItem?.type === "error" && payloadItem.retry && payloadItem.status === "completed";
--  const previewText = recovered
--    ? "✓ " + workEntry.label
-+  const retry = payloadItem?.type === "error"
-+    ? retryPresentation(payloadItem, workEntry.toolLifecycleStatus === "inProgress", m)
-+    : null;
-+  const previewText = retry
-+    ? [retry.label, retry.reason].filter(Boolean).join(" · ")
-     : isReasoning && expanded
-       ? displayLabel ?? (activityThought(workEntry) || gt`Thought`)
-       : questionHeading ||
-         (displayLabel ??
--          (workEntry.command?.trim() && !expanded
--            ? activityCommandLabel(workEntry.command)
-+          (payloadItem?.type === "command_execution" && payloadItem.input.trim() && toolGroupAction(workEntry) !== "read"
-+            ? activityCommandLabel(payloadItem.input)
-+            : workEntry.command?.trim() && !expanded
-+              ? activityCommandLabel(workEntry.command)
-             : workEntryDisplayLabel(workEntry, workspaceRoot, m)));
-   const item = workEntry.projectedItem?.item;
-   const labelOnly = item !== undefined && inspectorRepeatsLabel(item, previewText);
-   const labelRef = useRef<HTMLSpanElement>(null);
-   const [labelCutOff, setLabelCutOff] = useState(false);
-+  const sameCommand = expanded && item?.type === "command_execution" && item.input.trim() === previewText;
-   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- only layout knows whether the collapsed label fits
-   useLayoutEffect(() => {
-     const label = labelRef.current;
--    if (!label || !labelOnly || expanded || !previewText) return;
-+    if (!label || (!sameCommand && (!labelOnly || expanded)) || !previewText) return;
-     const measure = () => setLabelCutOff(label.scrollWidth > label.clientWidth);
-     measure();
-     return observeResize(label, measure);
--  }, [labelOnly, expanded, previewText]);
-+  }, [labelOnly, expanded, previewText, sameCommand]);
-   const wrapLabel = expanded && labelOnly;
-   const pendingApproval =
-     item?.type === "approval_request" ? ctx.pendingApprovals.get(item.requestId) : undefined;
-@@ -458,7 +483,7 @@
-           <span
-             className={cn("text-sm font-medium", warning ? "text-warning" : "text-destructive")}
-           >
--            {label}
-+            {label}{warning && retry ? " · " + retry.progress : null}
-           </span>
-         }
-         trailing={
-@@ -505,7 +530,7 @@
-   const iconConfig = workToneIcon(workEntry.tone);
-   const running = workEntry.toolLifecycleStatus === "inProgress" && (isReasoning || workEntry.tone === "tool");
-   const elapsed = running ? props.timer : activityDuration(workEntry);
--  const showWarningIndicator = workEntry.sourceActivityKind === "runtime.warning";
-+  const showWarningIndicator = !retry && workEntry.sourceActivityKind === "runtime.warning";
-   const showFailedIndicator =
-     !showWarningIndicator && workEntryDisplayIndicatesToolFailure(workEntry);
-   const showDestructiveRowStyle =
-@@ -619,9 +644,9 @@
-         ? "text-secondary-label"
-         : "text-foreground/80";
-   const threadLabel = isReasoning ? null : threadReadLabel(previewText, workEntry, threadTarget, m);
--  const accessiblePreview = [threadLabel?.text ?? previewText, answerPreview]
--    .filter(Boolean)
--    .join(": ");
-+  const accessiblePreview = retry
-+    ? [previewText, retry.progress].join(" · ")
-+    : [threadLabel?.text ?? previewText, answerPreview].filter(Boolean).join(": ");
-   const accessibleDisplayText = showFailedIndicator
-     ? gt`${{ label: accessiblePreview }}, tool call failed`
-     : accessiblePreview;
-@@ -648,7 +673,11 @@
-       onClick={canExpandProjectedItem ? toggleExpanded : undefined}
-       toggle={rowToggleProps}
-       wrapLabel={wrapLabel}
--      icon={
-+      icon={retry ? (
-+        retry.running ? <RotateCcwIcon aria-hidden className="size-4 text-warning" />
-+          : item?.status === "completed" ? <CheckIcon aria-hidden className="size-4 text-diff-addition" />
-+          : <CircleStopIcon aria-hidden className="size-4 text-icon-muted" />
-+      ) : (
-         <span
-           className={iconWrapperClass}
-           role={showFailedIndicator ? "img" : undefined}
-@@ -661,7 +690,7 @@
-             muted={!running}
-           />
-         </span>
--      }
-+      )}
-       label={
-         <div className="min-w-0 flex-1 overflow-hidden">
-           <p ref={running ? observeVisibleAnimation : undefined} className="flex min-w-0 w-full items-baseline gap-1.5 text-sm leading-relaxed">
-@@ -751,8 +780,16 @@
-               {elapsed}
-             </span>
-           )}
--          {/* Notices skip the timestamp so hovering never moves Sign in. */}
--          {!props.activityPreview && item?.type !== "system_notice" ? (
-+          {retry ? (
-+            <>
-+              <span className="max-w-[30%] truncate text-xs text-muted-foreground tabular-nums">
-+                {retry.progress}
-+              </span>
-+              {retry.deadline !== null ? <RetryCountdown deadline={retry.deadline} /> : null}
-+            </>
-+          ) : null}
-+          {/* Keep live retry counts and Sign in in place on hover. */}
-+          {!retry?.running && !props.activityPreview && item?.type !== "system_notice" ? (
-             <TimelineRowTimestamp
-               createdAt={workEntry.createdAt}
-               timestampFormat={timestampFormat}
-@@ -788,6 +825,9 @@
-               <T>Open subagent</T>
-             </InlineButton>
-           ) : null}
-+          {!expanded && item?.type === "command_execution" && !!item.exitCode && (
-+            <span className="shrink-0 font-mono text-xs text-destructive">exit {item.exitCode}</span>
-+          )}
-           {showFailedIndicator &&
-           !showDestructiveRowStyle &&
-           !toolIconAcceptsTint(entryToolIcon) ? (
-@@ -843,6 +883,7 @@
-         <WorkLogDetails kind={item?.type === "file_change" ? "compact-panel" : "panel"}>
-           {workEntry.projectedItem && plainOutput === undefined ? (
-             <V2ItemInspector
-+              repeatsCommand={sameCommand && !labelCutOff}
-               projectedItem={workEntry.projectedItem}
-               environmentId={ctx.activeThreadEnvironmentId}
-               cwd={ctx.markdownCwd}
---- a/apps/web/src/components/chat/V2ItemInspector.tsx
-+++ b/apps/web/src/components/chat/V2ItemInspector.tsx
-@@ -34,14 +34,14 @@
- import { ChatMarkdownAssetImage } from "./ChatMarkdownMedia";
- import { RenderErrorBoundary } from "../RenderErrorBoundary";
- import { FileSearchResults } from "./FileSearchResults";
--import { CommandOutputPanel, useCommandOutputStreaming } from "./CommandOutputPanel";
-+import { CommandDetail, CommandOutputPanel, useCommandOutputStreaming } from "./CommandOutputPanel";
- import { resolveExternalWebLinkHref } from "./externalLinkContextMenu";
- import type { ExpandedImagePreview } from "./ExpandedImagePreview";
--import { ShellCommandBlock } from "./ShellCommandBlock";
- import type { TurnItemSource } from "./timelineRowContext";
- import { fileChangeInspectorPaths, fileSearchInspectorShowsPattern } from "./V2ItemInspector.logic";
- 
- interface V2ItemInspectorProps {
-+  readonly repeatsCommand?: boolean;
-   readonly projectedItem: OrchestrationV2ProjectedTurnItem;
-   readonly environmentId: EnvironmentId;
-   readonly cwd?: string | undefined;
-@@ -263,19 +263,14 @@
- 
- function ToolCallBody(
-   props: ToolOutputState & {
--    readonly command?: string;
-     readonly args?: unknown;
-     readonly tool?: Extract<OrchestrationV2TurnItem, { type: "dynamic_tool" }>;
--    readonly exitCode?: number | undefined;
--    /** Replaces fetched output. */
--    readonly outputSlot?: ReactNode;
-   },
- ) {
--  const call = toolCallLines({ command: props.command, args: props.args });
-+  const call = toolCallLines({ args: props.args });
-   return (
-     <div className={cn("space-y-1.5", monoClassName)}>
-       <ToolOutputImages {...props} />
--      {call.command ? <ShellCommandBlock command={call.command} /> : null}
-       {call.args ? (
-         <div className="text-foreground/85">
-           {call.args.map((argument) => {
-@@ -295,14 +290,7 @@
-         </div>
-       ) : null}
-       {call.argsText ? <StructuredValue value={call.argsText} highlightJson /> : null}
--      {props.outputSlot ?? <ToolOutput {...props} />}
--      {props.exitCode !== undefined && props.exitCode !== 0 ? (
--        <div className="text-destructive">
--          <T>
--            exit <Var>{props.exitCode}</Var>
--          </T>
--        </div>
--      ) : null}
-+      <ToolOutput {...props} />
-     </div>
-   );
- }
-@@ -346,22 +334,28 @@
-       ) : null}
- 
-       {item.type === "command_execution" ? (
--        <ToolCallBody
--          command={item.input}
--          exitCode={item.exitCode}
--          {...outputState}
--          onImageExpand={props.onImageExpand}
--          outputSlot={
--            streamsOutput ? (
--              <CommandOutputPanel
--                environmentId={props.environmentId}
--                threadId={props.projectedItem.sourceThreadId}
--                itemId={props.projectedItem.sourceItemId}
--                source={props.source?.commandOutput}
--              />
--            ) : undefined
--          }
--        />
-+        <>
-+          <ToolOutputImages {...outputState} onImageExpand={props.onImageExpand} />
-+          {streamsOutput ? (
-+            <CommandOutputPanel
-+              command={item.input}
-+              repeatsLabel={props.repeatsCommand}
-+              exitCode={item.exitCode}
-+              environmentId={props.environmentId}
-+              threadId={props.projectedItem.sourceThreadId}
-+              itemId={props.projectedItem.sourceItemId}
-+              source={props.source?.commandOutput}
-+            />
-+          ) : (
-+            <CommandDetail
-+              command={item.input}
-+              repeatsLabel={props.repeatsCommand}
-+              exitCode={item.exitCode}
-+              text={outputState.output ?? ""}
-+              fallback={<ToolOutput {...outputState} />}
-+            />
-+          )}
-+        </>
-       ) : null}
- 
-       {item.type === "file_change" && filePaths ? (
---- a/apps/web/src/components/chat/sharedComposerDraft.ts
-+++ b/apps/web/src/components/chat/sharedComposerDraft.ts
-@@ -119,7 +119,7 @@
-   const nonPersistedImageIds = images
-     .filter((image) => !persistedAttachments.some((a) => a.id === image.id))
-     .map(({ id }) => id);
--  return (stamp: DraftStamp) => {
-+  return (stamp: DraftStamp | undefined) => {
-     for (const image of images) {
-       if (!image.previewUrl)
-         image.previewUrl =
---- a/apps/web/src/components/chat/TimelineWorkGroupRows.tsx
-+++ b/apps/web/src/components/chat/TimelineWorkGroupRows.tsx
-@@ -137,6 +137,7 @@
-           workEntry={workEntry}
-           workspaceRoot={workspaceRoot}
-           displayLabel={displayLabel}
-+          timer={workEntry.toolLifecycleStatus === "inProgress" && workEntry.itemType === "command_execution" ? <ActivityTimer createdAt={activityStartedAt(workEntry)} /> : null}
-           groupAnchorKey={anchorKey}
-         />
-       ))}
-@@ -577,7 +578,9 @@
-       filter={filter}
-       toggleBranch={toggleBranch}
-     >
--      <SimpleWorkEntryRow workEntry={item} workspaceRoot={workspaceRoot} />
-+      <SimpleWorkEntryRow workEntry={item} workspaceRoot={workspaceRoot}
-+        timer={item.toolLifecycleStatus === "inProgress" && item.itemType === "command_execution" ? <ActivityTimer createdAt={activityStartedAt(item)} /> : null}
-+      />
-     </ActivityBranchRow>
-   );
-
---- a/apps/server/src/progressExchange.test.ts
-+++ b/apps/server/src/progressExchange.test.ts
-@@ -231,6 +231,22 @@
-   expect(exchange("home", "b", mobile, 86400010, "9").incoming).toEqual([]);
- });
-
-+it("reuses received slots only after the peer explicitly acknowledges a transfer", () => {
-+  const exchange = makeProgressExchange();
-+  const send = (id: string) => exchange("home", "a", { ...desktop, action: draft(id) }, 1, id);
-+  for (let i = 0; i < 8; i++) expect(send(String(i)).accepted).toBe(true);
-+  const ack = { ...mobile, action: { ...read, receivedId: "2" } };
-+  expect(exchange("home", "b", mobile, 2, "r").incoming).toHaveLength(8);
-+  exchange("home", "a", ack, 3, "r");
-+  exchange("home", "b", { ...ack, device: "desktop" }, 4, "r");
-+  expect(send("8")).toMatchObject({ accepted: false, full: true });
-+  expect(exchange("home", "b", ack, 5, "r").incoming[2]?.received).toBe(true);
-+  expect(send("8").accepted).toBe(true);
-+  expect(exchange("home", "b", mobile, 6, "r").incoming.map((row) => row.id))
-+    .toEqual(["0", "1", "3", "4", "5", "6", "7", "8"]);
-+  expect(send("9").full).toBe(true);
-+});
-+
- it.effect("expires the last copy without waiting for a reconnect", () =>
-   Effect.gen(function* () {
-     const exchange = yield* makeLiveProgressExchange;
+       {onRead ? (
+         <Button type="button" size="sm" variant="ghost" onClick={onRead}>
+           <Volume2Icon aria-hidden="true" />
 --- /dev/null
 +++ b/apps/web/src/components/chat/CommandOutputPanel.browser.test.tsx
 @@ -0,0 +1,50 @@
@@ -1441,35 +150,477 @@
 +  await expect.element(dialog.getByRole("searchbox")).not.toBeInTheDocument();
 +  await expect.element(dialog).toBeVisible();
 +});
+--- a/apps/web/src/components/chat/CommandOutputPanel.tsx
++++ b/apps/web/src/components/chat/CommandOutputPanel.tsx
+@@ -1,10 +1,25 @@
+ import type { CommandOutputView } from "@t3tools/client-runtime/state/command-output";
++import { findCommandOutput } from "@t3tools/client-runtime/work-log/command-label";
+ import type { EnvironmentId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
+ import { TERMINAL_PALETTES, terminalOutputSpans } from "@t3tools/shared/terminalOutput";
+ import { useAtomValue } from "@effect/atom-react";
+ import * as Atom from "effect/reactivity/Atom";
+ import { T, Var, useGT, useMessages } from "gt-react";
+-import { useLayoutEffect, useRef, useState, type RefObject } from "react";
++import { useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
++import { Dialog, DialogPopup, DialogTitle } from "~/components/ui/dialog";
++import { Button } from "~/components/ui/button";
++import { InputGroup, InputGroupAddon, InputGroupInput } from "~/components/ui/input-group";
++import {
++  ChevronDownIcon,
++  ChevronUpIcon,
++  Maximize2Icon,
++  SearchIcon,
++  TerminalIcon,
++  XIcon,
++  type LucideIcon,
++} from "lucide-react";
++import { MessageCopyButton } from "./MessageCopyButton";
++import { ShellCommandBlock } from "./ShellCommandBlock";
+
+ import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
+ import { InlineButton } from "../ui/button";
+@@ -23,6 +38,13 @@
+ import type { TurnItemSource } from "./timelineRowContext";
+ import { isPressMove } from "~/lib/pressPointer";
+
++type CommandProps = {
++  readonly resizable?: "compact" | "full" | undefined;
++  readonly command?: string | undefined;
++  readonly repeatsLabel?: boolean | undefined;
++  readonly exitCode?: number | undefined;
++};
++
+ const FOLLOW_SLACK_PX = 8;
+
+ const commandOutputStreamingAtomFamily = Atom.family((environmentId: EnvironmentId) =>
+@@ -43,95 +65,345 @@
+  * or a `source` serves the output.
+  * It subscribes only while mounted, so collapsed rows and other threads receive nothing.
+  */
+-export function CommandOutputPanel(props: {
+-  readonly environmentId: EnvironmentId;
+-  readonly threadId: ThreadId;
+-  readonly itemId: TurnItemId;
+-  readonly resizable?: "compact" | "full";
+-  readonly source?: TurnItemSource["commandOutput"] | undefined;
+-}) {
++export function CommandOutputPanel(
++  props: CommandProps & {
++    readonly environmentId: EnvironmentId;
++    readonly threadId: ThreadId;
++    readonly itemId: TurnItemId;
++    readonly source?: TurnItemSource["commandOutput"] | undefined;
++  },
++) {
+   const input = { threadId: props.threadId, itemId: props.itemId };
+   const { data, error } = useEnvironmentQuery<CommandOutputView, unknown>(
+     props.source
+       ? props.source(input)
+       : orchestrationEnvironment.v2.commandOutput({ environmentId: props.environmentId, input }),
+   );
++  return (
++    <CommandDetail
++      command={props.command}
++      savedOutputPath={data?.savedOutputPath}
++      resizable={props.resizable}
++      repeatsLabel={props.repeatsLabel}
++      exitCode={props.exitCode}
++      text={data?.output.text ?? ""}
++      truncated={data?.output.truncated}
++      fallback={
++        error ? (
++          <div className="text-destructive">
++            <T>
++              Couldn&apos;t load output: <Var>{error}</Var>
++            </T>
++          </div>
++        ) : data === null ? (
++          <T>Loading output…</T>
++        ) : data.running || data.savedOutputPath !== undefined ? null : (
++          <T>No output.</T>
++        )
++      }
++    />
++  );
++}
++
++function OutputAction({
++  label,
++  icon: Icon,
++  onClick,
++  disabled,
++  buttonRef,
++}: {
++  label: string;
++  icon: LucideIcon;
++  onClick: () => void;
++  disabled?: boolean;
++  buttonRef?: React.Ref<HTMLButtonElement>;
++}) {
++  return (
++    <SharedTooltipTrigger
++      label={label}
++      render={
++        <Button
++          ref={buttonRef}
++          size="icon-xs"
++          variant="ghost-muted"
++          aria-label={label}
++          onClick={onClick}
++          disabled={disabled}
++        />
++      }
++    >
++      <Icon aria-hidden />
++    </SharedTooltipTrigger>
++  );
++}
++
++type OutputSearch = { query: string; index: number };
++
++function OutputText({
++  parts,
++  search,
++  large,
++  truncated,
++  resizable,
++}: {
++  resizable: CommandProps["resizable"];
++  parts: ReturnType<typeof findCommandOutput>["parts"];
++  search: OutputSearch | null;
++  large: boolean;
++  truncated: boolean | undefined;
++}) {
+   const [height, setHeight] = useState<number>();
+   const scrollRef = useRef<HTMLDivElement>(null);
+   const followRef = useRef(true);
+-  const text = data?.output.text ?? "";
+-  const { resolvedTheme } = useTheme();
+
+-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- pins the output scroller's scrollTop to the bottom after each commit while the user follows
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- only a user search or step moves this scroller, never a refreshed result count
++  useLayoutEffect(() => {
++    const element = scrollRef.current;
++    if (!element || !search) return;
++    const match = element.querySelector('[data-output-match="active"]');
++    if (!match) return;
++    const rect = match.getBoundingClientRect();
++    const top = rect.top - element.getBoundingClientRect().top;
++    element.scrollTop += top - (element.clientHeight - rect.height) / 2;
++  }, [search]);
++
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- pins the output scroller to the bottom while following live output
+   useLayoutEffect(() => {
+     const element = scrollRef.current;
+-    if (element && followRef.current) element.scrollTop = element.scrollHeight;
++    if (element && !search && followRef.current) element.scrollTop = element.scrollHeight;
+   });
+
+-  if (text.length === 0 && data?.savedOutputPath === undefined) {
+-    if (error) {
+-      return (
+-        <div className="text-destructive">
+-          <T>
+-            Couldn&apos;t load output: <Var>{error}</Var>
+-          </T>
+-        </div>
+-      );
+-    }
+-    if (data === null) {
+-      return (
+-        <div className="text-muted-foreground italic">
+-          <T>Loading output…</T>
++  return (
++    <div className="min-w-0 flex-1">
++    <div
++      data-command-output=""
++      style={{ height }}
++      ref={scrollRef}
++      onScroll={(event) => {
++        const element = event.currentTarget;
++        followRef.current =
++          element.scrollHeight - element.scrollTop - element.clientHeight <= FOLLOW_SLACK_PX;
++      }}
++      className={
++        large
++          ? "scrollbar-thin max-h-[58dvh] min-w-0 flex-1 overflow-y-auto text-sm"
++          : cn("scrollbar-thin min-w-0 overflow-x-auto overflow-y-auto text-muted-foreground", height !== undefined ? "max-h-[60dvh]" : resizable === "compact" ? "max-h-16 whitespace-pre" : "max-h-80")
++      }
++    >
++      {truncated ? (
++        <div className="italic">
++          <T>Earlier output not shown</T>
+         </div>
+-      );
+-    }
+-    return data.running ? null : (
+-      <div className="text-muted-foreground italic">
+-        <T>No output.</T>
+-      </div>
+-    );
+-  }
+-  // Parse after all hooks to preserve the text/theme compiler cache.
++      ) : null}
++      {parts.map((span, index) =>
++        !span.match && span.style === null ? (
++          span.text
++        ) : (
++          // Spans never reorder and are rebuilt on each update.
++          // oxlint-disable-next-line react/no-array-index-key
++          <span key={index} style={span.style ?? undefined}>
++            {span.match ? (
++              <span
++                data-output-match={span.match}
++                className={
++                  span.match === "active"
++                    ? "bg-warning/45 underline decoration-warning decoration-2"
++                    : "bg-warning/20"
++                }
++              >
++                {span.text}
++              </span>
++            ) : (
++              span.text
++            )}
++          </span>
++        ),
++      )}
++    </div>
++    {resizable && !large ? <OutputResizeHandle output={scrollRef} onResize={setHeight} /> : null}
++    </div>
++  );
++}
++
++export function CommandDetail({
++  command,
++  repeatsLabel,
++  exitCode,
++  text,
++  truncated,
++  fallback,
++  savedOutputPath,
++  resizable,
++}: CommandProps & {
++  readonly text: string;
++  readonly savedOutputPath?: string | null | undefined;
++  readonly truncated?: boolean | undefined;
++  readonly fallback?: ReactNode;
++}) {
++  const gt = useGT();
++  const [large, setLarge] = useState(false);
++  const failed = !!exitCode;
++  const compact = !!(
++    !large &&
++    repeatsLabel &&
++    text &&
++    command &&
++    command.length <= 72 &&
++    !/[\n\r]/.test(command)
++  );
++  const [search, setSearch] = useState<OutputSearch | null>(null);
++  const searchButton = useRef<HTMLButtonElement>(null);
++  const searchInput = useRef<HTMLInputElement>(null);
++  const { resolvedTheme } = useTheme();
+   const spans = terminalOutputSpans(text, TERMINAL_PALETTES[resolvedTheme]);
+-  return (
+-    <>
+-      <div
+-        ref={scrollRef}
+-        aria-keyshortcuts="Space Shift+Space"
+-        onScroll={(event) => {
+-          const element = event.currentTarget;
+-          followRef.current =
+-            element.scrollHeight - element.scrollTop - element.clientHeight <= FOLLOW_SLACK_PX;
+-        }}
+-        className={cn(
+-          "overflow-auto text-muted-foreground",
+-          props.resizable === "compact" ? "max-h-16 whitespace-pre" : "max-h-80",
+-          height !== undefined && "max-h-[60dvh]",
+-        )}
+-        style={{ height }}
+-      >
+-        {data?.output.truncated ? (
+-          <div className="italic">
+-            <T>Earlier output not shown</T>
+-          </div>
+-        ) : null}
+-        {spans.map((span, index) =>
+-          span.style === null ? (
+-            span.text
+-          ) : (
+-            // Spans never reorder and are rebuilt on each update.
+-            // oxlint-disable-next-line react/no-array-index-key
+-            <span key={index} style={span.style}>
+-              {span.text}
++  const result = findCommandOutput(spans, search?.query ?? "", search?.index ?? 0);
++  const findLabel = gt`Find in output`;
++  const step = (index: number) => {
++    if (search && result.count) setSearch({ query: search.query, index });
++  };
++  const closeSearch = () => {
++    setSearch(null);
++    searchButton.current?.focus({ preventScroll: true });
++  };
++  const copy = command && (
++    <MessageCopyButton
++      text={command}
++      label={gt`Copy command`}
++      size="icon-xs"
++      variant="ghost"
++      {...(compact ? { icon: TerminalIcon } : {})}
++    />
++  );
++  const output = (
++    <div className="group/command min-w-0 space-y-1.5 py-0.5 font-mono text-(length:--font-size-code,var(--text-2xs)) leading-relaxed whitespace-pre-wrap wrap-anywhere select-text">
++      {search && (
++        <InputGroup
++          role="search"
++          aria-label={findLabel}
++          onKeyDown={(event) => {
++            if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
++            if (event.key === "Escape") {
++              event.preventDefault();
++              event.stopPropagation();
++              closeSearch();
++            } else if (event.key === "Enter" && event.target === searchInput.current) {
++              event.preventDefault();
++              event.stopPropagation();
++              step(event.shiftKey ? result.previous : result.next);
++            }
++          }}
++        >
++          <InputGroupInput
++            ref={searchInput}
++            autoFocus
++            type="search"
++            size="sm"
++            aria-label={findLabel}
++            placeholder={findLabel}
++            maxLength={200}
++            spellCheck={false}
++            autoComplete="off"
++            value={search.query}
++            onChange={(event) => setSearch({ query: event.target.value, index: 0 })}
++          />
++          <InputGroupAddon align="inline-end" inset="pill">
++            <span
++              aria-live="polite"
++              className={
++                result.count
++                  ? "px-1 text-xs whitespace-nowrap text-muted-foreground tabular-nums"
++                  : "px-1 text-xs whitespace-nowrap text-destructive tabular-nums"
++              }
++            >
++              {result.label}
+             </span>
+-          ),
+-        )}
+-      </div>
+-      {data?.savedOutputPath !== undefined ? (
+-        <CommandOutputNotice path={data.savedOutputPath} />
++            <OutputAction
++              label={gt`Previous match`}
++              icon={ChevronUpIcon}
++              disabled={!result.count}
++              onClick={() => step(result.previous)}
++            />
++            <OutputAction
++              label={gt`Next match`}
++              icon={ChevronDownIcon}
++              disabled={!result.count}
++              onClick={() => step(result.next)}
++            />
++            <OutputAction label={gt`Close find`} icon={XIcon} onClick={closeSearch} />
++          </InputGroupAddon>
++        </InputGroup>
++      )}
++      {text || search ? (
++        <div className="flex items-start gap-1.5">
++          <OutputText resizable={resizable} parts={result.parts} search={search} large={large} truncated={truncated} />
++          <div className="-my-0.5 flex flex-wrap justify-end opacity-60 group-focus-within/command:opacity-100 group-hover/command:opacity-100">
++            <OutputAction
++              buttonRef={searchButton}
++              label={findLabel}
++              icon={SearchIcon}
++              onClick={() => {
++                if (search) {
++                  searchInput.current?.focus();
++                  searchInput.current?.select();
++                } else {
++                  setSearch({ query: "", index: 0 });
++                }
++              }}
++            />
++            {!large && (text.length > 160 || text.includes("\n")) && (
++              <OutputAction
++                label={gt`Expand output`}
++                icon={Maximize2Icon}
++                onClick={() => setLarge(true)}
++              />
++            )}
++            {compact && copy}
++            <MessageCopyButton text={text} label={gt`Copy output`} size="icon-xs" variant="ghost" />
++          </div>
++        </div>
++      ) : fallback ? (
++        <div className="text-muted-foreground">{fallback}</div>
+       ) : null}
+-      {props.resizable ? <OutputResizeHandle output={scrollRef} onResize={setHeight} /> : null}
+-    </>
++    </div>
++  );
++  const body = command ? (
++    <ShellCommandBlock
++      command={compact ? undefined : command}
++      status={compact && !failed ? null : <>
++        {failed ? <span className="shrink-0 font-mono text-destructive"><T>exit <Var>{exitCode}</Var></T></span> : null}
++        {!compact && copy}
++      </>}
++    >
++      {output}
++      {savedOutputPath !== undefined ? <CommandOutputNotice path={savedOutputPath} /> : null}
++    </ShellCommandBlock>
++  ) : <>{output}{savedOutputPath !== undefined ? <CommandOutputNotice path={savedOutputPath} /> : null}</>;
++  return large ? (
++    <Dialog
++      open
++      onOpenChange={(open, details) => {
++        if (search && details.reason === "escape-key") {
++          details.cancel();
++          closeSearch();
++          return;
++        }
++        setLarge(open);
++      }}
++    >
++      <DialogPopup
++        className="max-w-6xl overflow-y-auto"
++        {...(search ? { initialFocus: searchInput } : {})}
++      >
++        <div className="min-w-0 p-5">
++          <DialogTitle>
++            <T>Command output</T>
++          </DialogTitle>
++          {body}
++        </div>
++      </DialogPopup>
++    </Dialog>
++  ) : (
++    body
+   );
+ }
+
 --- a/apps/web/src/components/chat/MessagesTimeline.logic.ts
 +++ b/apps/web/src/components/chat/MessagesTimeline.logic.ts
-@@ -10,6 +10,7 @@
-   updatesId,
-   visibleUpdates,
-   showActivityStatus,
-+  providerRetryItem,
-   isActivityTool,
-   type TurnActivity,
- } from "./turnActivity";
-@@ -1994,6 +1995,7 @@
+@@ -2418,6 +2418,7 @@
        const entry = timelineEntries[index]!;
        if (
          entry.kind !== "work" ||
 +        providerRetryItem(entry.entry) ||
+         isHiddenDeferredTurnAnchor(entry.entry) ||
          entry.entry.tone === "error" ||
          entry.entry.sourceActivityKind === "runtime.error" ||
-         entry.entry.itemType === "system_notice" ||
-@@ -2331,7 +2333,9 @@
-     }
-
-     if (timelineEntry.kind === "work") {
-+      const retry = providerRetryItem(timelineEntry.entry);
-       if (
-+        retry ||
-         (input.toolCallVisibility === "showAll" && staysOutsideActivity(timelineEntry.entry)) ||
-         isPendingApproval(timelineEntry.entry) ||
-         (!activityEntryIds.has(timelineEntry.id) &&
-@@ -2346,11 +2350,16 @@
+@@ -2798,11 +2799,16 @@
          timelineEntry.entry.itemType === "todo_list" ||
          timelineEntry.entry.questionAnswer !== undefined
        ) {
@@ -1487,36 +638,268 @@
            isExpandedToolGroup: false,
          });
          continue;
-@@ -2362,6 +2371,7 @@
-         if (
-           !nextEntry ||
-           nextEntry.kind !== "work" ||
-+          providerRetryItem(nextEntry.entry) ||
-           (input.toolCallVisibility === "showAll" && staysOutsideActivity(nextEntry.entry)) ||
-           activityEntryIds.has(nextEntry.id) !== activityEntryIds.has(timelineEntry.id) ||
-           nextEntry.entry.sourceActivityKind === "context-compaction" ||
---- a/apps/web/src/components/chat/turnActivity.test.ts
-+++ b/apps/web/src/components/chat/turnActivity.test.ts
-@@ -151,6 +151,22 @@
-     expect(find.get(timelineEntries[2]!.id)).toBe(runId);
-     expect(find.has(timelineEntries[1]!.id)).toBe(false);
-   });
-+  it("shows a single retry outside the fold, including before any tool starts", () => {
-+    const retry = {
-+      ...providerError, status: "running" as const, completedAt: null,
-+      retry: { attempt: 2, maxAttempts: 4, retryDelayMs: 3_000 },
-+    };
-+    for (const items of [entries(retry), entries(tool("before"), retry)]) {
-+      for (const options of [{}, expanded, { toolCallVisibility: "zen" as const }]) {
-+        const rows = render(items, options);
-+        expect(rows.filter((row) => row.kind === "work" && row.groupedEntries[0]?.id === retry.id))
-+          .toMatchObject([{ groupedEntries: [{ toolLifecycleStatus: "inProgress" }] }]);
-+        expect(rows.some((row) => row.kind === "thinking" || row.kind === "work-live")).toBe(false);
-+      }
-+    }
-+    const stale = render(entries(retry), { ...live, latestRun: { ...settled.latestRun, turnEnded: true } });
-+    expect(stale.at(-1)).toMatchObject({ kind: "work", groupedEntries: [{ toolLifecycleStatus: "stopped" }] });
-+  });
-   it("keeps failed tools expandable and filterable while the provider error stays visible", () => {
-     const timelineEntries = entries(tool("ok"), tool("bad", undefined, true), providerError);
-     const rows = render(timelineEntries, settled);
+--- a/apps/web/src/components/chat/TimelineWorkEntryRow.tsx
++++ b/apps/web/src/components/chat/TimelineWorkEntryRow.tsx
+@@ -33,7 +33,7 @@
+ } from "@t3tools/client-runtime/work-log/item-detail";
+ import { claudeSkillInvocation, commandNotificationLabel } from "@t3tools/shared/toolActivity";
+ import { msg, T, useGT, useMessages, Var, select, part } from "gt-react";
+-import { memo, use, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
++import { memo, use, useLayoutEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent } from "react";
+ import {
+   workEntryDisplayIndicatesToolFailure,
+   workEntrySignalsSevereFailure,
+@@ -49,8 +49,10 @@
+ import { McpSignInCard } from "./McpSignInCard";
+ import * as DateTime from "effect/DateTime";
+ import {
++  CheckIcon,
+   ChevronRightIcon,
+   CircleAlertIcon,
++  CircleStopIcon,
+   ExternalLinkIcon,
+   XIcon,
+   RotateCcwIcon,
+@@ -60,12 +62,16 @@
+ import { SideThreadsOpenContext, useSideThreadTrigger } from "../../hooks/useSideThreadTrigger";
+ import { useAssetUrls } from "../../assets/assetUrls";
+ import { observeResize } from "../../lib/observeResize";
++import { getDocumentActivity, subscribeDocumentActivity } from "../../lib/documentActivity";
+ import { useThreadTitle } from "../../state/threadTitles";
+ import { useAtomValue } from "@effect/atom-react";
+ import * as Atom from "effect/reactivity/Atom";
+ import { environmentPresentations } from "../../state/presentation";
+ import { useLinkedEnvironments } from "../../state/peerLinks";
+ import { useTurnItemDetail } from "../../state/queries";
++import { formatDiffCount } from "@t3tools/client-runtime/diff-count";
++import { observeVisibleAnimation } from "../../lib/visibleAnimation";
++import { activityCommandLabel, activityDuration, activityThought, retryCountdown, retryPresentation } from "./turnActivity";
+ import { workEntryDisplayLabel, workEntryReadOutput } from "./MessagesTimeline.logic";
+ import { cn } from "~/lib/utils";
+ import { textDirection } from "~/textDirection";
+@@ -408,6 +414,23 @@
+   );
+ }
+
++const subscribeNever = () => () => undefined;
++
++function RetryCountdown({ deadline }: { deadline: number }) {
++  const { activeThreadEnvironmentId } = use(TimelineRowCtx);
++  const gt = useGT();
++  const { visible } = useSyncExternalStore(subscribeDocumentActivity, getDocumentActivity);
++  const clock = retryCountdown(activeThreadEnvironmentId, deadline);
++  const seconds = useSyncExternalStore(
++    visible ? clock.subscribe : subscribeNever,
++    clock.getSnapshot,
++    clock.getSnapshot,
++  );
++  return seconds > 0 ? (
++    <span className="max-w-1/4 truncate text-xs text-warning tabular-nums">{gt`${{ seconds }}s`}</span>
++  ) : null;
++}
++
+ function WorkEntryLogRow(props: WorkEntryRowProps) {
+   const { workEntry, workspaceRoot, displayLabel, groupAnchorKey } = props;
+   const ctx = use(TimelineRowCtx);
+@@ -454,27 +477,37 @@
+   const questionHeading = workEntry.questionAnswer
+     ? getQuestionTextPreview(workEntry.questionAnswer)
+     : "";
+-  const previewText =
+-    isReasoning && expanded
+-      ? workEntry.toolLifecycleStatus === "inProgress"
+-        ? gt`Thinking`
+-        : gt`Thought`
+-      : questionHeading || (displayLabel ?? workEntryDisplayLabel(workEntry, workspaceRoot, m));
++  const payloadItem = workEntry.projectedItem?.item;
++  const retry = payloadItem?.type === "error"
++    ? retryPresentation(payloadItem, workEntry.toolLifecycleStatus === "inProgress", m)
++    : null;
++  const previewText = retry
++    ? [retry.label, retry.reason].filter(Boolean).join(" · ")
++    : isReasoning && expanded
++      ? displayLabel ?? (activityThought(workEntry) || gt`Thought`)
++      : questionHeading ||
++        (displayLabel ??
++          (payloadItem?.type === "command_execution" && payloadItem.input.trim() && toolGroupAction(workEntry) !== "read"
++            ? activityCommandLabel(payloadItem.input)
++            : workEntry.command?.trim() && !expanded
++              ? activityCommandLabel(workEntry.command)
++            : workEntryDisplayLabel(workEntry, workspaceRoot, m)));
+   const thoughtPreview =
+-    isReasoning && !expanded ? sliceThoughtPreviewSource(workEntry.detail ?? previewText) : null;
++    isReasoning && !expanded && !props.activityPreview ? sliceThoughtPreviewSource(workEntry.detail ?? previewText) : null;
+   const item = workEntry.projectedItem?.item;
+   const labelOnly = item !== undefined && inspectorRepeatsLabel(item, previewText);
++  const sameCommand = expanded && item?.type === "command_execution" && item.input.trim() === previewText;
+   // An opened edit row wraps a cut-off file name, since its panel no longer repeats the path.
+   const opensFileName = expanded && item?.type === "file_change";
+   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- only layout knows whether the label fits on one line
+   useLayoutEffect(() => {
+     const label = labelRef.current;
+-    const measures = labelOnly ? !expanded : opensFileName && !labelCutOff;
++    const measures = sameCommand || (labelOnly ? !expanded : opensFileName && !labelCutOff);
+     if (!label || !measures || !previewText) return;
+     const measure = () => setLabelCutOff(label.scrollWidth > label.clientWidth);
+     measure();
+     return observeResize(label, measure);
+-  }, [labelOnly, expanded, opensFileName, labelCutOff, previewText]);
++  }, [labelOnly, expanded, opensFileName, labelCutOff, previewText, sameCommand]);
+   const labelUncut = expanded && (labelOnly || (opensFileName && labelCutOff));
+   // Only a notice's summary names its threads; a question can repeat a thread's title by chance.
+   const threadNames =
+@@ -546,7 +579,7 @@
+               warning ? "text-warning-foreground" : "text-destructive-foreground",
+             )}
+           >
+-            {label}
++            {label}{warning && retry ? " · " + retry.progress : null}
+           </span>
+         }
+         trailing={
+@@ -715,9 +748,9 @@
+         ? "text-secondary-label"
+         : "text-foreground/80";
+   const threadLabel = isReasoning ? null : threadReadLabel(previewText, workEntry, threadTarget, m);
+-  const accessiblePreview = [threadLabel?.text ?? previewText, answerPreview]
+-    .filter(Boolean)
+-    .join(": ");
++  const accessiblePreview = retry
++    ? [previewText, retry.progress].join(" · ")
++    : [threadLabel?.text ?? previewText, answerPreview].filter(Boolean).join(": ");
+   const accessibleDisplayText = showFailedIndicator
+     ? gt`${{ label: accessiblePreview }}, tool call failed`
+     : accessiblePreview;
+@@ -770,7 +803,11 @@
+       }
+       toggle={rowToggleProps}
+       wrapLabel={wrapLabel}
+-      icon={
++      icon={retry ? (
++        retry.running ? <RotateCcwIcon aria-hidden className="size-4 text-warning" />
++          : item?.status === "completed" ? <CheckIcon aria-hidden className="size-4 text-diff-addition" />
++          : <CircleStopIcon aria-hidden className="size-4 text-icon-muted" />
++      ) : (
+         <span
+           className={iconWrapperClass}
+           role={showFailedIndicator ? "img" : undefined}
+@@ -933,6 +970,9 @@
+               onKeyDown={stopRowToggle}
+             />
+           ) : null}
++          {!expanded && item?.type === "command_execution" && !!item.exitCode && (
++            <span className="shrink-0 font-mono text-xs text-destructive">exit {item.exitCode}</span>
++          )}
+           {showFailedIndicator &&
+           !showDestructiveRowStyle &&
+           !toolIconAcceptsTint(entryToolIcon) ? (
+@@ -995,6 +1035,7 @@
+         <WorkLogDetails kind={item?.type === "file_change" ? "compact-panel" : "panel"}>
+           {workEntry.projectedItem && plainOutput === undefined ? (
+             <V2ItemInspector
++              repeatsCommand={sameCommand && !labelCutOff}
+               projectedItem={workEntry.projectedItem}
+               environmentId={ctx.activeThreadEnvironmentId}
+               cwd={ctx.markdownCwd}
+--- a/apps/web/src/components/chat/TimelineWorkGroupRows.tsx
++++ b/apps/web/src/components/chat/TimelineWorkGroupRows.tsx
+@@ -142,6 +142,7 @@
+           workEntry={workEntry}
+           workspaceRoot={workspaceRoot}
+           displayLabel={displayLabel}
++          timer={workEntry.toolLifecycleStatus === "inProgress" && workEntry.itemType === "command_execution" ? <ActivityTimer createdAt={activityStartedAt(workEntry)} /> : null}
+           groupAnchorKey={anchorKey}
+         />
+       ))}
+--- a/apps/web/src/components/chat/V2ItemInspector.tsx
++++ b/apps/web/src/components/chat/V2ItemInspector.tsx
+@@ -1,6 +1,5 @@
+ import { T, Var, useGT, useMessages } from "gt-react";
+ import { systemNoticeLabel } from "@t3tools/client-runtime/contract-labels";
+-import { providerErrorPresentation } from "@t3tools/client-runtime/work-log/presentation";
+ import type { ToolCallDiffTarget } from "../../diffPanelStore";
+ import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+ import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+@@ -38,14 +37,9 @@
+ import { RenderErrorBoundary } from "../RenderErrorBoundary";
+ import { FileReadResult } from "./FileReadResult";
+ import { FileSearchResults } from "./FileSearchResults";
+-import {
+-  CommandOutputNotice,
+-  CommandOutputPanel,
+-  useCommandOutputStreaming,
+-} from "./CommandOutputPanel";
++import { CommandDetail, CommandOutputPanel, useCommandOutputStreaming } from "./CommandOutputPanel";
+ import { resolveExternalWebLinkHref } from "./externalLinkContextMenu";
+ import type { ExpandedImagePreview } from "./ExpandedImagePreview";
+-import { ShellCommandBlock } from "./ShellCommandBlock";
+ import type { TurnItemSource } from "./timelineRowContext";
+ import {
+   fileChangeInspectorPaths,
+@@ -55,6 +49,7 @@
+ } from "./V2ItemInspector.logic";
+
+ interface V2ItemInspectorProps {
++  readonly repeatsCommand?: boolean;
+   readonly projectedItem: OrchestrationV2ProjectedTurnItem;
+   readonly environmentId: EnvironmentId;
+   readonly cwd?: string | undefined;
+@@ -422,20 +417,13 @@
+       ) : null}
+
+       {item.type === "command_execution" ? (
+-        <ShellCommandBlock
+-          command={item.input}
+-          status={
+-            item.exitCode !== undefined && item.exitCode !== 0 ? (
+-              <span className="shrink-0 font-mono text-destructive">
+-                <T>
+-                  exit <Var>{item.exitCode}</Var>
+-                </T>
+-              </span>
+-            ) : null
+-          }
+-        >
++        <>
++          <ToolOutputImages {...outputState} onImageExpand={props.onImageExpand} />
+           {streamsOutput ? (
+             <CommandOutputPanel
++              command={item.input}
++              repeatsLabel={props.repeatsCommand}
++              exitCode={item.exitCode}
+               environmentId={props.environmentId}
+               threadId={props.projectedItem.sourceThreadId}
+               itemId={props.projectedItem.sourceItemId}
+@@ -443,14 +431,16 @@
+               resizable="full"
+             />
+           ) : (
+-            <>
+-              <ToolOutput {...outputState} />
+-              {item.savedOutputPath !== undefined ? (
+-                <CommandOutputNotice path={item.savedOutputPath} />
+-              ) : null}
+-            </>
++            <CommandDetail
++              command={item.input}
++              repeatsLabel={props.repeatsCommand}
++              exitCode={item.exitCode}
++              savedOutputPath={item.savedOutputPath}
++              text={outputState.output ?? ""}
++              fallback={<ToolOutput {...outputState} />}
++            />
+           )}
+-        </ShellCommandBlock>
++        </>
+       ) : null}
+
+       {item.type === "file_change" && filePaths ? (
+@@ -584,7 +574,7 @@
+         <StructuredValue value={systemNoticeLabel(item.message, m)} />
+       ) : null}
+       {item.type === "error" ? (
+-        <StructuredValue value={providerErrorPresentation(item, m, locale).detail} />
++        <StructuredValue value={item.failure.message} />
+       ) : null}
+       {item.type === "todo_list" ? (
+         <StructuredValue

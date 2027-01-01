@@ -1,7 +1,6 @@
-diff --git a/apps/mobile/app.config.ts b/apps/mobile/app.config.ts
 --- a/apps/mobile/app.config.ts
 +++ b/apps/mobile/app.config.ts
-@@ -260,7 +260,7 @@
+@@ -257,7 +257,7 @@
        codeSigningCertificate: "./ota-signing.pem",
        codeSigningMetadata: { keyid: "main", alg: "rsa-v1_5-sha256" as const },
      } : {}),
@@ -10,26 +9,24 @@ diff --git a/apps/mobile/app.config.ts b/apps/mobile/app.config.ts
      fallbackToCacheTimeout: 0,
    },
    ios: {
-@@ -312,7 +312,10 @@
+@@ -309,7 +309,10 @@
    android: {
      icon: variant.assets.appIcon,
      package: variant.androidPackage,
 -    ...(APP_VARIANT === "production" ? { versionCode: 4 } : {}),
 +    ...(APP_VARIANT === "production" ? {
-+      versionCode: Number(process.env.ENVY_ANDROID_BUILD ?? "11"),
++      versionCode: Number(process.env.ENVY_ANDROID_BUILD ?? "12"),
 +      permissions: ["android.permission.REQUEST_INSTALL_PACKAGES"],
 +    } : {}),
      ...(repoEnv.T3CODE_ANDROID_GOOGLE_SERVICES_FILE
        ? { googleServicesFile: repoEnv.T3CODE_ANDROID_GOOGLE_SERVICES_FILE }
        : {}),
-diff --git a/apps/mobile/modules/t3-native-controls/android/src/main/java/expo/modules/t3nativecontrols/T3NativeControlsModule.kt b/apps/mobile/modules/t3-native-controls/android/src/main/java/expo/modules/t3nativecontrols/T3NativeControlsModule.kt
 --- a/apps/mobile/modules/t3-native-controls/android/src/main/java/expo/modules/t3nativecontrols/T3NativeControlsModule.kt
 +++ b/apps/mobile/modules/t3-native-controls/android/src/main/java/expo/modules/t3nativecontrols/T3NativeControlsModule.kt
-@@ -49,6 +49,30 @@
-     }
- 
+@@ -67,6 +67,30 @@
+
      AsyncFunction("signDpop") { key: ByteArray, input: ByteArray -> T3DpopKeys.sign(key, input) }
-+
+
 +    AsyncFunction("installUpdate").Coroutine { version: Int ->
 +      val context = appContext.reactContext ?: error("The app is not active.")
 +      val apk = withContext(Dispatchers.IO) { verifiedUpdate(context, version) }
@@ -53,11 +50,10 @@ diff --git a/apps/mobile/modules/t3-native-controls/android/src/main/java/expo/m
 +        }
 +      }
 +    }
- 
-     AsyncFunction("openFile") { uri: String, mimeType: String, promise: Promise ->
-       check(filePreviewPromise == null) { "A document viewer is already open." }
-diff --git a/apps/mobile/modules/t3-native-controls/android/src/main/java/expo/modules/t3nativecontrols/T3Update.kt b/apps/mobile/modules/t3-native-controls/android/src/main/java/expo/modules/t3nativecontrols/T3Update.kt
-new file mode 100644
++
+     AsyncFunction("compressText", ::compressText)
+
+     AsyncFunction("decompressText", ::decompressText)
 --- /dev/null
 +++ b/apps/mobile/modules/t3-native-controls/android/src/main/java/expo/modules/t3nativecontrols/T3Update.kt
 @@ -0,0 +1,25 @@

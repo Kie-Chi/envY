@@ -1,7 +1,6 @@
-diff --git a/apps/mobile/app.config.ts b/apps/mobile/app.config.ts
 --- a/apps/mobile/app.config.ts
 +++ b/apps/mobile/app.config.ts
-@@ -312,7 +312,7 @@
+@@ -309,7 +309,7 @@
    android: {
      icon: variant.assets.appIcon,
      package: variant.androidPackage,
@@ -10,19 +9,6 @@ diff --git a/apps/mobile/app.config.ts b/apps/mobile/app.config.ts
      ...(repoEnv.T3CODE_ANDROID_GOOGLE_SERVICES_FILE
        ? { googleServicesFile: repoEnv.T3CODE_ANDROID_GOOGLE_SERVICES_FILE }
        : {}),
-diff --git a/apps/mobile/modules/t3-native-controls/expo-module.config.json b/apps/mobile/modules/t3-native-controls/expo-module.config.json
---- a/apps/mobile/modules/t3-native-controls/expo-module.config.json
-+++ b/apps/mobile/modules/t3-native-controls/expo-module.config.json
-@@ -14,6 +14,7 @@
-       "expo.modules.t3nativecontrols.T3WorkspaceNavigationModule",
-       "expo.modules.t3nativecontrols.T3KeyboardCommandsModule",
-       "expo.modules.t3nativecontrols.T3FoldPostureModule",
-+      "expo.modules.t3nativecontrols.T3RuntimeDiagnosticsModule",
-       "expo.modules.t3nativecontrols.T3SecretInputModule"
-     ]
-   }
-diff --git a/apps/mobile/modules/t3-native-controls/android/src/main/java/expo/modules/t3nativecontrols/T3DiagnosticLog.kt b/apps/mobile/modules/t3-native-controls/android/src/main/java/expo/modules/t3nativecontrols/T3DiagnosticLog.kt
-new file mode 100644
 --- /dev/null
 +++ b/apps/mobile/modules/t3-native-controls/android/src/main/java/expo/modules/t3nativecontrols/T3DiagnosticLog.kt
 @@ -0,0 +1,54 @@
@@ -80,8 +66,6 @@ new file mode 100644
 +    return header.readText().substringAfter('\n') + lines
 +  }
 +}
-diff --git a/apps/mobile/modules/t3-native-controls/android/src/main/java/expo/modules/t3nativecontrols/T3RuntimeDiagnosticsModule.kt b/apps/mobile/modules/t3-native-controls/android/src/main/java/expo/modules/t3nativecontrols/T3RuntimeDiagnosticsModule.kt
-new file mode 100644
 --- /dev/null
 +++ b/apps/mobile/modules/t3-native-controls/android/src/main/java/expo/modules/t3nativecontrols/T3RuntimeDiagnosticsModule.kt
 @@ -0,0 +1,217 @@
@@ -302,8 +286,6 @@ new file mode 100644
 +    }
 +  }
 +}
-diff --git a/apps/mobile/modules/t3-native-controls/android/src/test/java/expo/modules/t3nativecontrols/T3DiagnosticLogTest.kt b/apps/mobile/modules/t3-native-controls/android/src/test/java/expo/modules/t3nativecontrols/T3DiagnosticLogTest.kt
-new file mode 100644
 --- /dev/null
 +++ b/apps/mobile/modules/t3-native-controls/android/src/test/java/expo/modules/t3nativecontrols/T3DiagnosticLogTest.kt
 @@ -0,0 +1,38 @@
@@ -345,7 +327,16 @@ new file mode 100644
 +    }
 +  }
 +}
-diff --git a/apps/mobile/src/components/RenderErrorBoundary.tsx b/apps/mobile/src/components/RenderErrorBoundary.tsx
+--- a/apps/mobile/modules/t3-native-controls/expo-module.config.json
++++ b/apps/mobile/modules/t3-native-controls/expo-module.config.json
+@@ -15,6 +15,7 @@
+       "expo.modules.t3nativecontrols.T3WorkspaceNavigationModule",
+       "expo.modules.t3nativecontrols.T3KeyboardCommandsModule",
+       "expo.modules.t3nativecontrols.T3FoldPostureModule",
++      "expo.modules.t3nativecontrols.T3RuntimeDiagnosticsModule",
+       "expo.modules.t3nativecontrols.T3SecretInputModule",
+       "expo.modules.t3nativecontrols.T3StoreUpdateModule",
+       "expo.modules.t3nativecontrols.T3BackgroundDownloadsModule"
 --- a/apps/mobile/src/components/RenderErrorBoundary.tsx
 +++ b/apps/mobile/src/components/RenderErrorBoundary.tsx
 @@ -1,3 +1,4 @@
@@ -361,12 +352,118 @@ diff --git a/apps/mobile/src/components/RenderErrorBoundary.tsx b/apps/mobile/sr
      Observe.reportError(error);
      this.setState({ componentStack: info.componentStack });
    }
-diff --git a/apps/mobile/src/features/diagnostics/SettingsDiagnosticsRouteScreen.tsx b/apps/mobile/src/features/diagnostics/SettingsDiagnosticsRouteScreen.tsx
+--- /dev/null
++++ b/apps/mobile/src/features/diagnostics/SettingsDiagnosticsRouteScreen.test.tsx
+@@ -0,0 +1,104 @@
++import { act, type ReactNode } from "react";
++import { createRoot } from "react-dom/client";
++import { expect, it, vi } from "vite-plus/test";
++
++interface Row {
++  label: string;
++  disabled?: boolean;
++  onPress: () => void;
++}
++const mocks = vi.hoisted(() => {
++  const state = { active: false, saved: false, failed: false };
++  return {
++    wrap: ({ children }: { children: ReactNode }) => children,
++    rows: new Map<string, Row>(),
++    copy: vi.fn(async () => true),
++    share: vi.fn(async () => {}),
++    native: {
++      start: vi.fn(async () => {
++        state.active = state.saved = true;
++      }),
++      stop: vi.fn(async () => {
++        state.active = false;
++      }),
++      clear: vi.fn(async () => {
++        state.active = state.saved = false;
++      }),
++      status: async () => ({ ...state }),
++      heartbeat: () => state.active,
++      report: async (summary: boolean) => (summary ? "summary" : "file:///cache/t3-runtime.txt"),
++    },
++  };
++});
++vi.mock("react-native", () => ({ View: mocks.wrap }));
++vi.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ bottom: 0 }) }));
++vi.mock("expo", () => ({ requireOptionalNativeModule: () => mocks.native }));
++vi.mock("expo-sharing", () => ({ shareAsync: mocks.share }));
++vi.mock("expo-application", () => ({ nativeBuildVersion: "4" }));
++vi.mock("expo-constants", () => ({ default: { expoConfig: { version: "2.4.1" } } }));
++vi.mock("expo-updates", () => ({ isEnabled: false, isEmbeddedLaunch: true }));
++vi.mock("@effect/atom-react", () => ({ useAtomValue: () => ({ _tag: "Initial" }) }));
++vi.mock("gt-react-native", () => ({ T: () => null, useGT: () => (s: string[]) => s[0] }));
++vi.mock("../../components/ui/AppActivityIndicator", () => ({ AppActivityIndicator: () => null }));
++vi.mock("../../components/ui/AppSymbol", () => ({ SymbolView: () => null }));
++vi.mock("../../components/ui/AppText", () => ({ AppText: () => null }));
++vi.mock("../../components/ui/ScreenScrollView", () => ({ ScreenScrollView: mocks.wrap }));
++vi.mock("../../components/ui/ListActionRow", () => ({
++  ListActionRow: (row: Row) => {
++    mocks.rows.set(row.label, row);
++    return null;
++  },
++}));
++vi.mock("../../lib/copyTextWithHaptic", () => ({ tryCopyTextWithHaptic: mocks.copy }));
++vi.mock("../../lib/foreground-handoff", () => ({ beginForegroundHandoff: () => () => {} }));
++vi.mock("../../state/preferences", () => ({}));
++vi.mock("../../state/use-atom-command", () => ({}));
++vi.mock("../observability/ConnectionTracesSwitch", () => ({ connectionTracesAvailable: false }));
++vi.mock("../observability/observe", () => ({ crashReportingAvailable: false }));
++vi.mock("../settings/components/SettingsScreen", () => ({ SettingsScreen: mocks.wrap }));
++vi.mock("../settings/components/SettingsSection", () => ({ SettingsSection: mocks.wrap }));
++vi.mock("../settings/components/SettingsSwitchRow", () => ({}));
++
++import { SettingsDiagnosticsRouteScreen } from "./SettingsDiagnosticsRouteScreen";
++
++it("records, stops, copies, shares and clears the saved session without sending on start", async () => {
++  const document = { nodeType: 9, addEventListener() {}, removeEventListener() {} };
++  const container = {
++    nodeType: 1,
++    tagName: "DIV",
++    namespaceURI: "http://www.w3.org/1999/xhtml",
++    ownerDocument: document,
++    addEventListener() {},
++    removeEventListener() {},
++  };
++  vi.stubGlobal("document", document);
++  vi.stubGlobal("window", { document, HTMLIFrameElement: EventTarget });
++  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
++  const root = createRoot(container as unknown as HTMLElement);
++  const press = async (label: string) => {
++    const row = mocks.rows.get(label);
++    expect(row?.disabled, label).toBe(false);
++    await act(async () => row?.onPress());
++  };
++  try {
++    await act(async () => root.render(<SettingsDiagnosticsRouteScreen />));
++    expect(mocks.rows.get("Copy summary")?.disabled).toBe(true);
++    await press("Start recording");
++    expect(mocks.native.start).toHaveBeenCalledWith("2.4.1 (4)", "embedded");
++    expect(mocks.share).not.toHaveBeenCalled();
++    expect(mocks.rows.get("Clear diagnostic log")?.disabled).toBe(true);
++    await press("Stop recording");
++    await press("Copy summary");
++    expect(mocks.copy).toHaveBeenCalledWith("summary", expect.anything());
++    await press("Share diagnostic log");
++    expect(mocks.share).toHaveBeenCalledWith(
++      "file:///cache/t3-runtime.txt",
++      expect.objectContaining({ mimeType: "text/plain" }),
++    );
++    await press("Clear diagnostic log");
++    expect(mocks.rows.get("Copy summary")?.disabled).toBe(true);
++  } finally {
++    await act(async () => root.unmount());
++    vi.unstubAllGlobals();
++  }
++});
 --- a/apps/mobile/src/features/diagnostics/SettingsDiagnosticsRouteScreen.tsx
 +++ b/apps/mobile/src/features/diagnostics/SettingsDiagnosticsRouteScreen.tsx
-@@ -8,7 +8,14 @@
- import * as Schema from "effect/Schema";
- import { AsyncResult, Atom } from "effect/reactivity";
+@@ -9,7 +9,14 @@
+ import * as AsyncResult from "effect/reactivity/AsyncResult";
+ import * as Atom from "effect/reactivity/Atom";
  import { T, useGT } from "gt-react-native";
 -import { useState } from "react";
 +import { useEffect, useState } from "react";
@@ -380,7 +477,7 @@ diff --git a/apps/mobile/src/features/diagnostics/SettingsDiagnosticsRouteScreen
  import { View } from "react-native";
  import { useSafeAreaInsets } from "react-native-safe-area-context";
 
-@@ -107,6 +114,7 @@
+@@ -139,6 +146,7 @@
          contentContainerClassName="gap-6 px-5 pt-4"
          contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 18) + 18 }}
        >
@@ -388,7 +485,7 @@ diff --git a/apps/mobile/src/features/diagnostics/SettingsDiagnosticsRouteScreen
          {crashReportingAvailable ? <CrashReportsSetting /> : null}
          {connectionTracesAvailable ? <ConnectionTracesSetting /> : null}
 
-@@ -159,6 +167,128 @@
+@@ -192,6 +200,128 @@
    );
  }
 
@@ -517,117 +614,6 @@ diff --git a/apps/mobile/src/features/diagnostics/SettingsDiagnosticsRouteScreen
  function CrashReportsSetting() {
    const preferences = useAtomValue(mobilePreferencesAtom);
    const savePreferences = useAtomCommand(saveMobilePreferences, { reportFailure: false });
-diff --git a/apps/mobile/src/features/diagnostics/SettingsDiagnosticsRouteScreen.test.tsx b/apps/mobile/src/features/diagnostics/SettingsDiagnosticsRouteScreen.test.tsx
-new file mode 100644
---- /dev/null
-+++ b/apps/mobile/src/features/diagnostics/SettingsDiagnosticsRouteScreen.test.tsx
-@@ -0,0 +1,104 @@
-+import { act, type ReactNode } from "react";
-+import { createRoot } from "react-dom/client";
-+import { expect, it, vi } from "vite-plus/test";
-+
-+interface Row {
-+  label: string;
-+  disabled?: boolean;
-+  onPress: () => void;
-+}
-+const mocks = vi.hoisted(() => {
-+  const state = { active: false, saved: false, failed: false };
-+  return {
-+    wrap: ({ children }: { children: ReactNode }) => children,
-+    rows: new Map<string, Row>(),
-+    copy: vi.fn(async () => true),
-+    share: vi.fn(async () => {}),
-+    native: {
-+      start: vi.fn(async () => {
-+        state.active = state.saved = true;
-+      }),
-+      stop: vi.fn(async () => {
-+        state.active = false;
-+      }),
-+      clear: vi.fn(async () => {
-+        state.active = state.saved = false;
-+      }),
-+      status: async () => ({ ...state }),
-+      heartbeat: () => state.active,
-+      report: async (summary: boolean) => (summary ? "summary" : "file:///cache/t3-runtime.txt"),
-+    },
-+  };
-+});
-+vi.mock("react-native", () => ({ View: mocks.wrap }));
-+vi.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ bottom: 0 }) }));
-+vi.mock("expo", () => ({ requireOptionalNativeModule: () => mocks.native }));
-+vi.mock("expo-sharing", () => ({ shareAsync: mocks.share }));
-+vi.mock("expo-application", () => ({ nativeBuildVersion: "4" }));
-+vi.mock("expo-constants", () => ({ default: { expoConfig: { version: "2.4.1" } } }));
-+vi.mock("expo-updates", () => ({ isEnabled: false, isEmbeddedLaunch: true }));
-+vi.mock("@effect/atom-react", () => ({ useAtomValue: () => ({ _tag: "Initial" }) }));
-+vi.mock("gt-react-native", () => ({ T: () => null, useGT: () => (s: string[]) => s[0] }));
-+vi.mock("../../components/ui/AppActivityIndicator", () => ({ AppActivityIndicator: () => null }));
-+vi.mock("../../components/ui/AppSymbol", () => ({ SymbolView: () => null }));
-+vi.mock("../../components/ui/AppText", () => ({ AppText: () => null }));
-+vi.mock("../../components/ui/ScreenScrollView", () => ({ ScreenScrollView: mocks.wrap }));
-+vi.mock("../../components/ui/ListActionRow", () => ({
-+  ListActionRow: (row: Row) => {
-+    mocks.rows.set(row.label, row);
-+    return null;
-+  },
-+}));
-+vi.mock("../../lib/copyTextWithHaptic", () => ({ tryCopyTextWithHaptic: mocks.copy }));
-+vi.mock("../../lib/foreground-handoff", () => ({ beginForegroundHandoff: () => () => {} }));
-+vi.mock("../../state/preferences", () => ({}));
-+vi.mock("../../state/use-atom-command", () => ({}));
-+vi.mock("../observability/ConnectionTracesSwitch", () => ({ connectionTracesAvailable: false }));
-+vi.mock("../observability/observe", () => ({ crashReportingAvailable: false }));
-+vi.mock("../settings/components/SettingsScreen", () => ({ SettingsScreen: mocks.wrap }));
-+vi.mock("../settings/components/SettingsSection", () => ({ SettingsSection: mocks.wrap }));
-+vi.mock("../settings/components/SettingsSwitchRow", () => ({}));
-+
-+import { SettingsDiagnosticsRouteScreen } from "./SettingsDiagnosticsRouteScreen";
-+
-+it("records, stops, copies, shares and clears the saved session without sending on start", async () => {
-+  const document = { nodeType: 9, addEventListener() {}, removeEventListener() {} };
-+  const container = {
-+    nodeType: 1,
-+    tagName: "DIV",
-+    namespaceURI: "http://www.w3.org/1999/xhtml",
-+    ownerDocument: document,
-+    addEventListener() {},
-+    removeEventListener() {},
-+  };
-+  vi.stubGlobal("document", document);
-+  vi.stubGlobal("window", { document, HTMLIFrameElement: EventTarget });
-+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-+  const root = createRoot(container as unknown as HTMLElement);
-+  const press = async (label: string) => {
-+    const row = mocks.rows.get(label);
-+    expect(row?.disabled, label).toBe(false);
-+    await act(async () => row?.onPress());
-+  };
-+  try {
-+    await act(async () => root.render(<SettingsDiagnosticsRouteScreen />));
-+    expect(mocks.rows.get("Copy summary")?.disabled).toBe(true);
-+    await press("Start recording");
-+    expect(mocks.native.start).toHaveBeenCalledWith("2.4.1 (4)", "embedded");
-+    expect(mocks.share).not.toHaveBeenCalled();
-+    expect(mocks.rows.get("Clear diagnostic log")?.disabled).toBe(true);
-+    await press("Stop recording");
-+    await press("Copy summary");
-+    expect(mocks.copy).toHaveBeenCalledWith("summary", expect.anything());
-+    await press("Share diagnostic log");
-+    expect(mocks.share).toHaveBeenCalledWith(
-+      "file:///cache/t3-runtime.txt",
-+      expect.objectContaining({ mimeType: "text/plain" }),
-+    );
-+    await press("Clear diagnostic log");
-+    expect(mocks.rows.get("Copy summary")?.disabled).toBe(true);
-+  } finally {
-+    await act(async () => root.unmount());
-+    vi.unstubAllGlobals();
-+  }
-+});
-diff --git a/apps/mobile/src/features/diagnostics/runtimeDiagnostics.test.ts b/apps/mobile/src/features/diagnostics/runtimeDiagnostics.test.ts
-new file mode 100644
 --- /dev/null
 +++ b/apps/mobile/src/features/diagnostics/runtimeDiagnostics.test.ts
 @@ -0,0 +1,95 @@
@@ -726,8 +712,6 @@ new file mode 100644
 +    expect(beginImage(true)).toBeNull();
 +  });
 +});
-diff --git a/apps/mobile/src/features/diagnostics/runtimeDiagnostics.ts b/apps/mobile/src/features/diagnostics/runtimeDiagnostics.ts
-new file mode 100644
 --- /dev/null
 +++ b/apps/mobile/src/features/diagnostics/runtimeDiagnostics.ts
 @@ -0,0 +1,134 @@
@@ -865,7 +849,6 @@ new file mode 100644
 +  const dimensions = size ? [Math.round(size.width), Math.round(size.height)] : [];
 +  recorder.record([event, request.id, elapsed, ...dimensions].join(" "));
 +}
-diff --git a/apps/mobile/src/features/observability/observe.ts b/apps/mobile/src/features/observability/observe.ts
 --- a/apps/mobile/src/features/observability/observe.ts
 +++ b/apps/mobile/src/features/observability/observe.ts
 @@ -1,5 +1,6 @@
@@ -887,39 +870,37 @@ diff --git a/apps/mobile/src/features/observability/observe.ts b/apps/mobile/src
    });
  }
 
-diff --git a/apps/mobile/src/features/threads/ThreadFeed.tsx b/apps/mobile/src/features/threads/ThreadFeed.tsx
 --- a/apps/mobile/src/features/threads/ThreadFeed.tsx
 +++ b/apps/mobile/src/features/threads/ThreadFeed.tsx
-@@ -12,6 +12,7 @@
+@@ -33,6 +33,7 @@
+ import { collectMobileAssistantTextSelectors } from "../../lib/assistantCitationSelection";
  import { Button } from "../../components/ui/Button";
  import * as Dialog from "../../components/ui/Dialog";
- import { ASSISTANT_CITATION_MAX_TEXT_LENGTH, type AssistantCitation } from "@t3tools/contracts";
 +import { recordFeed } from "../diagnostics/runtimeDiagnostics";
- import { useOpenPullRequest } from "../../native/useOpenPullRequest";
- import { useWorkspaceSettledContentWidth } from "../layout/workspace-content-width";
- import { fileBasename } from "@t3tools/shared/path";
-@@ -4150,6 +4151,7 @@
+ import {
+   ASSISTANT_CITATION_MAX_TEXT_LENGTH,
+   type AssistantCitation,
+@@ -5061,6 +5062,7 @@
    const reportMetrics = (ready: boolean) => {
      const state = listRef.current?.getState();
      if (!state) return;
 +    recordFeed(state, props.feed.length);
+     // Opening at the last user message lands when that scroll does, not at the end it starts from.
      if (
        settling &&
-       ready &&
-diff --git a/apps/mobile/src/features/threads/ThreadMarkdownImage.tsx b/apps/mobile/src/features/threads/ThreadMarkdownImage.tsx
 --- a/apps/mobile/src/features/threads/ThreadMarkdownImage.tsx
 +++ b/apps/mobile/src/features/threads/ThreadMarkdownImage.tsx
-@@ -5,7 +5,8 @@
- import { AsyncResult, Atom } from "effect/reactivity";
+@@ -8,7 +8,8 @@
+ import * as Atom from "effect/reactivity/Atom";
  import { Image } from "expo-image";
  import { T, useGT } from "gt-react-native";
--import { createContext, useContext, useId, useState } from "react";
-+import { createContext, useContext, useId, useRef, useState } from "react";
+-import { createContext, useContext, useId, useState, type ReactElement } from "react";
++import { createContext, useContext, useId, useRef, useState, type ReactElement } from "react";
 +import { beginImage, recordImage } from "../diagnostics/runtimeDiagnostics";
  import { fetch } from "expo/fetch";
- import { parse, SvgAst, type JsxAST } from "react-native-svg";
+ import { parse, SvgAst, type JsxAST, type Middleware } from "react-native-svg";
  import { Pressable, StyleSheet, View, type ViewStyle } from "react-native";
-@@ -240,6 +241,7 @@
+@@ -286,6 +287,7 @@
    readonly onError: () => void;
  }) {
    const [loaded, setLoaded] = useState(false);
@@ -927,7 +908,7 @@ diff --git a/apps/mobile/src/features/threads/ThreadMarkdownImage.tsx b/apps/mob
    const thumbnail = useContext(ViewedImageThumbnailContext);
 
    return (
-@@ -249,11 +251,19 @@
+@@ -295,11 +297,17 @@
          contentFit="contain"
          cachePolicy={thumbnail ? "disk" : "memory-disk"}
          accessible={false}
@@ -940,11 +921,8 @@ diff --git a/apps/mobile/src/features/threads/ThreadMarkdownImage.tsx b/apps/mob
            setLoaded(true);
            if (!thumbnail) props.onLoad(event.source);
          }}
--        onError={props.onError}
-+        onError={() => {
+         onError={() => {
 +          recordImage(request.current, "image_error");
-+          props.onError();
-+        }}
+           props.onError();
+         }}
          style={{ width: "100%", height: "100%", opacity: loaded ? 1 : 0 }}
-       />
-       {loaded ? null : <ThreadMarkdownImageLoading />}

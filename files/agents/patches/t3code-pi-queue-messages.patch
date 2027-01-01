@@ -1,625 +1,89 @@
---- a/apps/server/src/observability/RpcInstrumentation.ts
-+++ b/apps/server/src/observability/RpcInstrumentation.ts
-@@ -201,6 +201,7 @@
-   [WS_METHODS.assetsPersistChatAttachments]: "orchestration",
-   [WS_METHODS.attachmentsCreateUploadUrl]: "workspace",
-   [WS_METHODS.attachmentsDelete]: "workspace",
-+  [WS_METHODS.providerQueueControl]: "provider",
-   [WS_METHODS.providerUploadFeedback]: "provider",
-   [WS_METHODS.mcpAppsCallTool]: "provider",
-   [WS_METHODS.mcpAppsToolInfo]: "provider",
---- a/apps/server/src/ws.ts
-+++ b/apps/server/src/ws.ts
-@@ -58,6 +58,7 @@
-   OrchestrationGetFullThreadDiffError,
-   OrchestrationSearchThreadsError,
-   OrchestrationV2SearchThreadError,
-+  ProviderQueueControlError,
-   OrchestrationGetTurnDiffError,
-   ORCHESTRATION_V2_WS_METHODS,
-   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
-@@ -2607,6 +2608,19 @@
-         [WS_METHODS.mcpAppsReadResource]: (input) => mcpAppRequests.readResource(input),
-         [WS_METHODS.providerMcpSignInStart]: (input) => mcpSignIn.start(input),
-         [WS_METHODS.providerMcpSignInComplete]: (input) => mcpSignIn.complete(input),
-+        [WS_METHODS.providerQueueControl]: Effect.fnUntraced(function* (input) {
-+          const projection = yield* threadManagement.getThreadRecords(input.threadId, ["providerThreads"]);
-+          const providerThread = projection.providerThreads.find(candidate => candidate.id === input.providerThreadId);
-+          if (!providerThread || projection.thread.activeProviderThreadId !== providerThread.id || providerThread.providerSessionId === null) {
-+            return yield* new ProviderQueueControlError({ detail: "The active agent session changed. Reopen the delivery plan." });
-+          }
-+          const runtime = Option.getOrNull(yield* providerSessionsV2.get(providerThread.providerSessionId));
-+          if (!runtime?.controlQueue) return yield* new ProviderQueueControlError({ detail: "This agent session does not support delivery controls." });
-+          yield* runtime.controlQueue({ providerThread, control: input.control });
-+        }, effect => effect.pipe(Effect.mapError(cause => new ProviderQueueControlError({
-+          detail: typeof cause === "object" && cause !== null && "detail" in cause && typeof cause.detail === "string"
-+            ? cause.detail.slice(0, 1024) : "Could not change the delivery plan. Try again.",
-+        })))),
-         [WS_METHODS.providerUploadFeedback]:
-           /* Request instrumentation already owns the span; keep this helper in that context. */
-           Effect.fnUntraced(
---- a/apps/web/src/components/ChatView.tsx
-+++ b/apps/web/src/components/ChatView.tsx
-@@ -433,1 +433,3 @@
--import { branchMismatchBannerItem, extensionStatusBannerItem } from "./chat/ThreadActivityBanners";
-+import { branchMismatchBannerItem, extensionStatusBannerItems } from "./chat/ThreadActivityBanners";
-+import type { PiQueueControlHandle } from "./chat/QueueMessageList";
-+import { QueueMessageControl, QueueMessagePauseAction } from "./chat/QueueMessageControl";
-@@ -2197,9 +2198,10 @@
-   };
-   const sendAppMessageStable = useStableCallback(sendAppMessage);
-   const queuedRunsControlRef = useRef<QueuedRunsControlHandle>(null);
-+  const piQueueControlRef = useRef<PiQueueControlHandle>(null);
-   const steerNextQueuedMessage = (repeat = false) =>
-     routeKind !== "draft" && queuedRunsControlRef.current?.steerNext(repeat) === true;
-   const steerNextQueuedMessageStable = useStableCallback(steerNextQueuedMessage);
- 
-   const {
-     activatePanelTerminalStable,
-@@ -2933,3 +2933,3 @@
-   const threadHandoffBannerItem = useThreadHandoffBannerItem(activeThreadShell);
--  const composerBannerItems = (() => {
-+  const unorderedComposerBannerItems = (() => {
-     const handoffItems = threadHandoffBannerItem === null ? [] : [threadHandoffBannerItem];
-@@ -2772,10 +2775,36 @@
-           ]
-         : [];
-     const limitRecoveryItems = limitRecoveryBanner === null ? [] : [limitRecoveryBanner];
--    const extensionStatusBanner = extensionStatusBannerItem(
--      deriveProviderExtensionStatuses(serverProjection),
-+    const extensionStatuses = deriveProviderExtensionStatuses(serverProjection);
-+    const piQueueMessages = extensionStatuses.find(status => status.key === "queue")?.queueMessages;
-+    const extensionStatusItems = extensionStatusBannerItems(
-+      extensionStatuses,
-+      isServerThread && activeThreadId !== null && serverThread?.activeProviderThreadId && piQueueMessages ? (
-+        <QueueMessageControl
-+          key={activeThreadId + ":" + serverThread.activeProviderThreadId}
-+          ref={piQueueControlRef}
-+          queue={piQueueMessages}
-+          options={{
-+            environmentId,
-+            threadId: activeThreadId,
-+            providerThreadId: serverThread.activeProviderThreadId,
-+            enabled: canOperateThread,
-+          }}
-+        />
-+      ) : undefined,
-+      isServerThread && activeThreadId !== null && serverThread?.activeProviderThreadId && piQueueMessages ? (
-+        <QueueMessagePauseAction
-+          key={activeThreadId + ":" + serverThread.activeProviderThreadId + ":pause"}
-+          queue={piQueueMessages}
-+          options={{
-+            environmentId,
-+            threadId: activeThreadId,
-+            providerThreadId: serverThread.activeProviderThreadId,
-+            enabled: canOperateThread,
-+          }}
-+        />
-+      ) : undefined,
-     );
--    const extensionStatusItems = extensionStatusBanner === null ? [] : [extensionStatusBanner];
-     const usageLimitsItems = usageLimitsBanner === null ? [] : [usageLimitsBanner];
-     const projectCloneItems = projectCloneBannerItem === null ? [] : [projectCloneBannerItem];
-     // An approval's feedback goes to that approval; the armed session waits for the next message.
-@@ -2830,6 +2859,10 @@
-       ),
-     ];
-   })() as ComposerBannerStackItem[];
-+  const composerBannerItems = [
-+    ...unorderedComposerBannerItems.filter(item => item.id !== "pi-queue"),
-+    ...unorderedComposerBannerItems.filter(item => item.id === "pi-queue"),
-+  ];
- 
-   if (
-     terminalUiLaunchContext !== null &&
-@@ -2921,7 +2954,8 @@
-       "thread.editQueuedMessage": ({ event }) =>
-         routeKind !== "draft" &&
-         composerRef.current?.isCaretAtStart() === true &&
--        queuedRunsControlRef.current?.editLatest(event.repeat) === true,
-+        (piQueueControlRef.current?.editLatest(event.repeat) === true ||
-+          queuedRunsControlRef.current?.editLatest(event.repeat) === true),
-       "thread.stop": ({ event }) => {
-         if (!canInterruptRunningThread) return false;
-         if (!event.repeat) void onInterruptStable();
---- a/apps/web/src/components/chat/GoalTaskList.tsx
-+++ b/apps/web/src/components/chat/GoalTaskList.tsx
-@@ -6,10 +6,13 @@
-   const phaseId = goal.tasks.slice(0, currentIndex + 1).findLast((task) => task.depth === 0)?.id;
-   return (
-     <details open className="mt-2 min-w-0 text-sm">
--      <summary className="cursor-pointer list-none text-muted-foreground [&::-webkit-details-marker]:hidden">
-+      <summary className="cursor-pointer list-none text-muted-foreground wrap-anywhere [&::-webkit-details-marker]:hidden">
-         Tasks {goal.completed}/{goal.total} · {goal.title}
-       </summary>
--      <ol aria-label="Goal tasks" className="mt-2 max-h-64 space-y-1 overflow-y-auto pr-2">
-+      <ol
-+        aria-label="Goal tasks"
-+        className="mt-2 max-h-64 space-y-1 overflow-y-auto overscroll-contain pe-2"
-+      >
-         {goal.tasks.map((task) => {
-           const current = task.id === goal.currentTaskId || task.id === phaseId;
-           const status =
-@@ -37,10 +40,13 @@
-               aria-current={
-                 task.id === goal.currentTaskId && !goal.currentTaskInferred ? "step" : undefined
-               }
--              className={`flex gap-2 ${tone}${current ? " font-medium" : ""}`}
-+              className={`flex min-w-0 gap-2 ${tone}${current ? " font-medium" : ""}`}
-               style={{ paddingInlineStart: Math.min(task.depth, 6) * 16 }}
-             >
--              <span aria-label={status} className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center">
-+              <span
-+                aria-label={status}
-+                className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center"
-+              >
-                 {task.status === "complete" ? (
-                   <CheckIcon className="size-3.5" />
-                 ) : task.status === "skipped" ? (
 --- /dev/null
-+++ b/apps/web/src/components/chat/QueueMessageControl.tsx
-@@ -0,0 +1,65 @@
-+import type { EnvironmentId, OrchestrationV2QueueMessages, ProviderThreadId, ThreadId } from "@t3tools/contracts";
-+import { isAtomCommandInterrupted, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
-+import { PauseIcon, PlayIcon } from "lucide-react";
-+import { useState, type Ref } from "react";
-+import { threadEnvironment } from "../../state/threads";
-+import { useAtomCommand } from "../../state/use-atom-command";
-+import { QueueMessageList, type PiQueueControlHandle } from "./QueueMessageList";
-+
-+export interface QueueMessageControlOptions {
-+  environmentId: EnvironmentId;
-+  threadId: ThreadId;
-+  providerThreadId: ProviderThreadId;
-+  enabled: boolean;
-+}
-+
-+export function QueueMessageControl({ queue, options, ref }: { queue: OrchestrationV2QueueMessages; options: QueueMessageControlOptions; ref?: Ref<PiQueueControlHandle> | undefined }) {
-+  const controlQueue = useAtomCommand(threadEnvironment.controlProviderQueue);
-+  return <QueueMessageList queue={queue} ref={ref} onControl={options.enabled ? async control => {
-+    const result = await controlQueue({ environmentId: options.environmentId, input: { threadId: options.threadId, providerThreadId: options.providerThreadId, control } });
-+    if (result._tag === "Failure") {
-+      if (isAtomCommandInterrupted(result)) throw new Error("Queue operation interrupted. Check the delivery plan before retrying.");
-+      const error = squashAtomCommandFailure(result);
-+      throw error instanceof Error ? error : new Error("Could not change the delivery plan.");
-+    }
-+  } : undefined} />;
-+}
-+
-+export function QueueMessagePauseAction({ queue, options }: { queue: OrchestrationV2QueueMessages; options: QueueMessageControlOptions }) {
-+  const controlQueue = useAtomCommand(threadEnvironment.controlProviderQueue);
-+  const [busy, setBusy] = useState(false);
-+  const [error, setError] = useState<string | null>(null);
-+  const paused = queue.paused;
-+  const disabled = !options.enabled || queue.plan === undefined || queue.plan.editor !== null || busy;
-+  const onClick = async () => {
-+    if (disabled || !queue.plan) return;
-+    setBusy(true);
-+    setError(null);
-+    let failure: Error | null = null;
-+    try {
-+      const result = await controlQueue({
-+        environmentId: options.environmentId,
-+        input: {
-+          threadId: options.threadId,
-+          providerThreadId: options.providerThreadId,
-+          control: { action: "pause", paused: !paused, revision: queue.plan.revision },
-+        },
-+      });
-+      if (result._tag === "Failure") {
-+        if (isAtomCommandInterrupted(result)) {
-+          failure = new Error("Queue operation interrupted.");
-+        } else {
-+          const cause = squashAtomCommandFailure(result);
-+          failure = cause instanceof Error ? cause : new Error("Could not change the delivery plan.");
-+        }
-+      }
-+    } catch (cause) {
-+      failure = cause instanceof Error ? cause : new Error("Could not change the delivery plan.");
-+    }
-+    setBusy(false);
-+    if (failure) setError(failure.message);
-+  };
-+  return <button type="button" disabled={disabled} title={error ?? undefined} aria-label={paused ? "Resume queue" : "Pause queue"} onClick={() => void onClick()} className="inline-flex min-h-6 items-center gap-1 rounded px-1.5 text-xs text-muted-foreground hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50">
-+    {paused ? <PlayIcon className="size-3" /> : <PauseIcon className="size-3" />}{paused ? "Resume queue" : "Pause queue"}
-+  </button>;
-+}
---- /dev/null
-+++ b/apps/web/src/components/chat/QueueMessageList.test.tsx
-@@ -0,0 +1,102 @@
-+import type { OrchestrationV2QueueMessages, OrchestrationV2GoalTasks } from "@t3tools/contracts";
-+import { renderToStaticMarkup } from "react-dom/server";
-+import { describe, expect, it } from "vite-plus/test";
-+import { QueueMessageList } from "./QueueMessageList";
-+import { extensionStatusBannerItems } from "./ThreadActivityBanners";
-+
-+const queue: OrchestrationV2QueueMessages = {
-+  version: 1,
-+  total: 2,
-+  paused: true,
-+  activity: null,
-+  items: [
-+    {
-+      id: "follow-up-1",
-+      text: "先验证\n保留第二行",
-+      paused: true,
-+      imageCount: 0,
-+      truncated: false,
-+    },
-+    { id: "follow-up-3", text: "Then verify", paused: false, imageCount: 2, truncated: false },
-+  ],
-+};
-+const goal: OrchestrationV2GoalTasks = {
-+  version: 1,
-+  goalId: "fixture",
-+  title: "Goal title",
-+  status: "running",
-+  completed: 0,
-+  total: 1,
-+  currentTaskId: null,
-+  currentTaskInferred: false,
-+  tasks: [{ id: "task", title: "Goal task", status: "pending", depth: 0 }],
-+};
-+
-+describe("QueueMessageList", () => {
-+  it("preserves follow-up order, multiline content, held rows and attachment counts", () => {
-+    const html = renderToStaticMarkup(<QueueMessageList queue={queue} />);
-+    expect(html).toContain("Queued follow-up messages");
-+    expect(html).toContain("先验证\n保留第二行");
-+    expect(html.indexOf("follow-up-1")).toBeLessThan(html.indexOf("follow-up-3"));
-+    expect(html).toContain('aria-label="Held"');
-+    expect(html).toContain('aria-label="Pending"');
-+    expect(html).toContain("2 image attachments");
-+  });
-+
-+  it("escapes message content and exposes long-message and large-queue limits", () => {
-+    const html = renderToStaticMarkup(
-+      <QueueMessageList
-+        queue={{
-+          ...queue,
-+          total: 3,
-+          items: [{ ...queue.items[0]!, text: "<script>" + "x".repeat(4000), truncated: true }],
-+        }}
-+      />,
-+    );
-+    expect(html).not.toContain("<script>");
-+    expect(html).toContain("&lt;script&gt;");
-+    expect(html).toContain("x".repeat(4000));
-+    expect(html).toContain("Message preview truncated");
-+    expect(html).toContain("2 more queued messages");
-+    expect(html).toContain("wrap-anywhere");
-+  });
-+
-+  it("renders image-only messages without exposing attachment data", () => {
-+    const html = renderToStaticMarkup(
-+      <QueueMessageList queue={{ ...queue, items: [{ ...queue.items[1]!, text: "" }] }} />,
-+    );
-+    expect(html).toContain("Image only message");
-+    expect(html).toContain("2 image attachments");
-+  });
-+});
-+
-+describe("Pi extension banners", () => {
-+  it("separates Goal, Queue and other statuses with aligned structured bodies", () => {
-+    const items = extensionStatusBannerItems([
-+      { key: "queue", text: "Queue mobile preview", queueMessages: queue },
-+      { key: "goal", text: "Goal status", goalTasks: goal },
-+      { key: "custom", text: "Other status" },
-+    ]);
-+    expect(items.map((item) => item.id)).toEqual(["pi-goal", "pi-queue", "pi-extension-status"]);
-+    expect(renderToStaticMarkup(<>{items[0]!.title}</>)).not.toContain("Queue mobile preview");
-+    expect(renderToStaticMarkup(<>{items[1]!.title}</>)).toContain("Delivery plan · 2 follow-ups · Paused");
-+    expect(renderToStaticMarkup(<>{items[2]!.title}</>)).toContain("Other status");
-+    for (const item of items.slice(0, 2)) {
-+      const html = renderToStaticMarkup(<>{item.children}</>);
-+      expect(html).toContain("ps-8 sm:ps-7");
-+      expect(html).toContain("pe-2 pb-2");
-+    }
-+  });
-+
-+  it("supports summary-only extensions and removes emptied queues", () => {
-+    const legacy = extensionStatusBannerItems([{ key: "queue", text: "Queue: 1 pending" }]);
-+    expect(legacy.map((item) => item.id)).toEqual(["pi-extension-status"]);
-+    expect(renderToStaticMarkup(<>{legacy[0]!.title}</>)).toContain("Queue: 1 pending");
-+    expect(extensionStatusBannerItems([])).toEqual([]);
-+    expect(
-+      extensionStatusBannerItems([{ key: "goal", text: "Goal", goalTasks: goal }]).map(
-+        (item) => item.id,
-+      ),
-+    ).toEqual(["pi-goal"]);
-+  });
-+});
---- /dev/null
-+++ b/apps/web/src/components/chat/QueueMessageList.tsx
-@@ -0,0 +1,168 @@
-+import type { OrchestrationV2QueueMessages, ProviderQueueControl } from "@t3tools/contracts";
-+import { ArrowDownIcon, ArrowRightIcon, ArrowUpIcon, Clock3Icon, EllipsisIcon, PauseIcon, PencilIcon, PlayIcon, Trash2Icon } from "lucide-react";
-+import { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
-+import { Button } from "../ui/button";
-+import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
-+import { randomUUID } from "~/lib/utils";
-+
-+export interface PiQueueControlHandle { editLatest: (repeat: boolean) => boolean; }
-+type Action = Omit<ProviderQueueControl, "revision">;
-+type Editor = { id: string; owner: string; text: string };
-+
-+export function queuePlanLabel(queue: OrchestrationV2QueueMessages): string {
-+  if (!queue.plan) return queue.paused ? "Paused" : "Active";
-+  const labels = {
-+    paused: queue.plan.errorHold ? "Paused after failed run" : "Paused",
-+    "row-paused": "Held at paused message",
-+    editing: "Held while editing",
-+    control: "Waiting for " + (queue.activity ?? "session control"),
-+    "steer-first": "Steering message goes first",
-+    ready: "Next: start queued run",
-+    "after-run": "Next: after this run",
-+  };
-+  return labels[queue.plan.state];
-+}
-+
-+export function QueueMessageList({ queue, onControl, ref }: {
-+  readonly queue: OrchestrationV2QueueMessages;
-+  readonly onControl?: ((control: ProviderQueueControl) => Promise<void>) | undefined;
-+  readonly ref?: Ref<PiQueueControlHandle> | undefined;
-+}) {
-+  const [owner, setOwner] = useState(randomUUID);
-+  const [showAll, setShowAll] = useState(false);
-+  const [expandedId, setExpandedId] = useState<string | null>(null);
-+  const [busy, setBusy] = useState(false);
-+  const [error, setError] = useState<string | null>(null);
-+  const [draft, setDraft] = useState<Editor | null>(null);
-+  const [dismissedEditor, setDismissedEditor] = useState<string | null>(null);
-+  const remoteEditor = queue.plan?.editor;
-+  const ownsEdit = remoteEditor?.owner === owner;
-+  if (ownsEdit && !draft && dismissedEditor !== remoteEditor.id) setDraft(remoteEditor);
-+  const canControl = onControl !== undefined && queue.plan !== undefined;
-+  const locked = busy || !canControl || remoteEditor != null || draft !== null;
-+  const perform = async (action: Action): Promise<boolean> => {
-+    if (!onControl || !queue.plan) return false;
-+    setBusy(true);
-+    setError(null);
-+    let succeeded = false;
-+    try { await onControl({ ...action, revision: queue.plan.revision }); succeeded = true; }
-+    catch (cause) { setError(cause instanceof Error ? cause.message : "Could not change the delivery plan."); }
-+    setBusy(false);
-+    return succeeded;
-+  };
-+  const beginEdit = (id: string) => {
-+    const editOwner = randomUUID();
-+    setOwner(editOwner);
-+    setDismissedEditor(null);
-+    setDraft(current => current?.id === id ? { ...current, owner: editOwner } : current);
-+    void perform({ action: "begin-edit", id, owner: editOwner });
-+  };
-+  useImperativeHandle(ref, () => ({
-+    editLatest: (repeat) => {
-+      const last = queue.items.at(-1);
-+      if (!canControl || !last) return false;
-+      if (locked) return true;
-+      if (queue.total > queue.items.length) {
-+        setError("The newest message is outside this preview. Choose a visible message from its menu.");
-+        return true;
-+      }
-+      if (!repeat) beginEdit(last.id);
-+      return true;
-+    },
-+  }));
-+  const closeEdit = async (save: boolean) => {
-+    if (!draft) return false;
-+    if (!ownsEdit && !save) { setDismissedEditor(draft.id); setDraft(null); return true; }
-+    if (await perform({ action: save ? "save-edit" : "cancel-edit", id: draft.id, owner, ...(save ? { text: draft.text } : {}) })) {
-+      setDismissedEditor(draft.id); setDraft(null);
-+      return true;
-+    }
-+    return false;
-+  };
-+  const rows = showAll ? queue.items : queue.items.slice(0, 3);
-+  return (
-+    <section aria-label="Pi delivery plan" className="min-w-0 text-sm">
-+      <ol aria-label="Queued follow-up messages" className="max-h-48 divide-y divide-border/50 overflow-y-auto overscroll-contain pe-1">
-+        {rows.map((item, index) => {
-+          const held = item.paused || item.held || (queue.paused && item.dispatchHead);
-+          const label = item.paused ? "Held" : item.held ? "Held while editing" : item.dispatchHead ? queue.paused ? "Queue paused" : "Next to send" : "Pending";
-+          const detailLabel = item.paused || item.held || (item.dispatchHead && !queue.paused) ? label : null;
-+          return <li key={item.id} data-queue-id={item.id} data-queue-head={item.dispatchHead || undefined} className="group/queue-row flex min-w-0 items-start gap-2 py-1">
-+            <span aria-label={label} className={"mt-0.5 flex size-4 shrink-0 items-center justify-center " + (held ? "text-amber-600 dark:text-amber-400" : item.dispatchHead ? "text-primary" : "text-muted-foreground/60")}>
-+              {held ? <PauseIcon className="size-3.5" /> : item.dispatchHead ? <ArrowRightIcon className="size-3.5" /> : <Clock3Icon className="size-3.5" />}
-+            </span>
-+            <div className="min-w-0 flex-1">
-+              <button type="button" aria-expanded={expandedId === item.id} onClick={() => setExpandedId(expandedId === item.id ? null : item.id)} className="block w-full rounded text-start focus-visible:outline-2 focus-visible:outline-ring">
-+                <span className={"whitespace-pre-wrap wrap-anywhere text-[13px] leading-5 " + (expandedId === item.id ? "block" : "line-clamp-2")}>{item.text || (item.imageCount > 0 ? "(Image only message)" : "(No text)")}</span>
-+              </button>
-+              {detailLabel || item.imageCount > 0 || item.truncated ? <div className="mt-0.5 text-[11px] leading-4 text-muted-foreground wrap-anywhere">
-+                {detailLabel ? <span className="me-2">{detailLabel}</span> : null}
-+                {item.imageCount > 0 ? <span>{item.imageCount} image {item.imageCount === 1 ? "attachment" : "attachments"}</span> : null}
-+                {item.truncated ? <span className="ms-1">Message preview truncated. Open Edit for the full text.</span> : null}
-+              </div> : null}
-+            </div>
-+            {canControl ? <Menu><MenuTrigger disabled={locked} aria-label={"Actions for queued message " + (index + 1)} className="flex size-6 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-40"><EllipsisIcon className="size-4" /></MenuTrigger>
-+              <MenuPopup align="end" side="top">
-+                <p className="px-2 py-1 font-mono text-[10px] text-muted-foreground">{item.id}</p>
-+                <MenuItem onClick={() => beginEdit(item.id)}><PencilIcon />Edit message</MenuItem>
-+                <MenuItem onClick={() => void perform({ action: "row-pause", id: item.id, paused: !item.paused })}>{item.paused ? <PlayIcon /> : <PauseIcon />}{item.paused ? "Resume message" : "Hold message"}</MenuItem>
-+                <MenuItem disabled={index === 0} onClick={() => void perform({ action: "move", id: item.id, direction: -1 })}><ArrowUpIcon />Move up</MenuItem>
-+                <MenuItem disabled={index === queue.total - 1} onClick={() => void perform({ action: "move", id: item.id, direction: 1 })}><ArrowDownIcon />Move down</MenuItem>
-+                <MenuItem variant="destructive" onClick={() => void perform({ action: "remove", id: item.id })}><Trash2Icon />Remove message</MenuItem>
-+              </MenuPopup>
-+            </Menu> : null}
-+          </li>;
-+        })}
-+      </ol>
-+      {queue.items.length > 3 ? <button type="button" onClick={() => setShowAll(!showAll)} className="mt-1 rounded text-xs text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring">{showAll ? "Show fewer messages" : "Show " + (queue.items.length - 3) + " more messages"}</button> : null}
-+      {queue.total > queue.items.length ? <p className="mt-1 text-xs text-muted-foreground">{queue.total - queue.items.length} more queued messages. Use /queue list to view all.</p> : null}
-+      {draft ? <QueueEditor key={draft.id} draft={draft} enabled={ownsEdit} busy={busy} onChange={text => setDraft({ ...draft, text })} onClose={closeEdit} onReopen={() => beginEdit(draft.id)} onControl={onControl} revision={queue.plan?.revision ?? ""} /> : remoteEditor ? <p className="mt-2 text-xs text-muted-foreground">A message is being edited in another view.</p> : null}
-+      {error ? <p role="alert" className="mt-2 text-xs text-destructive-foreground wrap-anywhere">{error}</p> : null}
-+    </section>
-+  );
-+}
-+
-+function QueueEditor({ draft, enabled, busy, onChange, onClose, onReopen, onControl, revision }: {
-+  draft: Editor; enabled: boolean; busy: boolean; onChange: (text: string) => void;
-+  onClose: (save: boolean) => Promise<boolean>; onReopen: () => void;
-+  onControl: ((control: ProviderQueueControl) => Promise<void>) | undefined; revision: string;
-+}) {
-+  const live = useRef(false);
-+  const closing = useRef(false);
-+  const control = useRef(onControl);
-+  const latestRevision = useRef(revision);
-+  useLayoutEffect(() => {
-+    control.current = onControl;
-+    latestRevision.current = revision;
-+  }, [onControl, revision]);
-+  // The extension holds the same Pi edit session; renew it while this editor is mounted.
-+  useEffect(() => {
-+    live.current = true;
-+    const send = (action: "renew-edit" | "cancel-edit") => control.current?.({ action, id: draft.id, owner: draft.owner, revision: latestRevision.current }).catch(() => {});
-+    const timer = setInterval(() => { if (enabled) void send("renew-edit"); }, 30000);
-+    return () => {
-+      live.current = false;
-+      clearInterval(timer);
-+      queueMicrotask(() => { if (!live.current && !closing.current) void send("cancel-edit"); });
-+    };
-+  }, [draft.id, draft.owner, enabled]);
-+  const close = async (save: boolean) => {
-+    closing.current = true;
-+    if (!await onClose(save)) {
-+      closing.current = false;
-+      if (!live.current) void control.current?.({ action: "cancel-edit", id: draft.id, owner: draft.owner, revision: latestRevision.current }).catch(() => {});
-+    }
-+  };
-+  return <div className="mt-2 overflow-hidden rounded-2xl border border-(--chat-composer-outline) bg-(--chat-composer-glass-surface) shadow-composer dark:shadow-none [--chat-composer-glass-surface:var(--card)] [--chat-composer-outline:rgb(0_0_0/8%)] dark:[--chat-composer-glass-surface:var(--surface-raised)] dark:[--chat-composer-outline:color-mix(in_srgb,var(--color-white)_5%,transparent)]">
-+    <label className="sr-only" htmlFor={"queue-edit-" + draft.owner}>{enabled ? "Edit queued follow-up" : "Edit expired · your draft is preserved"}</label>
-+    <textarea id={"queue-edit-" + draft.owner} aria-label="Edit queued follow-up" autoFocus rows={2} maxLength={65536} value={draft.text} onChange={event => onChange(event.target.value)} onKeyDown={event => {
-+      event.stopPropagation();
-+      if (event.key === "Escape") { event.preventDefault(); if (!busy) void close(false); }
-+      else if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) { event.preventDefault(); if (!busy && enabled) void close(true); }
-+    }} className="h-20 max-h-40 min-h-0 w-full resize-y overflow-y-auto bg-transparent px-4 pb-2 pt-3.5 text-sm leading-6 text-foreground outline-none placeholder:text-placeholder focus-visible:ring-0" />
-+    <div className="flex items-center justify-end gap-2 px-2 pb-2 pt-1">
-+      <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={() => void close(false)}>Cancel</Button>
-+      <Button type="button" size="sm" disabled={busy} onClick={() => enabled ? void close(true) : onReopen()} className="rounded-full bg-message-action text-message-action-foreground shadow-message-action/24 hover:bg-message-action-hover">{busy ? "Working…" : enabled ? "Save" : "Reopen"}</Button>
-+    </div>
-+  </div>;
-+}
---- a/apps/web/src/components/chat/ThreadActivityBanners.tsx
-+++ b/apps/web/src/components/chat/ThreadActivityBanners.tsx
-@@ -21,34 +21,81 @@
-   CircleStopIcon,
-   GitBranchIcon,
-   MessageCircleIcon,
-+  ListOrderedIcon,
-   ShieldQuestionIcon,
-   TargetIcon,
-   TerminalIcon,
-   TriangleAlertIcon,
- } from "lucide-react";
--import { Fragment } from "react";
-+import { Fragment, type ReactNode } from "react";
- import { m, type MessageResolver } from "~/i18n/messages";
- import { tickTextContent } from "~/lib/tickTextContent";
- import { BackgroundWorkDetails } from "./BackgroundWorkDetails";
- import { GoalTaskList } from "./GoalTaskList";
-+import { QueueMessageList, queuePlanLabel } from "./QueueMessageList";
-+import { ComposerBanner } from "./ComposerBanner";
- import { Button, InlineButton } from "../ui/button";
- import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
- import type { ComposerBannerStackItem } from "./ComposerBannerStack";
- import type { ThreadNowItem } from "./ThreadNow";
- import { SharedTooltipTrigger } from "../ui/shared-tooltip";
- 
--export function extensionStatusBannerItem(
-+export function extensionStatusBannerItems(
-   statuses: NonNullable<OrchestrationV2ProviderSession["extensionStatuses"]>,
--): ComposerBannerStackItem | null {
--  if (statuses.length === 0) return null;
--  const goalTasks = statuses.find((status) => status.goalTasks !== undefined)?.goalTasks;
--  return {
--    id: "pi-extension-status",
--    children: goalTasks ? <GoalTaskList key={goalTasks.goalId} goal={goalTasks} /> : undefined,
--    variant: "default",
--    icon: goalTasks ? null : <span>▸</span>,
--    title: <output>{`Pi · ${statuses.map((status) => status.text).join(" · ")}`}</output>,
--  };
-+  queueControl?: ReactNode,
-+  queueActions?: ReactNode,
-+): ComposerBannerStackItem[] {
-+  const items: ComposerBannerStackItem[] = [];
-+  const goalStatus = statuses.find(
-+    (status) => status.key === "goal" && status.goalTasks !== undefined,
-+  );
-+  const queueStatus = statuses.find(
-+    (status) => status.key === "queue" && status.queueMessages !== undefined,
-+  );
-+  if (goalStatus?.goalTasks) {
-+    items.push({
-+      id: "pi-goal",
-+      variant: "default",
-+      icon: <TargetIcon className="size-3.5" />,
-+      title: <output>{goalStatus.text}</output>,
-+      children: (
-+        <ComposerBanner.Body className="pe-2 pb-2">
-+          <GoalTaskList key={goalStatus.goalTasks.goalId} goal={goalStatus.goalTasks} />
-+        </ComposerBanner.Body>
-+      ),
-+    });
-+  }
-+  if (queueStatus?.queueMessages) {
-+    const queue = queueStatus.queueMessages;
-+    items.push({
-+      id: "pi-queue",
-+      variant: "default",
-+      icon: <ListOrderedIcon className="size-3.5" />,
-+      actions: queueActions,
-+      title: (
-+        <output>
-+          {"Delivery plan · " + queue.total + (queue.total === 1 ? " follow-up · " : " follow-ups · ") + queuePlanLabel(queue)}
-+        </output>
-+      ),
-+      children: (
-+        <ComposerBanner.Body className="pe-2 pb-2">
-+          {queueControl ?? <QueueMessageList queue={queue} />}
-+        </ComposerBanner.Body>
-+      ),
-+    });
-+  }
-+  const otherStatuses = statuses.filter(
-+    (status) => status !== goalStatus && status !== queueStatus,
-+  );
-+  if (otherStatuses.length > 0) {
-+    items.push({
-+      id: "pi-extension-status",
-+      variant: "default",
-+      icon: <span>▸</span>,
-+      title: <output>{"Pi · " + otherStatuses.map((status) => status.text).join(" · ")}</output>,
-+    });
-+  }
-+  return items;
- }
- 
- /** Subagents and side chats waiting on the user, unless the parent is itself waiting on them. */
---- a/packages/client-runtime/src/state/commandPermissions.test.ts
 +++ b/packages/client-runtime/src/state/commandPermissions.test.ts
-@@ -156,13 +156,17 @@
-     { method: WS_METHODS.serverRunStorageCleanup, scope: AuthSettingsWriteScope },
-     { method: WS_METHODS.serverReclaimDatabaseSpace, scope: AuthEnvironmentMaintainScope },
-     { method: WS_METHODS.workspaceAddTaskFolderRepository, scope: AuthSourceControlWriteScope },
+@@ -0,0 +1,80 @@
++import { describe, expect, it } from "@effect/vitest";
++import { vi } from "vite-plus/test";
++import { AuthOrchestrationOperateScope, AuthSettingsWriteScope, AuthFilesystemReadScope, AuthOrchestrationReadScope, type AuthSessionState } from "@t3tools/contracts/auth";
++import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
++import { WS_METHODS } from "@t3tools/contracts/rpc";
++import * as Effect from "effect/Effect";
++import * as Layer from "effect/Layer";
++import { Atom, AtomRegistry, AsyncResult } from "effect/reactivity";
++import { EnvironmentRegistry } from "../connection/registry.ts";
++import { createCommandPermissions } from "./commandPermissions.ts";
++
++vi.mock("./session.ts", () => ({
++  createEnvironmentSessionAtoms: () => ({ sessionStateAtom: sessions }),
++}));
++const sessions = Atom.family((_id: EnvironmentId) =>
++  Atom.make<AsyncResult.AsyncResult<AuthSessionState, string>>(AsyncResult.initial()),
++);
++const env = EnvironmentId.make("target");
++const other = EnvironmentId.make("other");
++const grant = (allowed: boolean): AuthSessionState => ({
++  authenticated: true,
++  auth: {
++    policy: "remote-reachable",
++    bootstrapMethods: [],
++    sessionMethods: [],
++    sessionCookieName: "test",
++  },
++  scopes: allowed ? [AuthOrchestrationOperateScope] : [],
++  permissions: allowed ? [AuthOrchestrationOperateScope] : [],
++});
++const runtime = Atom.runtime(
++  Layer.succeed(EnvironmentRegistry, {
++    run: (_id: EnvironmentId, effect: Effect.Effect<unknown>) => effect,
++  } as unknown as EnvironmentRegistry["Service"]),
++);
++const setup = Effect.gen(function* () {
++  const registry = AtomRegistry.make();
++  registry.mount(sessions(env));
++  yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()));
++  return registry;
++});
++
++describe("custom command permissions", () => {
++  it.effect.each([
 +    { method: WS_METHODS.providerQueueControl, scope: AuthOrchestrationOperateScope },
-     { method: WS_METHODS.providerMcpSignInStart, scope: AuthProvidersManageScope },
-     { method: WS_METHODS.providerMcpSignInComplete, scope: AuthProvidersManageScope },
-   ])("requires the destination $scope grant for $method", ({ method, scope }) =>
-     Effect.gen(function* () {
-       const registry = yield* setup;
-       const command = createCommandPermissions(runtime, method);
--      registry.set(sessions(env), AsyncResult.success(grant(true)));
++    { method: WS_METHODS.subscribeDashboard, scope: AuthSettingsWriteScope },
++    { method: WS_METHODS.changeDashboard, scope: AuthSettingsWriteScope },
++    { method: WS_METHODS.progressExchange, scope: AuthSettingsWriteScope },
++    { method: WS_METHODS.subscribeDraft, scope: AuthSettingsWriteScope },
++    { method: WS_METHODS.writeDraft, scope: AuthSettingsWriteScope },
++  ])("requires the destination $scope grant for $method", ({ method, scope }) =>
++    Effect.gen(function* () {
++      const registry = yield* setup;
++      const command = createCommandPermissions(runtime, method);
 +      registry.set(
 +        sessions(env),
 +        AsyncResult.success(grant(scope !== AuthOrchestrationOperateScope)),
 +      );
-       expect(registry.get(command.permissionAtom(env))).toBe(false);
-       expect((yield* command.authorize(registry, env).pipe(Effect.flip))._tag).toBe(
-         "EnvironmentAuthorizationError",
++      expect(registry.get(command.permissionAtom(env))).toBe(false);
++      expect((yield* command.authorize(registry, env).pipe(Effect.flip))._tag).toBe(
++        "EnvironmentAuthorizationError",
++      );
++      const scopes = method === WS_METHODS.subscribeDashboard || method === WS_METHODS.changeDashboard
++        ? [scope, AuthOrchestrationReadScope, AuthFilesystemReadScope] : [scope];
++      for (const missing of scopes) {
++        const partial = scopes.filter((value) => value !== missing);
++        registry.set(sessions(env), AsyncResult.success({ ...grant(false), scopes: partial, permissions: partial }));
++        expect(registry.get(command.permissionAtom(env))).toBe(false);
++      }
++      registry.set(
++        sessions(env),
++        AsyncResult.success({ ...grant(true), scopes, permissions: scopes }),
++      );
++      expect(registry.get(command.permissionAtom(env))).toBe(true);
++      yield* command.authorize(registry, env);
++      registry.set(sessions(other), AsyncResult.success(grant(false)));
++      expect(registry.get(command.permissionAtom(other))).toBe(false);
++    }),
++  );
++});
 --- a/packages/client-runtime/src/state/threadCommands.ts
 +++ b/packages/client-runtime/src/state/threadCommands.ts
-@@ -460,6 +460,10 @@
+@@ -404,6 +404,10 @@
            `history:${JSON.stringify([environmentId, input.threadId])}`,
        },
      }),
@@ -627,13 +91,13 @@
 +      label: "environment-data:commands:thread:provider-queue-control",
 +      tag: WS_METHODS.providerQueueControl,
 +    }),
-     uploadFeedback: createEnvironmentRpcCommand(runtime, {
-       label: "environment-data:commands:thread:upload-feedback",
-       tag: WS_METHODS.providerUploadFeedback,
+     uploadFeedback: inThreadOrder(
+       createEnvironmentRpcCommand(runtime, {
+         label: "environment-data:commands:thread:upload-feedback",
 --- a/packages/contracts/src/clientRpcPermissions.ts
 +++ b/packages/contracts/src/clientRpcPermissions.ts
-@@ -17,6 +17,7 @@
- 
+@@ -19,6 +19,7 @@
+
  /** Incremental client enforcement; the server still authorizes every request. */
  export const CLIENT_GUARDED_RPC_SCOPES = {
 +  [WS_METHODS.providerQueueControl]: AuthOrchestrationOperateScope,
@@ -642,10 +106,10 @@
    [WS_METHODS.providerMcpSignInStart]: AuthProvidersManageScope,
 --- a/packages/contracts/src/orchestrationV2.ts
 +++ b/packages/contracts/src/orchestrationV2.ts
-@@ -1093,6 +1093,61 @@
+@@ -1339,6 +1339,61 @@
  });
  export type OrchestrationV2GoalTasks = typeof OrchestrationV2GoalTasks.Type;
- 
+
 +export const ProviderQueueControl = Schema.Struct({
 +  action: Schema.Literals(["pause", "clear", "add", "steer", "row-pause", "remove", "move", "begin-edit", "save-edit", "cancel-edit", "renew-edit"]),
 +  revision: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(128))),
@@ -704,7 +168,7 @@
  export const OrchestrationV2ProviderSession = Schema.Struct({
    id: ProviderSessionId,
    driver: ProviderDriverKind,
-@@ -1107,6 +1162,7 @@
+@@ -1353,6 +1408,7 @@
          key: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256)),
          text: TrimmedNonEmptyString.check(Schema.isMaxLength(4096)),
          goalTasks: Schema.optional(OrchestrationV2GoalTasks),
@@ -714,116 +178,76 @@
    ).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
 --- a/packages/contracts/src/rpc.ts
 +++ b/packages/contracts/src/rpc.ts
-@@ -1,5 +1,7 @@
- import {
-   OrchestrationV2SearchThreadError,
-+  ProviderQueueControlInput,
-+  ProviderQueueControlError,
-   OrchestrationV2SearchThreadInput,
-   OrchestrationV2SearchThreadResult,
-   OrchestrationV2SearchThreadsInput,
-@@ -499,6 +501,7 @@
+@@ -581,6 +581,7 @@
    mcpAppsUpdateModelContext: "mcpApps.updateModelContext",
- 
+
    providerUploadFeedback: "provider.uploadFeedback",
 +  providerQueueControl: "provider.queue.control",
    providerMcpSignInStart: "provider.mcpSignIn.start",
-   providerMcpSignInComplete: "provider.mcpSignIn.complete",
-   providerAuthStart: "provider.auth.start",
-@@ -1764,6 +1767,12 @@
-   payload: ProviderUploadFeedbackInput,
-   success: ProviderUploadFeedbackResult,
+   mcpGatewayServers: "mcpGateway.servers",
+   mcpServerIcons: "mcpGateway.serverIcons",
+@@ -2045,6 +2046,12 @@
    error: Schema.Union([ProviderUploadFeedbackError, EnvironmentAuthorizationError]),
-+});
-+
+ });
+
 +const WsProviderQueueControlRpc = Rpc.make(WS_METHODS.providerQueueControl, {
 +  payload: ProviderQueueControlInput,
 +  success: Schema.Void,
 +  error: Schema.Union([ProviderQueueControlError, EnvironmentAuthorizationError]),
- });
- 
++});
++
  const WsProviderMcpSignInStartRpc = Rpc.make(WS_METHODS.providerMcpSignInStart, {
-@@ -2540,6 +2549,7 @@
+   payload: ProviderMcpSignInStartInput,
+   success: ProviderMcpSignInStartResult,
+@@ -3014,6 +3021,7 @@
    WsMcpAppsReadResourceRpc,
    WsMcpAppsUpdateModelContextRpc,
    WsProviderUploadFeedbackRpc,
 +  WsProviderQueueControlRpc,
    WsProviderMcpSignInStartRpc,
    WsProviderMcpSignInCompleteRpc,
-   WsSubscribeVcsStatusRpc,
+   WsMcpGatewayServersRpc,
 --- a/packages/provider-core/src/server/ProviderAdapter.ts
 +++ b/packages/provider-core/src/server/ProviderAdapter.ts
-@@ -29,6 +29,7 @@
-   ProviderSessionId,
-   ProviderThreadId,
-   ProviderTurnId,
+@@ -19,6 +19,7 @@
+ import { ModelSelection } from "@t3tools/contracts/modelSelection";
+ import {
+   type OrchestrationV2HistoricalMessage,
 +  type ProviderQueueControl,
-   RuntimeMode,
-   RuntimeRequestId,
-   RunAttemptId,
-@@ -803,6 +804,10 @@
+   OrchestrationV2AppThread,
+   OrchestrationV2ConversationMessage,
+   OrchestrationV2ExecutionNode,
+@@ -1043,6 +1044,10 @@
        readonly providerThread: OrchestrationV2ProviderThread;
      },
-   ) => Effect.Effect<boolean, ProviderAdapterV2Error>;
+   ) => Effect.Effect<boolean, ProviderAdapterError>;
 +  readonly controlQueue?: (input: {
 +    readonly providerThread: OrchestrationV2ProviderThread;
 +    readonly control: ProviderQueueControl;
-+  }) => Effect.Effect<void, ProviderAdapterV2Error>;
++  }) => Effect.Effect<void, ProviderAdapterError>;
    readonly startTurn: (
-     input: ProviderAdapterV2TurnInput,
-   ) => Effect.Effect<void, ProviderAdapterV2Error>;
+     input: ProviderAdapterTurnInput,
+   ) => Effect.Effect<void, ProviderAdapterError>;
 --- a/packages/provider-pi/src/server/adapter.test.ts
 +++ b/packages/provider-pi/src/server/adapter.test.ts
-@@ -15,6 +15,7 @@
-   type ChatAttachment,
-   type ModelSelection,
-   type OrchestrationV2AppThread,
+@@ -14,6 +14,7 @@
+ import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+ import {
+   TOOL_STOPPED_AWAITING_APPROVAL,
 +  type OrchestrationV2QueueMessages,
    type OrchestrationV2ProviderThread,
-   OrchestrationV2UserInputQuestion,
    type OrchestrationV2ProviderTurn,
-@@ -200,6 +201,7 @@
-       | { readonly steering: ReadonlyArray<string>; readonly followUp: ReadonlyArray<string> }
-       | "unknown_command",
-   ) => void;
-+  readonly setQueueControlsAvailable: (available: boolean) => void;
-   readonly closeStdout: Effect.Effect<void>;
-   readonly lastSpawn: () => {
-     readonly args: ReadonlyArray<string>;
-@@ -254,6 +256,7 @@
-   const promptModels: Array<string> = [];
-   const promptServiceTiers: Array<string | null> = [];
-   let serviceTier: string | null = null;
-+  let queueControlsAvailable = true;
-   let promptDisposition = true;
-   let currentModel = "default";
-   const serviceTierCommand = `/${PI_T3_SERVICE_TIER_COMMAND}`;
-@@ -333,6 +336,8 @@
-         return promptDisposition && isStreaming
-           ? { ...base, data: { disposition: "queued" } }
-           : base;
-+      case "get_commands":
-+        return { ...base, data: { commands: queueControlsAvailable ? [{ name: "queue-control" }] : [] } };
-       case "get_available_models":
-         return { ...base, data: { models } };
-       case "new_session": {
-@@ -519,6 +524,7 @@
-     setClearQueue: (result) => {
-       clearQueue = result;
-     },
-+    setQueueControlsAvailable: available => { queueControlsAvailable = available; },
-     closeStdout: Queue.end(stdout),
-     lastSpawn: () => lastSpawn,
-   } satisfies FakePi;
-@@ -655,6 +661,134 @@
- });
- 
- describe("PiAdapterV2", () => {
+   type OrchestrationV2Subagent,
+@@ -311,6 +312,136 @@
+ };
+
+ describe("Pi extension widgets", () => {
 +  for (const error of [null, "The delivery plan changed; try again"]) {
 +    it.effect("waits for the queue control result: " + (error ?? "success"), () => Effect.gen(function* () {
-+      const fake = yield* makeFakePi;
-+      const { runtime, takeEvent } = yield* openRuntime(fake);
-+      const providerThread = yield* runtime.ensureThread({ threadId: THREAD_ID, modelSelection: modelSelection("default"), runtimePolicy });
++      const { fake, harness } = yield* openPiSession();
++      const runtime = harness.session;
++      const takeEvent = nextPiEvent(harness);
++      const providerThread = (yield* harness.ensureThread()).currentProviderThread();
 +      const queue: OrchestrationV2QueueMessages = {
 +        version: 1, total: 1, paused: true, activity: null,
 +        plan: { revision: "revision-a", state: "paused", headId: "follow-up-1", mode: "one-at-a-time", errorHold: false, editor: null },
@@ -855,8 +279,9 @@
 +
 +  it.effect("streams structured queue messages independently of goal and turn ownership", () =>
 +    Effect.gen(function* () {
-+      const fake = yield* makeFakePi;
-+      const { runtime, takeEvent } = yield* openRuntime(fake);
++      const { fake, harness } = yield* openPiSession();
++      const runtime = harness.session;
++      const takeEvent = nextPiEvent(harness);
 +      const queue = {
 +        version: 1 as const,
 +        total: 2,
@@ -908,7 +333,7 @@
 +        method: "input",
 +        title: "Continue?",
 +      });
-+      const observed: ProviderAdapter.ProviderAdapterV2Event[] = [];
++      const observed: ProviderAdapter.ProviderAdapterEvent[] = [];
 +      yield* takeEvent((event) => {
 +        observed.push(event);
 +        return event.type === "runtime_request.updated";
@@ -952,19 +377,16 @@
      () =>
 --- a/packages/provider-pi/src/server/adapter.ts
 +++ b/packages/provider-pi/src/server/adapter.ts
-@@ -8,6 +8,7 @@
+@@ -19,6 +19,7 @@
+ import type { ModelSelection } from "@t3tools/contracts/modelSelection";
  import {
-   ProviderDriverKind,
    OrchestrationV2GoalTasks,
 +  OrchestrationV2QueueMessages,
-   type ChatAttachment,
-   type ModelSelection,
+   TOOL_STOPPED_AWAITING_APPROVAL,
    type OrchestrationV2ExecutionNode,
-@@ -94,8 +95,13 @@
- const PI_REQUEST_TIMEOUT_MS = 15_000;
- const PI_SUBAGENT_ASYNC_PREFIX = "PI_SUBAGENT_ASYNC_JSON:";
- const decodePiJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
-+const encodePiJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
+   type OrchestrationV2ProviderFailure,
+@@ -135,6 +136,10 @@
+ const encodePiJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
  const decodeGoalTasks = Schema.decodeUnknownOption(Schema.fromJsonString(OrchestrationV2GoalTasks));
  const sameGoalTasks = Schema.toEquivalence(Schema.UndefinedOr(OrchestrationV2GoalTasks));
 +const decodeQueueMessages = Schema.decodeUnknownOption(
@@ -972,25 +394,24 @@
 +);
 +const sameQueueMessages = Schema.toEquivalence(Schema.UndefinedOr(OrchestrationV2QueueMessages));
  const PI_SESSION_TIMEOUT_MS = 60_000;
- const MAX_EXTENSION_STATUSES = 32;
- const MAX_EXTENSION_STATUS_KEY_LENGTH = 256;
-@@ -630,6 +636,8 @@
-         ProviderAdapter.ProviderAdapterV2Error | Cause.Done
+ // A compaction of a large session takes minutes; one still running after this is stuck.
+ const PI_BACKGROUND_COMPACTION_TIMEOUT_MS = 20 * 60_000;
+@@ -658,6 +663,11 @@
+         ProviderAdapter.ProviderAdapterError | Cause.Done
        >();
        const pendingPrompts = new Map<string, PendingPiPrompt>();
-+      const queueControlResults = new Map<string, Deferred.Deferred<void, ProviderAdapter.ProviderAdapterV2Error>>();
++      const queueControlResults = new Map<
++        string,
++        Deferred.Deferred<void, ProviderAdapter.ProviderAdapterProtocolError>
++      >();
 +      let queueControlSequence = 0;
        // Custom answers waiting for their ask_user_question follow-up input, keyed by title prefix.
        // FIFO per prefix: the extension asks each follow-up right after its own select is answered.
        const customAnswerFollowUps = new Map<string, string[]>();
-@@ -831,6 +839,56 @@
-               : index < 0
-                 ? [...statuses, { key, text }]
-                 : statuses.map((status) => (status.key === key ? { ...status, text } : status)),
-+        };
-+        yield* updateProviderSession(sessionEntity.status);
-+      });
-+
+@@ -955,6 +965,56 @@
+         yield* updateProviderSession(sessionEntity.status);
+       });
+
 +      const updateQueueMessages = Effect.fnUntraced(function* (event: PiRpcRecord) {
 +        if (
 +          closed ||
@@ -1037,15 +458,17 @@
 +            current === undefined
 +              ? [...statuses, next]
 +              : statuses.map((status) => (status.key === "queue" ? next : status)),
-         };
-         yield* updateProviderSession(sessionEntity.status);
-       });
-@@ -1866,6 +1924,22 @@
-             message,
-             notifyType === "warning" || notifyType === "error" ? notifyType : "info",
++        };
++        yield* updateProviderSession(sessionEntity.status);
++      });
++
+       // Goal widgets share the status event pump and update independently of active turns.
+       const updateGoalTasks = Effect.fnUntraced(function* (event: PiRpcRecord) {
+         if (
+@@ -2136,6 +2196,22 @@
            );
-+          return;
-+        }
+           return;
+         }
 +        if (method === "setWidget" && recordString(event, "widgetKey") === "queue-control-result") {
 +          const lines = recordField(event, "widgetLines");
 +          if (!Array.isArray(lines) || lines.length !== 1 || typeof lines[0] !== "string" || lines[0].length > 8192) return;
@@ -1060,10 +483,14 @@
 +        }
 +        if (method === "setWidget" && recordString(event, "widgetKey") === "queue-messages") {
 +          yield* updateQueueMessages(event);
-           return;
-         }
++          return;
++        }
          if (method === "setWidget" && recordString(event, "widgetKey") === "goal-tasks") {
-@@ -3465,2 +3465,39 @@
+           yield* updateGoalTasks(event);
+           return;
+@@ -4424,6 +4500,43 @@
+               : selection.model;
+           return slug === undefined ? undefined : modelContextWindows.get(slug);
          },
 +        controlQueue: Effect.fn("PiAdapter.controlQueue")(function* ({ providerThread, control }) {
 +          if (closed || stopRequested || runtimeRetired || threadState?.providerThread.id !== providerThread.id) {
@@ -1089,7 +516,7 @@
 +          const encoded = yield* encodePiJson({ ...control, requestId }).pipe(
 +            Effect.mapError(cause => protocolError("Could not encode the queue control request", cause)),
 +          );
-+          const result = yield* Deferred.make<void, ProviderAdapter.ProviderAdapterV2Error>();
++          const result = yield* Deferred.make<void, ProviderAdapter.ProviderAdapterProtocolError>();
 +          queueControlResults.set(requestId, result);
 +          yield* request({
 +            type: "prompt",
@@ -1103,174 +530,32 @@
 +          );
 +        }),
          ensureThread: (threadInput) =>
---- a/apps/web/src/components/chat/useComposerSend.ts
-+++ b/apps/web/src/components/chat/useComposerSend.ts
-@@ -28,7 +28,10 @@
-   DEFAULT_MODEL,
-   type EnvironmentId,
-   type ModelSelection,
-+  type OrchestrationV2QueueMessages,
-   type PreviewAnnotationPayload,
-+  type ProviderQueueControl,
-+  type ProviderThreadId,
-   type ResponseContextRecord,
-   type ScopedThreadRef,
-   type ThreadContextRecord,
-@@ -210,6 +214,36 @@
-   return draft ? composerDraftHasUserContent({ ...draft, prompt: "" }) : false;
- }
-+
-+type PiQueueComposerCommand =
-+  | { readonly kind: "control"; readonly control: Omit<ProviderQueueControl, "revision"> }
-+  | { readonly kind: "noop" }
-+  | { readonly kind: "unsupported"; readonly message: string };
-+
-+function parsePiQueueComposerCommand(prompt: string): PiQueueComposerCommand | null {
-+  if (prompt === "/pause") return { kind: "control", control: { action: "pause", paused: true } };
-+  const match = /^\/queue(?:[ \t]+([\s\S]*))?$/.exec(prompt);
-+  if (!match) return null;
-+  const args = match[1] ?? "";
-+  if (args === "" || args === "list") return { kind: "noop" };
-+  const textMatch = /^(add|steer)(?:[ \t]+([\s\S]*))?$/.exec(args);
-+  if (textMatch) {
-+    const queueAction = textMatch[1] === "add" ? "add" : "steer";
-+    if (!textMatch[2]) {
-+      return { kind: "unsupported", message: "/queue " + queueAction + " requires message text." };
-+    }
-+    return { kind: "control", control: { action: queueAction, text: textMatch[2] } };
-+  }
-+  const action = args.trim();
-+  if (action === "pause") return { kind: "control", control: { action: "pause", paused: true } };
-+  if (action === "resume") return { kind: "control", control: { action: "pause", paused: false } };
-+  if (action === "clear") return { kind: "control", control: { action: "clear" } };
-+  const removeMatch = /^remove[ \t]+(\S+)$/.exec(args);
-+  if (removeMatch) return { kind: "control", control: { action: "remove", id: removeMatch[1] } };
-+  if (action === "edit" || action.startsWith("edit ")) {
-+    return { kind: "unsupported", message: "Edit queued messages from the Delivery plan controls." };
-+  }
-+  return { kind: "unsupported", message: "Unknown Pi queue command. Use /queue list for the available delivery plan." };
-+}
--
- type PendingThreadRequests = ReturnType<typeof usePendingThreadRequests>;
- type LocalDispatchState = ReturnType<typeof useLocalDispatchState>;
- type DraftEnvironmentRouting = ReturnType<typeof useDraftEnvironmentRouting>;
-@@ -224,6 +259,9 @@
-   readonly draftId: DraftId | null;
-   readonly draftThread: DraftSessionState | null;
-   readonly activeThread: EnvironmentThreadShell | undefined;
-+  readonly piQueueAvailable: boolean;
-+  readonly piProviderThreadId: ProviderThreadId | null;
-+  readonly piQueueMessages: OrchestrationV2QueueMessages | null;
-   readonly activeThreadKey: string | null;
-   readonly activeThreadBranch: string | null;
-   readonly activeProject: EnvironmentProject | null;
-@@ -329,6 +367,9 @@
-     draftId,
-     draftThread,
-     activeThread,
-+    piQueueAvailable,
-+    piProviderThreadId,
-+    piQueueMessages,
-     activeThreadKey,
-     activeThreadBranch,
-     activeProject,
-@@ -405,6 +446,7 @@
-   const startThreadTurn = useOrchestrationCommand(threadEnvironment.startTurn, {
-     reportFailure: false,
-   });
-+  const controlProviderQueue = useAtomCommand(threadEnvironment.controlProviderQueue);
-   const uploadThreadFeedback = useOrchestrationCommand(threadEnvironment.uploadFeedback, {
-     reportFailure: false,
-   });
-@@ -482,6 +524,76 @@
-       ? detachedOverride.sendContext
-       : composerRef.current?.getSendContext();
-     const isCurrentRouteThread = () => currentRouteThreadKeyRef.current === routeThreadKey;
-+    const piQueueCommand =
-+      sendCtx && !directAnnotation && !queuedRunEdit.isEditing
-+        ? parsePiQueueComposerCommand(promptAtSend)
-+        : null;
-+    if (
-+      piQueueCommand !== null &&
-+      isServerThread &&
-+      activeThread &&
-+      piQueueAvailable &&
-+      piProviderThreadId !== null
-+    ) {
-+      const hasExtraContent =
-+        sendCtx !== undefined &&
-+        (sendCtx.images.length > 0 ||
-+          sendCtx.files.length > 0 ||
-+          sendCtx.terminalContexts.length > 0 ||
-+          sendCtx.previewAnnotations.length > 0 ||
-+          sendCtx.reviewComments.length > 0 ||
-+          sendCtx.threadContexts.length > 0 ||
-+          sendCtx.environmentContexts.length > 0);
-+      if (hasExtraContent) {
-+        setThreadError(activeThread.id, m(msg("Pi queue controls accept message text without attachments or context.")));
-+        return;
-+      }
-+      if (piQueueCommand.kind === "unsupported") {
-+        setThreadError(activeThread.id, piQueueCommand.message);
-+        return;
-+      }
-+      const clearHandledCommand = () => {
-+        if (!isCurrentRouteThread() || promptRef.current !== promptAtSend) return;
-+        promptRef.current = "";
-+        clearComposerDraftContent(composerDraftTarget);
-+        composerRef.current?.resetCursorState();
-+      };
-+      if (piQueueCommand.kind === "noop") {
-+        clearHandledCommand();
-+        return;
-+      }
-+      const revision = piQueueMessages?.plan?.revision;
-+      const canInitializeQueue =
-+        (piQueueCommand.control.action === "add" || piQueueCommand.control.action === "steer") &&
-+        revision === undefined;
-+      if (!revision && !canInitializeQueue) {
-+        setThreadError(activeThread.id, m(msg("Pi delivery controls are unavailable. Add a queued message to create the delivery plan, then try again.")));
-+        return;
-+      }
-+      sendInFlightRef.current = true;
-+      try {
-+        const result = await controlProviderQueue({
-+          environmentId,
-+          input: {
-+            threadId: activeThread.id,
-+            providerThreadId: piProviderThreadId,
-+            control: revision === undefined
-+              ? piQueueCommand.control
-+              : { ...piQueueCommand.control, revision },
-+          },
-+        });
-+        if (result._tag === "Failure") {
-+          const error = squashAtomCommandFailure(result);
-+          setThreadError(activeThread.id, thrownErrorMessage(error, m) ?? m(msg("Could not change the Pi delivery plan.")));
-+          return;
-+        }
-+        clearHandledCommand();
-+      } finally {
-+        sendInFlightRef.current = false;
-+      }
-+      return;
-+    }
-+    // `/side` beats an open question and a plan follow-up, which would send the text to main.
-     // `/side` beats an open question and a plan follow-up, which would send the text to main.
-     const sideChatCommand =
-       sendCtx && !directAnnotation && !queuedRunEdit.isEditing
-
---- a/apps/web/src/components/ChatView.tsx
-+++ b/apps/web/src/components/ChatView.tsx
-@@ -3303,6 +3303,11 @@
-     draftId,
-     draftThread,
-     activeThread,
-+    piQueueAvailable: activeProviderThread?.driver === "pi",
-+    piProviderThreadId: activeProviderThread?.id ?? null,
-+    piQueueMessages:
-+      deriveProviderExtensionStatuses(serverProjection).find((status) => status.key === "queue")
-+        ?.queueMessages ?? null,
-     activeThreadKey,
-     activeThreadBranch,
-     activeProject,
+           registerThread(threadInput).pipe(
+             Effect.mapError(
+--- a/packages/provider-pi/src/server/fakePi.testkit.ts
++++ b/packages/provider-pi/src/server/fakePi.testkit.ts
+@@ -237,6 +237,7 @@
+   const promptModels: Array<string> = [];
+   const promptServiceTiers: Array<string | null> = [];
+   const s = {
++    queueControlsAvailable: true,
+     sessionEntries: undefined as ReadonlyArray<FakePiSessionEntry> | undefined,
+     forkFile: undefined as string | undefined,
+     deferState: false,
+@@ -296,6 +297,8 @@
+       return null;
+     const base: PiRpcRecord = { type: "response", id: record["id"], command: type, success: true };
+     switch (type) {
++      case "get_commands":
++        return { ...base, data: { commands: s.queueControlsAvailable ? [{ name: "queue-control" }] : [] } };
+       case "get_state": {
+         const slash = s.currentModel.indexOf("/");
+         return {
+@@ -513,6 +516,7 @@
+     failNextThinking: () => void (s.failThinking = true),
+     vetoNextSwitch: () => void (s.vetoSwitch = true),
+     omitPromptDisposition: () => void (s.promptDisposition = false),
++    setQueueControlsAvailable: (available: boolean) => void (s.queueControlsAvailable = available),
+     setStreaming: (v: boolean) => void (s.isStreaming = v),
+     setCompacting: (v: boolean) => void (s.isCompacting = v),
+     setClearQueue: (v: typeof s.clearQueue) => void (s.clearQueue = v),

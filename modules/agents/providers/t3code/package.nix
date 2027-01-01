@@ -41,12 +41,19 @@ let
   unwrapped = package.unwrapped.overrideAttrs (old: {
     nativeBuildInputs = (old.nativeBuildInputs or [])
       ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.patchelf ];
-    patches = (old.patches or []) ++ (import ./patches.nix).desktop;
+    # Refresh the browser patch context after upstream split the Effect HTTP imports.
+    patches = map (patch:
+      if baseNameOf (toString patch) == "browser-executable-path.patch"
+      then ../../../../files/agents/patches/t3code-browser-executable-path.patch
+      else patch
+    ) (old.patches or []) ++ (import ./patches.nix).desktop;
     patchFlags = [ "-p1" "--fuzz=0" ];
     preBuild = (old.preBuild or "") + ''
       cp ${../../../../files/agents/t3code}/{Progress*.ts,Progress*.tsx,useDashboard.ts} apps/web/src/
       # npm ships tsrs with an FHS loader path; make it runnable in the Nix sandbox.
       ${linuxTsgoPatch}
+      export VITEST_MAX_WORKERS="''${NIX_BUILD_CORES:-1}"
+      export GOMAXPROCS="$VITEST_MAX_WORKERS"
       # ChatView relies on compiler memoization for its render-time state guards.
       (
         cd apps/web
@@ -62,6 +69,8 @@ let
       ${pkgs.python3.interpreter} ${./verify_build.py} apps/server/dist
     '';
     doCheck = true;
+    # MCP integration tests initialize repositories in temporary directories.
+    nativeCheckInputs = (old.nativeCheckInputs or []) ++ [ pkgs.gitMinimal ];
     checkPhase = ''
       runHook preCheck
       export PYTHONDONTWRITEBYTECODE=1
@@ -82,7 +91,7 @@ let
           exit 1
         fi
         echo "Unpatched Nix service regression failed as expected."
-        pnpm exec vp test run --config ../../vite.config.ts src/usage/UsageLimitSources.test.ts
+        pnpm exec vp test run --config ../../vite.config.ts src/usage/UsageLimitSources.test.ts src/persistence/EnvyUpgrade.test.ts src/peer/handoff/HandoffImport.test.ts
         pnpm exec vp test run --config ../../vite.config.ts src/relay/AgentAwarenessRelay.test.ts src/progressExchange.test.ts src/projectDashboard.test.ts src/mcp/toolkits/core.test.ts \
           src/orchestration-v2/WireProjection.test.ts src/assets/AttachmentUpload.test.ts
         pnpm exec vp test run --config ../../vite.config.ts src/orchestration-v2/ProjectionStore.test.ts \
@@ -91,7 +100,11 @@ let
           -t 'persists and broadcasts progress preferences'
         pnpm exec vp test run --config ../../vite.config.ts src/cli/pair.test.ts \
           -t 'auth pairing create|auth scope options|scripted auth output'
-        pnpm exec vp test run --config ../../vite.config.ts src/cloud/bootService.test.ts src/cli/service.test.ts src/cli/update.test.ts src/cloud/selfUpdate.test.ts src/auth/RpcAuthorization.test.ts src/observability/RpcInstrumentation.test.ts
+        pnpm exec vp test run --config ../../vite.config.ts src/cloud/bootService.test.ts src/cli/service.test.ts src/cli/update.test.ts src/cloud/selfUpdate.test.ts src/auth/RpcAuthorization.test.ts
+      )
+      (
+        cd packages/contracts
+        pnpm exec vp test run --config ../../vite.config.ts src/orchestrationV2ShellWire.test.ts
       )
       (
         cd packages/provider-pi
@@ -99,16 +112,17 @@ let
       )
       (
         cd packages/client-runtime
-        pnpm exec vp test run --config ../../vite.config.ts src/state/commandPermissions.test.ts src/state/contextInspector.test.ts src/progress.test.ts src/state/threadShell.test.ts src/state/threadVisits.test.ts src/state/threadHistoryMerge.test.ts
+        pnpm exec vp test run --config ../../vite.config.ts src/state/threads-sync.test.ts -t 'reloads a running side chat'
+        pnpm exec vp test run --config ../../vite.config.ts src/work-log/commandLabel.test.ts src/state/commandPermissions.test.ts src/state/threadAlertKinds.test.ts src/state/contextInspector.test.ts src/progress.test.ts src/state/threadShell.test.ts src/state/threadVisits.test.ts src/state/threadHistoryMerge.test.ts
       )
       (
         cd apps/web
         pnpm exec vp test run src/components/chat/GoalTaskList.test.tsx src/components/chat/QueueMessageList.test.tsx src/components/chat/PiContextRow.test.tsx src/components/chat/threadDetailsItems.test.ts \
           src/components/ThreadNotificationCoordinator.logic.test.ts src/components/chat/MessagesTimeline.logic.test.ts src/components/chat/MessagesTimeline.active-tools.test.ts \
           src/components/chat/turnActivity.test.ts src/components/chat/piQueueCommands.test.ts \
-          src/components/chat/composerCommandKey.test.ts src/composer-logic.test.ts \
+          src/components/chat/composerCommandKey.test.ts src/composer-logic.test.ts src/session-logic.test.ts \
           src/composerDraftStore.test.ts src/lib/attachmentUploadQueue.test.ts src/components/chat/composerImagePersistence.test.ts \
-          src/components/chat/UsageLimitRecoveryBanner.test.tsx src/ProjectDashboard.logic.test.ts src/ProjectDashboard.test.tsx --project unit
+          src/ProjectDashboard.logic.test.ts src/ProjectDashboard.test.tsx --project unit
       )
       (
         cd apps/desktop

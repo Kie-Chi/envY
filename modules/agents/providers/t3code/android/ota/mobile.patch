@@ -1,7 +1,6 @@
-diff --git a/apps/mobile/app.config.ts b/apps/mobile/app.config.ts
 --- a/apps/mobile/app.config.ts
 +++ b/apps/mobile/app.config.ts
-@@ -253,8 +253,13 @@
+@@ -250,8 +250,13 @@
    icon: variant.assets.appIcon,
    userInterfaceStyle: "automatic",
    updates: {
@@ -17,7 +16,7 @@ diff --git a/apps/mobile/app.config.ts b/apps/mobile/app.config.ts
      checkAutomatically: "ON_LOAD",
      fallbackToCacheTimeout: 0,
    },
-@@ -307,6 +312,7 @@
+@@ -304,6 +309,7 @@
    android: {
      icon: variant.assets.appIcon,
      package: variant.androidPackage,
@@ -25,10 +24,10 @@ diff --git a/apps/mobile/app.config.ts b/apps/mobile/app.config.ts
      ...(repoEnv.T3CODE_ANDROID_GOOGLE_SERVICES_FILE
        ? { googleServicesFile: repoEnv.T3CODE_ANDROID_GOOGLE_SERVICES_FILE }
        : {}),
-diff --git a/apps/mobile/plugins/withAndroidNetworkSecurityConfig.cjs b/apps/mobile/plugins/withAndroidNetworkSecurityConfig.cjs
 --- a/apps/mobile/plugins/withAndroidNetworkSecurityConfig.cjs
 +++ b/apps/mobile/plugins/withAndroidNetworkSecurityConfig.cjs
-@@ -5,6 +5,6 @@
+@@ -4,7 +4,7 @@
+
  // Environments behind a private CA installed in the user store must work like they do in Chrome.
  // Android ignores usesCleartextTraffic once a network security config exists, so permit it here.
 -const NETWORK_SECURITY_CONFIG = `<?xml version="1.0" encoding="utf-8"?>
@@ -36,7 +35,8 @@ diff --git a/apps/mobile/plugins/withAndroidNetworkSecurityConfig.cjs b/apps/mob
  <network-security-config>
    <base-config cleartextTrafficPermitted="true">
      <trust-anchors>
-@@ -13,4 +13,11 @@
+@@ -12,6 +12,13 @@
+       <certificates src="user" />
      </trust-anchors>
    </base-config>
 +  ${production ? `<domain-config cleartextTrafficPermitted="false">
@@ -48,6 +48,7 @@ diff --git a/apps/mobile/plugins/withAndroidNetworkSecurityConfig.cjs b/apps/mob
 +  </domain-config>` : ""}
  </network-security-config>
  `;
+
 @@ -45,7 +52,13 @@
          "xml",
        );

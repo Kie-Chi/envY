@@ -1,24 +1,20 @@
-diff --git a/packages/client-runtime/package.json b/packages/client-runtime/package.json
 --- a/packages/client-runtime/package.json
 +++ b/packages/client-runtime/package.json
-@@ -530,6 +530,10 @@
-     "./work-log/item-detail": {
-       "types": "./src/work-log/itemDetail.ts",
-       "default": "./src/work-log/itemDetail.ts"
-+    },
-+    "./work-log/turn-activity": {
-+      "types": "./src/work-log/turnActivity.ts",
-+      "default": "./src/work-log/turnActivity.ts"
-     },
-     "./work-log/presentation": {
-       "types": "./src/work-log/presentation.ts",
-diff --git a/packages/client-runtime/src/work-log/turnActivity.ts b/packages/client-runtime/src/work-log/turnActivity.ts
-new file mode 100644
+@@ -3,6 +3,7 @@
+   "private": true,
+   "type": "module",
+   "exports": {
++    "./work-log/turn-activity": "./src/work-log/turnActivity.ts",
+     "./thread-message-jump": "./src/threadMessageJump.ts",
+     "./html-render-citation": "./src/htmlRenderCitation.ts",
+     "./access-matrix": "./src/accessMatrix.ts",
 --- /dev/null
 +++ b/packages/client-runtime/src/work-log/turnActivity.ts
-@@ -0,0 +1,431 @@
+@@ -0,0 +1,552 @@
 +import * as DateTime from "effect/DateTime";
-+import type { OrchestrationV2ProjectedTurnItem, OrchestrationV2RunAttempt, RunId } from "@t3tools/contracts";
++import type { EnvironmentId, RunId } from "@t3tools/contracts/baseSchemas";
++import type { OrchestrationV2ProjectedTurnItem, OrchestrationV2RunAttempt, OrchestrationV2TurnItem } from "@t3tools/contracts/orchestrationV2";
++import { deadlineAfter, deadlineStore, toServerClock, type ClockStore } from "../clock.ts";
 +import { msg, type M } from "gt-i18n";
 +import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
 +import { collectToolFilePaths } from "@t3tools/shared/toolActivity";
@@ -38,6 +34,83 @@ new file mode 100644
 +
 +function source(work: ActivityWork) {
 +  return work.projectedItem?.item ?? work.structuredPayload;
++}
++
++type RetryItem = Extract<OrchestrationV2TurnItem, { type: "error" }>;
++
++export function providerRetryItem(work: ActivityWork) {
++  const item = source(work);
++  return item?.type === "error" && item.retry ? item : undefined;
++}
++
++// Some adapters only supply a message. Never echo arbitrary diagnostics or
++// infer an HTTP status from unrelated numbers in the error text.
++function retryReason({ code, message, class: kind }: RetryItem["failure"], resolve: M) {
++  const status = /^(?:api_error_|HTTP[ _])?([45]\d\d)$/i.exec(code ?? "")?.[1] ??
++    /^(?:HTTP(?: error)? |API error \(?)([45]\d\d)\b/i.exec(message)?.[1] ??
++    /^(?:Error: )?([45]\d\d)(?= (?:too many requests|rate limit|(?:still )?overloaded|service unavailable|bad gateway|gateway timeout|internal server error)\b)/i.exec(message)?.[1];
++  if (status === "429") return resolve(msg("Rate limited"));
++  if (status === "529" || code === "serverOverloaded" || code === "overloaded_error")
++    return resolve(msg("Overloaded"));
++  if (status) return `HTTP ${status}`;
++  if (kind === "usage_limit") return resolve(msg("Usage limit"));
++  if (kind === "permission_error") return resolve(msg("Permission denied"));
++  if (kind === "validation_error") return resolve(msg("Validation error"));
++  if (code === "ETIMEDOUT" || /^(?:request |connection )?timed? ?out\b/i.test(message))
++    return resolve(msg("Timeout"));
++  if (kind === "transport_error" || code === "responseStreamDisconnected")
++    return resolve(msg("Connection error"));
++  if (/^rate limit(?:ed| exceeded)?\b/i.test(message)) return resolve(msg("Rate limited"));
++  return null;
++}
++
++export function retryPresentation(item: RetryItem, live: boolean, resolve: M) {
++  if (!item.retry) return null;
++  const { attempt, maxAttempts, retryDelayMs } = item.retry;
++  const progress = maxAttempts !== null && maxAttempts >= attempt
++    ? String(attempt) + "/" + maxAttempts : String(attempt);
++  const running = live && item.status === "running" && !item.completedAt;
++  const label = running ? resolve(msg("Retrying"))
++    : item.status === "completed" ? resolve(msg("Recovered"))
++    : item.status === "failed" ? resolve(msg("Retry failed"))
++    : resolve(msg("Retry stopped"));
++  const reason = retryReason(item.failure, resolve);
++  // startedAt belongs to the whole retry chain. Each attempt updates this same item.
++  const deadline = running && retryDelayMs !== null && retryDelayMs > 0 && Number.isSafeInteger(retryDelayMs)
++    ? DateTime.toEpochMillis(item.updatedAt) + retryDelayMs : null;
++  return { label, reason, progress, running, deadline };
++}
++
++// Wake at the attempt's own second boundaries. No subscription remains after zero.
++export function retryCountdown(environmentId: EnvironmentId, deadline: number): ClockStore<number> {
++  const getSnapshot = () => {
++    const remaining = deadline - toServerClock(environmentId, deadlineAfter(0));
++    return Math.max(0, Math.ceil(remaining / 1000));
++  };
++  return {
++    getSnapshot,
++    subscribe(listener) {
++      let cancel: (() => void) | undefined;
++      function schedule() {
++        const seconds = getSnapshot();
++        if (seconds <= 0) return;
++        const next = deadline - toServerClock(environmentId, 0) - (seconds - 1) * 1000;
++        const boundary = deadlineStore(next);
++        cancel = boundary.subscribe(() => {
++          cancel?.();
++          schedule();
++          listener();
++        });
++        // A boundary crossed during subscription has no timer to notify us.
++        if (boundary.getSnapshot()) {
++          cancel();
++          schedule();
++        }
++      }
++      schedule();
++      return () => cancel?.();
++    },
++  };
 +}
 +
 +export interface TurnActivity {
@@ -239,8 +312,35 @@ new file mode 100644
 +  return { recent, hidden };
 +}
 +
++// A streamed execution can appear in both the recent and projected snapshots.
++// Equal commands with distinct item IDs are independent executions.
++export function uniqueExecutions<T>(rows: readonly T[], get: (row: T) => {
++  type: string; threadId: string; runId: string | null; id: string; updatedAt: DateTime.Utc;
++} | undefined) {
++  const seen = new Map<string, number>();
++  let result: T[] | undefined;
++  for (let i = 0; i < rows.length; i++) {
++    const row = rows[i]!;
++    const item = get(row);
++    if (item?.type === "command_execution" && item.id && item.runId && item.threadId) {
++      const key = JSON.stringify([item.threadId, item.runId, item.id]);
++      const index = seen.get(key);
++      if (index !== undefined) {
++        result ??= rows.slice(0, i);
++        const previous = get(result[index]!)!;
++        if (item.updatedAt.epochMilliseconds > previous.updatedAt.epochMilliseconds) result[index] = row;
++        continue;
++      }
++      seen.set(key, result?.length ?? i);
++    }
++    result?.push(row);
++  }
++  return result ?? rows;
++}
++
 +// A parent can finish successfully after one of its child tools failed.
-+export function activitySummary(entries: readonly ActivityWork[], live: boolean, options: PreviewOptions): TurnActivity {
++export function activitySummary(input: readonly ActivityWork[], live: boolean, options: PreviewOptions): TurnActivity {
++  const entries = uniqueExecutions(input, source);
 +  const parents = new Set<string>();
 +  for (const entry of entries) {
 +    if (!isActivityTool(entry)) continue;
@@ -265,7 +365,7 @@ new file mode 100644
 +    for (let i = entries.length - 1; i >= 0; i--) {
 +      const work = entries[i]!;
 +      const item = source(work);
-+      if (i === entries.length - 1 && item?.type === "error" && item.retry && item.status === "running") {
++      if (item?.type === "error" && item.retry && item.status === "running" && !item.completedAt) {
 +        result.retrying = true;
 +      }
 +      if (work.itemType === "reasoning" && work.toolLifecycleStatus === "inProgress") result.running++;
@@ -426,15 +526,30 @@ new file mode 100644
 +  const item = source(work);
 +  if (!item?.startedAt || !item.completedAt) return null;
 +  const ms = DateTime.toEpochMillis(item.completedAt) - DateTime.toEpochMillis(item.startedAt);
-+  if (ms <= 0) return null;
-+  if (ms < 1000) return ms + " ms";
-+  if (ms < 60000) return Number((ms / 1000).toFixed(1)) + " s";
-+  return Math.floor(ms / 60000) + "m " + Math.floor((ms % 60000) / 1000) + "s";
++  return ms > 0 ? formatActivityDuration(ms) : null;
 +}
 +
-+// Only shorten known, single commands. Preserve shell expressions and full inspector input.
++export function formatActivityDuration(ms: number) {
++  if (!Number.isFinite(ms) || ms <= 0) return "0 s";
++  if (ms < 1000) return Math.round(ms) + " ms";
++  if (ms < 60000) return Number((ms / 1000).toFixed(1)) + " s";
++  const hours = Math.floor(ms / 3600000);
++  return (hours ? hours + "h " : "") + (Math.floor(ms / 60000) % 60) + "m " + Math.floor((ms % 60000) / 1000) + "s";
++}
++
++// Summaries are display-only. Keep the inspector and clipboard on the original input.
 +export function activityCommandLabel(raw: string) {
 +  const command = commandDisplayText(raw);
++  const lines = command.split(/\r\n?|\n/u);
++  const line = lines.length > 1
++    ? lines.length + " lines · " + lines[0]!.trim() + " … " + lines.at(-1)!.trim()
++    : simpleCommand(command);
++  if (line.length <= 64) return line;
++  const chars = Array.from(line);
++  return chars.length <= 64 ? line : chars.slice(0, 36).join("").trimEnd() + " … " + chars.slice(-24).join("").trimStart();
++}
++
++function simpleCommand(command: string) {
 +  if (/[;&|\n\r<>$`]/.test(command)) return command;
 +  const clean = command.replace(/^\/nix\/store\/[^/ ]+\/bin\//, "");
 +  const test =

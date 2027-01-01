@@ -1,159 +1,23 @@
-diff --git a/apps/mobile/src/lib/markdownDocument.ts b/apps/mobile/src/lib/markdownDocument.ts
---- a/apps/mobile/src/lib/markdownDocument.ts
-+++ b/apps/mobile/src/lib/markdownDocument.ts
-@@ -2,6 +2,7 @@
- import { unified, type Processor } from "unified";
- import remarkParse from "remark-parse";
- import remarkGfm from "remark-gfm";
-+import { markdownMathRanges, parseMarkdownWithMath } from "@t3tools/shared/markdownMath";
- import { remarkKeepWindowsProsePaths } from "@t3tools/shared/markdownWindowsPaths";
- import {
-   isBareLink,
-@@ -278,7 +279,7 @@
-   return "";
- }
-
--export function markdownWithHtml(markdown: string): string {
-+export function markdownWithHtml(markdown: string, math = false): string {
-   if (!/<(?:!--|\/?[a-z])/i.test(markdown)) return markdown;
-   const [, source] = splitLeadingBom(markdown);
-   const edits: Array<{ start: number; end: number; content: string }> = [];
-@@ -322,7 +323,10 @@
-       edits.push({ start, end, content });
-     }
-   };
--  visit(parser.parse(markdown), false, false);
-+  // A comparison such as x<y>z is TeX, even though <y> alone is an HTML tag.
-+  const root =
-+    math && /\\[[(]|\$/.test(markdown) ? parseMarkdownWithMath(markdown) : parser.parse(markdown);
-+  visit(root, false, false);
-   return applyMarkdownEdits(markdown, edits);
- }
-
-@@ -593,8 +597,8 @@
- }
-
- // HTML wrappers can expose Markdown that wasn't in the first AST, so normalize them first.
--function normalizedMarkdown(markdown: string): string {
--  return markdownWithWindowsPathDestinations(markdownWithHtml(markdown));
-+function normalizedMarkdown(markdown: string, math = false): string {
-+  return markdownWithWindowsPathDestinations(markdownWithHtml(markdown, math));
- }
-
- const autolinkParser = unified()
-@@ -647,16 +651,86 @@
-   return applyMarkdownEdits(markdown, edits);
- }
-
--export function markdownForNativeParsing(markdown: string): string {
--  return markdownWithImageParagraphs(markdownWithNativeAutolinks(normalizedMarkdown(markdown)));
-+// MD4C builds headings, lists and paragraphs before scanning TeX. Fold physical lines
-+// as its inline parser does, retaining TeX row breaks (\\) and spaces inside commands.
-+export function nativeDisplayMath(tex: string, open = "$$"): string {
-+  const close = open === "$$" ? "$$" : "\\]";
-+  const body = tex
-+    .split(/[\r\n]+/)
-+    .map((line) => line.trim())
-+    .filter(Boolean)
-+    .join(" ");
-+  return open + " " + body + " " + close;
-+}
-+
-+// Give the shared block parser a line break after an opener with attached TeX
-+// or a closer with trailing prose. Only edit the ranges it confirms as math.
-+function displayMathInput(source: string) {
-+  const insertions: Array<{ at: number; length: number }> = [];
-+  let extra = 0;
-+  const input = source.replace(
-+    /^([ \t>]*(?:(?:[-+*]|\d{1,9}[.)])[ \t]+)?)(?:\\\[(?![^\r\n]*\\\])(?=[ \t]*\S)|\$\$(?=[ \t]+\S|[（(]))|\\\](?=[ \t]*\S)|\$\$(?=[ \t]+\S|[.,;:!?，。；：！？、（(])/gm,
-+    (match: string, prefix: string | undefined, index: number) => {
-+      if (isEscaped(source, index)) return match;
-+      // Keep the continuation inside its list item or blockquote.
-+      const added = "\n" + (prefix?.replace(/[^>\s]/g, " ") ?? "");
-+      insertions.push({ at: index + match.length + extra, length: added.length });
-+      extra += added.length;
-+      return match + added;
-+    },
-+  );
-+  return { input, insertions };
-+}
-+
-+export function markdownWithNativeDisplayMath(markdown: string): string {
-+  if (!/[\r\n]/.test(markdown) || (!markdown.includes("$$") && !markdown.includes("\\["))) {
-+    return markdown;
-+  }
-+  const [, source] = splitLeadingBom(markdown);
-+  const { input, insertions } = displayMathInput(source);
-+  const edits: MarkdownEdit[] = [];
-+  let next = 0;
-+  let added = 0;
-+  // Ranges are disjoint and visited in document order. Leave punctuation outside the edit.
-+  const sourceOffset = (offset: number) => {
-+    while (next < insertions.length && insertions[next]!.at < offset) {
-+      added += insertions[next++]!.length;
-+    }
-+    return offset - added;
-+  };
-+  for (const range of markdownMathRanges(input)) {
-+    if (!range.display || range.inTable || !/[\r\n]/.test(range.source)) continue;
-+    const open = range.source.slice(0, 2);
-+    if (open !== "$$" && open !== "\\[") continue;
-+    const endFence = range.source.trimEnd();
-+    if (!endFence.endsWith(open === "$$" ? "$$" : "\\]")) continue;
-+    const start = sourceOffset(range.start);
-+    const end = sourceOffset(range.start + endFence.length);
-+    const original = source.slice(start, end);
-+    if (!/[\r\n]/.test(original) || !range.tex.trim() || /[\r\n] {4,}$/.test(range.tex)) continue;
-+    // Broken or streaming input can pair an escaped closer or a later display
-+    // with a dangling opener. Never collapse intervening Markdown into TeX.
-+    if (isEscaped(source, end - 2) || /(?:^|[\r\n])[ \t]*\\\[/m.test(range.tex)) continue;
-+    edits.push({ start, end, content: nativeDisplayMath(range.tex, open) });
-+  }
-+  return applyMarkdownEdits(markdown, edits);
-+}
-+
-+export function markdownForNativeParsing(markdown: string, math = false): string {
-+  const source = math ? markdownWithNativeDisplayMath(markdown) : markdown;
-+  return markdownWithImageParagraphs(markdownWithNativeAutolinks(normalizedMarkdown(source, math)));
- }
-
- export function parseMarkdownDocument(markdown: string): Root {
-   return parser.parse(normalizedMarkdown(markdown));
- }
-
--export function markdownForNativeRendering(markdown: string, fileLink: RegExp): string {
--  return transformNativeMarkdown(markdownForNativeParsing(markdown), fileLink, true);
-+export function markdownForNativeRendering(
-+  markdown: string,
-+  fileLink: RegExp,
-+  math = false,
-+): string {
-+  return transformNativeMarkdown(markdownForNativeParsing(markdown, math), fileLink, true);
- }
-
- /** Native media slots only cover standalone images; nested file embeds must become links. */
-diff --git a/apps/mobile/src/lib/markdownDocument.test.ts b/apps/mobile/src/lib/markdownDocument.test.ts
 --- a/apps/mobile/src/lib/markdownDocument.test.ts
 +++ b/apps/mobile/src/lib/markdownDocument.test.ts
-@@ -3,6 +3,8 @@
- import { ENRICHED_INLINE_FILE_LINK_REGEX } from "./enrichedLinkPresentation";
- import {
+@@ -6,10 +6,170 @@
+   markdownForNativeParsing,
    markdownForNativeRendering,
+   markdownWithInlineFileLinks,
 +  markdownWithNativeDisplayMath,
 +  nativeDisplayMath,
-   markdownWithFileEmbeds,
-   markdownWithTextDirection,
-   parseMarkdownDocument,
-@@ -16,6 +18,161 @@
-   markdownWithFileEmbeds(markdown, (href) => (href.endsWith(".pdf") ? "report.pdf" : null))
-     .markdown;
+ } from "./markdownDocument";
++import { parseEnrichedMarkdown } from "./parseEnrichedMarkdown.test-support";
++import { wholeNativeMarkdown } from "./nativeMarkdownStream";
++
++const BOM = "\uFEFF";
+ const render = (markdown: string) =>
+   markdownForNativeRendering(markdown, ENRICHED_INLINE_FILE_LINK_REGEX);
 
 +describe("native display math", () => {
 +  const parse = (source: string) =>
 +    parseEnrichedMarkdown(
-+      markdownWithTextDirection(
-+        markdownForNativeRendering(source, ENRICHED_INLINE_FILE_LINK_REGEX, true),
-+      ),
++      wholeNativeMarkdown(source, { fileLink: ENRICHED_INLINE_FILE_LINK_REGEX, math: true }).markdown,
 +      {
 +        latexMath: true,
 +        preserveWindowsPaths: true,
@@ -303,56 +167,188 @@ diff --git a/apps/mobile/src/lib/markdownDocument.test.ts b/apps/mobile/src/lib/
 +  });
 +});
 +
- it.each([
-   ["LF", "\n"],
-   ["CRLF", "\r\n"],
-diff --git a/apps/mobile/src/native/EnrichedMarkdownText.tsx b/apps/mobile/src/native/EnrichedMarkdownText.tsx
++
+ describe("bare URLs", () => {
+   it.each([
+     [
+--- a/apps/mobile/src/lib/markdownDocument.ts
++++ b/apps/mobile/src/lib/markdownDocument.ts
+@@ -19,7 +19,7 @@
+ } from "@t3tools/shared/markdownNativeAutolinks";
+ import { isWindowsAbsolutePath, isWindowsDrivePath } from "@t3tools/shared/path";
+ import { mayContainMath } from "@t3tools/shared/markdownDisplayMath";
+-import { mathKind, parseMarkdownWithMath } from "@t3tools/shared/markdownMath";
++import { mathKind, markdownMathRanges, parseMarkdownWithMath } from "@t3tools/shared/markdownMath";
+ import { taskListMarkerOffset } from "@t3tools/shared/markdownTaskEdits";
+ import { DIRECTION_MARK, hasRightToLeftLetter, textDirection } from "@t3tools/shared/textDirection";
+ import { scriptNumber } from "@t3tools/shared/scriptNumber";
+@@ -648,7 +648,7 @@
+   return false;
+ }
+
+-export function markdownWithHtml(markdown: string): string {
++export function markdownWithHtml(markdown: string, math = false): string {
+   if (!MAY_HOLD_HTML.test(markdown)) return markdown;
+   const [, source] = splitLeadingBom(markdown);
+   const edits: Array<{ start: number; end: number; content: string }> = [];
+@@ -916,7 +916,7 @@
+       if (node.position?.end.offset !== undefined) closeInlineHeading(nodeEnd, nodeEnd, false);
+     }
+   };
+-  visit(parse(markdown), false, false, "");
++  visit(math && mayContainMath(markdown) ? parseMarkdownWithMath(markdown) : parse(markdown), false, false, "");
+   return applyMarkdownEdits(markdown, edits);
+ }
+
+@@ -1374,12 +1374,77 @@
+ }
+
+ // HTML wrappers can expose Markdown that wasn't in the first AST, so normalize them first.
+-function normalizedMarkdown(markdown: string): string {
+-  return markdownWithWindowsPathDestinations(markdownWithHtml(markdown));
++function normalizedMarkdown(markdown: string, math = false): string {
++  return markdownWithWindowsPathDestinations(markdownWithHtml(markdown, math));
+ }
+
+-export function markdownForNativeParsing(markdown: string): string {
+-  return markdownWithImageParagraphs(normalizedMarkdown(markdown));
++// MD4C builds headings, lists and paragraphs before scanning TeX. Fold physical lines
++// as its inline parser does, retaining TeX row breaks (\\) and spaces inside commands.
++export function nativeDisplayMath(tex: string, open = "$$"): string {
++  const close = open === "$$" ? "$$" : "\\]";
++  const body = tex
++    .split(/[\r\n]+/)
++    .map((line) => line.trim())
++    .filter(Boolean)
++    .join(" ");
++  return open + " " + body + " " + close;
++}
++
++// Give the shared block parser a line break after an opener with attached TeX
++// or a closer with trailing prose. Only edit the ranges it confirms as math.
++function displayMathInput(source: string) {
++  const insertions: Array<{ at: number; length: number }> = [];
++  let extra = 0;
++  const input = source.replace(
++    /^([ \t>]*(?:(?:[-+*]|\d{1,9}[.)])[ \t]+)?)(?:\\\[(?![^\r\n]*\\\])(?=[ \t]*\S)|\$\$(?=[ \t]+\S|[（(]))|\\\](?=[ \t]*\S)|\$\$(?=[ \t]+\S|[.,;:!?，。；：！？、（(])/gm,
++    (match: string, prefix: string | undefined, index: number) => {
++      if (isEscaped(source, index)) return match;
++      // Keep the continuation inside its list item or blockquote.
++      const added = "\n" + (prefix?.replace(/[^>\s]/g, " ") ?? "");
++      insertions.push({ at: index + match.length + extra, length: added.length });
++      extra += added.length;
++      return match + added;
++    },
++  );
++  return { input, insertions };
++}
++
++export function markdownWithNativeDisplayMath(markdown: string): string {
++  if (!/[\r\n]/.test(markdown) || (!markdown.includes("$$") && !markdown.includes("\\["))) {
++    return markdown;
++  }
++  const [, source] = splitLeadingBom(markdown);
++  const { input, insertions } = displayMathInput(source);
++  const edits: MarkdownEdit[] = [];
++  let next = 0;
++  let added = 0;
++  // Ranges are disjoint and visited in document order. Leave punctuation outside the edit.
++  const sourceOffset = (offset: number) => {
++    while (next < insertions.length && insertions[next]!.at < offset) {
++      added += insertions[next++]!.length;
++    }
++    return offset - added;
++  };
++  for (const range of markdownMathRanges(input)) {
++    if (!range.display || range.inTable || !/[\r\n]/.test(range.source)) continue;
++    const open = range.source.slice(0, 2);
++    if (open !== "$$" && open !== "\\[") continue;
++    const endFence = range.source.trimEnd();
++    if (!endFence.endsWith(open === "$$" ? "$$" : "\\]")) continue;
++    const start = sourceOffset(range.start);
++    const end = sourceOffset(range.start + endFence.length);
++    const original = source.slice(start, end);
++    if (!/[\r\n]/.test(original) || !range.tex.trim() || /[\r\n] {4,}$/.test(range.tex)) continue;
++    // Broken or streaming input can pair an escaped closer or a later display
++    // with a dangling opener. Never collapse intervening Markdown into TeX.
++    if (isEscaped(source, end - 2) || /(?:^|[\r\n])[ \t]*\\\[/m.test(range.tex)) continue;
++    edits.push({ start, end, content: nativeDisplayMath(range.tex, open) });
++  }
++  return applyMarkdownEdits(markdown, edits);
++}
++
++export function markdownForNativeParsing(markdown: string, math = false): string {
++  return markdownWithImageParagraphs(normalizedMarkdown(markdown, math));
+ }
+
+ export function parseMarkdownDocument(markdown: string): Root {
+@@ -1390,9 +1455,10 @@
+   markdown: string,
+   fileLink: RegExp | undefined,
+   documentChecks?: FileLinkChecks,
++  math = false,
+ ): string {
+   return transformNativeMarkdown(
+-    markdownForNativeParsing(markdown),
++    markdownForNativeParsing(markdown, math),
+     fileLink,
+     true,
+     true,
+--- a/apps/mobile/src/lib/nativeMarkdownStream.ts
++++ b/apps/mobile/src/lib/nativeMarkdownStream.ts
+@@ -7,6 +7,7 @@
+   markdownForNativeParsing,
+   markdownForNativeRendering,
+   markdownHasHtml,
++  markdownWithNativeDisplayMath,
+   markdownWithFileEmbeds,
+   markdownWithInlineFileLinks,
+   markdownWithTableBreaks,
+@@ -35,13 +36,13 @@
+   { fileLink, math, fileEmbedLabel }: NativeMarkdownOptions,
+   documentChecks?: FileLinkChecks,
+ ): NativeMarkdown {
+-  const markdown = math ? markdownWithWholeDisplayMath(source, true) : source;
++  const markdown = math ? markdownWithWholeDisplayMath(markdownWithNativeDisplayMath(source), true) : source;
+   if (!fileLink || !fileEmbedLabel) {
+-    const rendered = markdownForNativeRendering(markdown, fileLink, documentChecks);
++    const rendered = markdownForNativeRendering(markdown, fileLink, documentChecks, math);
+     return { markdown: markdownWithTextDirection(rendered, math), fileHrefs: NO_FILE_HREFS };
+   }
+   const content = markdownWithInlineFileLinks(
+-    markdownForNativeParsing(markdown),
++    markdownForNativeParsing(markdown, math),
+     fileLink,
+     documentChecks,
+   );
 --- a/apps/mobile/src/native/EnrichedMarkdownText.tsx
 +++ b/apps/mobile/src/native/EnrichedMarkdownText.tsx
-@@ -1,6 +1,7 @@
- import { decodeComposerContextFragment } from "@t3tools/shared/composerContextClipboard";
- import {
-   markdownForNativeRendering,
+@@ -6,6 +6,7 @@
+   markdownTaskItemCount,
+   splitMarkdownAlignment,
+   withReferenceDefinitions,
 +  nativeDisplayMath,
-   markdownWithFileEmbeds,
-   markdownForNativeParsing,
-   markdownWithInlineFileLinks,
-@@ -200,8 +201,7 @@
+ } from "../lib/markdownDocument";
+ import { MarkdownImageAlignContext } from "../features/threads/ThreadMarkdownImage";
+ import { useGT } from "gt-react-native";
+@@ -42,7 +43,6 @@
+
+ import { useAppearancePreferences } from "../features/settings/appearance/AppearancePreferencesProvider";
+ import { Menu } from "../components/ui/Menu";
+-import { markdownWithWholeDisplayMath } from "@t3tools/shared/markdownDisplayMath";
+ import { inlineCodeFileLinkRegexFor } from "@t3tools/shared/markdownLinks";
+ import { useEnrichedLinkVariants } from "./useEnrichedLinkVariants";
+ import { useRetryingImageSource } from "./useRetryingImageSource";
+@@ -221,11 +221,7 @@
    if (renderer.kind === "math") {
      return block.isComplete ? (
        <EnrichedMarkdownText
 -        // A blank line would end the paragraph, and so the math, early.
--        markdown={`$$\n${block.code.replace(/\n\s*\n/g, "\n").trim()}\n$$`}
+-        markdown={markdownWithWholeDisplayMath(
+-          `$$\n${block.code.replace(/\n\s*\n/g, "\n").trim()}\n$$`,
+-          true,
+-        )}
 +        markdown={nativeDisplayMath(block.code)}
          markdownStyle={markdownStyle}
          md4cFlags={{ latexMath: true }}
          containerStyle={{ flexShrink: 1, minWidth: 0 }}
-@@ -271,13 +271,17 @@
-     if (!fileEmbedLabel) {
-       return {
-         markdown: markdownWithTextDirection(
--          markdownForNativeRendering(props.markdown, ENRICHED_INLINE_FILE_LINK_REGEX),
-+          markdownForNativeRendering(
-+            props.markdown,
-+            ENRICHED_INLINE_FILE_LINK_REGEX,
-+            mathRenderingEnabled,
-+          ),
-         ),
-         fileHrefs: new Set<string>(),
-       };
-     }
-     const content = markdownWithInlineFileLinks(
--      markdownForNativeParsing(props.markdown),
-+      markdownForNativeParsing(props.markdown, mathRenderingEnabled),
-       ENRICHED_INLINE_FILE_LINK_REGEX,
-     );
-     const files = markdownWithFileEmbeds(content, fileEmbedLabel);
-@@ -285,7 +289,7 @@
-       ...files,
-       markdown: markdownWithTextDirection(markdownWithTableBreaks(files.markdown)),
-     };
--  }, [props.markdown, fileEmbedLabel]);
-+  }, [props.markdown, fileEmbedLabel, mathRenderingEnabled]);
-   const [parsedLinkUrls, setParsedLinkUrls] = useState<ReadonlyArray<string>>([]);
-   const onLinksChange = (links: MarkdownLinkOccurrence[]) => {
-     const urls = [...new Set(links.map((link) => link.url))];

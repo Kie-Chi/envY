@@ -1,226 +1,67 @@
---- a/apps/mobile/src/TurnChanges.test.tsx
-+++ b/apps/mobile/src/TurnChanges.test.tsx
-@@ -1,12 +1,15 @@
--import { act, type ReactNode } from "react";
-+import { act, type ReactNode, useSyncExternalStore } from "react";
- import { createRoot } from "react-dom/client";
- import * as DateTime from "effect/DateTime";
- import { afterEach, expect, it, vi } from "vite-plus/test";
- import type { EnvironmentThreadShell, ThreadStructure } from "@t3tools/client-runtime/state/models";
-+import { EnvironmentId, ThreadId, TurnItemId } from "@t3tools/contracts";
-+import type { ThreadFeedActivity, ThreadFeedEntry } from "./lib/threadActivity";
- import { ProgressPanel } from "./ProgressPanel";
--import { CommandDetail } from "./features/threads/thread-command-output";
-+import { CommandDetail, CommandViewerProvider, ThreadCommandOutput, ViewedCommandContext } from "./features/threads/thread-command-output";
- 
- const client = vi.hoisted(() => ({
-+  back: vi.fn(),
-   query: vi.fn(),
-   turnItem: vi.fn(({ input }) => input.itemId),
- }));
-@@ -15,7 +18,7 @@
- vi.mock("./state/server", () => ({ serverEnvironment: {} }));
- vi.mock("./state/threads", () => ({ threadEnvironment: {}, environmentThreadDetails: {} }));
- vi.mock("./state/orchestration", () => ({
--  orchestrationEnvironment: { turnItem: client.turnItem },
-+  orchestrationEnvironment: { turnItem: client.turnItem, v2: { commandOutput: client.turnItem } },
- }));
- vi.mock("./state/query", () => ({ useEnvironmentQuery: client.query }));
- vi.mock("./state/use-atom-command", () => ({ useAtomCommand: () => vi.fn() }));
-@@ -24,8 +27,12 @@
- vi.mock("./features/settings/appearance/AppearancePreferencesProvider", () => ({
-   useAppearancePreferences: () => ({ themeAppearance: "light" }),
- }));
-+vi.mock("./lib/backHandler", () => ({ useHardwareBack: client.back }));
-+vi.mock("./components/ui/OverlayPortal", () => ({ OverlayPortal: "section" }));
- vi.mock("react-native", () => ({
-+  Platform: { OS: "android" },
-   View: "div",
-+  Text: "span",
-   ScrollView: "div",
-   Modal: "section",
-   KeyboardAvoidingView: "div",
-@@ -46,6 +53,9 @@
- }));
- vi.mock("./components/ui/AppText", () => ({
-   AppText: ({ children }: { children: ReactNode }) => <span>{children}</span>,
-+  AppTextInput: ({ value, onChangeText, autoFocus }: { value: string; onChangeText: (value: string) => void; autoFocus?: boolean }) => (
-+    <input data-focus={autoFocus} value={value} onChange={(e) => onChangeText(e.target.value)} />
-+  ),
- }));
- vi.mock("./components/ui/AppSymbol", () => ({ SymbolView: () => null }));
- vi.mock("./components/ui/Sheet", () => ({
-@@ -180,6 +190,102 @@
-   expect(container.textContent).not.toContain("Copy output");
- });
- 
-+const viewedThread = ThreadId.make("thread");
-+const viewedItem = TurnItemId.make("first");
-+const viewedCommand = "echo first\necho done";
-+const viewed = {
-+  preview: { label: "first" }, runId: "run", id: "row",
-+  projectedItem: { sourceThreadId: viewedThread, sourceItemId: viewedItem,
-+    item: { type: "command_execution", input: viewedCommand, status: "running" } },
-+} as unknown as ThreadFeedActivity;
-+
-+function CommandHost({ scope, row, feed = [] }: { scope: string; row: boolean; feed?: ThreadFeedEntry[] }) {
-+  return <CommandViewerProvider scope={scope} focused feed={feed}>
-+    <ViewedCommandContext.Consumer>{(selected) => selected && <span>pinned:{selected.id}</span>}</ViewedCommandContext.Consumer>
-+    {row && <ThreadCommandOutput itemId={viewedItem} environmentId={EnvironmentId.make("env")} threadId={viewedThread}
-+      command={viewedCommand} themeAppearance="dark" row={viewed} />}
-+  </CommandViewerProvider>;
-+}
-+
-+it("keeps a live viewer subscribed after recycling, including search, final output and scope changes", async () => {
-+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-+  root = createRoot(container);
-+  const frame = (text: string) => ({ data: { output: { text, truncated: false } }, error: null });
-+  let snapshot: { data: ReturnType<typeof frame>["data"] | null; error: string | null } = frame("first");
-+  const observers = new Set<() => void>();
-+  const subscribe = (fn: () => void) => {
-+    observers.add(fn);
-+    return () => { observers.delete(fn); };
-+  };
-+  client.query.mockImplementation(function useFrame() {
-+    return useSyncExternalStore(subscribe, () => snapshot);
-+  });
-+  await act(() => root.render(<CommandHost scope="env/thread" row />));
-+  await press("Find in output");
-+  const dialog = container.querySelector("section")!;
-+  const input = dialog.querySelector("input")!;
-+  expect(input.dataset.focus).toBe("true");
-+  await act(() => {
-+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "first");
-+    input.dispatchEvent(new Event("input", { bubbles: true }));
-+  });
-+  expect(dialog.textContent).toContain("1/1");
-+  await act(() => root.render(<CommandHost scope="env/thread" row={false} />));
-+  expect(observers.size).toBe(1);
-+  expect(container.textContent).toContain("pinned:row");
-+  await act(() => {
-+    snapshot = frame("first first done");
-+    for (const notify of observers) notify();
-+  });
-+  expect(container.querySelector("section")).toBe(dialog);
-+  expect(dialog.textContent).toContain("1/2");
-+  expect(client.query).toHaveBeenLastCalledWith(viewedItem);
-+  await press("Next match");
-+  expect(dialog.textContent).toContain("2/2");
-+  await act(() => {
-+    snapshot = frame("");
-+    for (const notify of observers) notify();
-+  });
-+  expect(dialog.textContent).toContain("first first done");
-+  await press("Command");
-+  const settled = { ...viewed, projectedItem: { ...viewed.projectedItem,
-+    item: { ...viewed.projectedItem.item, status: "completed", exitCode: 2 } } };
-+  const feed = [{ type: "activity-group", runId: "run", activities: [settled] }] as unknown as ThreadFeedEntry[];
-+  await act(() => {
-+    snapshot = { data: null, error: "disconnected" };
-+    for (const notify of observers) notify();
-+  });
-+  await act(() => root.render(<CommandHost scope="env/thread" row={false} feed={feed} />));
-+  expect(dialog.textContent).toContain("exit 2");
-+  await act(() => root.render(<CommandHost scope="env/thread" row={false} />));
-+  await press("Output");
-+  expect(dialog.querySelector("input")?.dataset.focus).toBe("false");
-+  expect(dialog.textContent).toContain("2/2");
-+  expect(dialog.textContent).toContain("first first done");
-+  await act(() => root.render(<CommandHost scope="other/thread" row={false} />));
-+  expect(container.querySelector("section")).toBeNull();
-+  await act(() => root.render(<CommandHost scope="env/thread" row={false} />));
-+  expect(container.querySelector("section")).toBeNull();
-+  expect(observers.size).toBe(0);
-+  expect(container.textContent).not.toContain("pinned:row");
-+  client.query.mockReset();
-+});
-+
-+it("unpins on Android back after the last live preview is removed", async () => {
-+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-+  root = createRoot(container);
-+  client.query.mockReturnValue({ data: { output: { text: "complete", truncated: false } }, error: null });
-+  await act(() => root.render(<CommandHost scope="env/thread" row />));
-+  await press("Expand command");
-+  await act(() => root.render(<CommandHost scope="env/thread" row={false} />));
-+  expect(container.textContent).toContain("pinned:row");
-+  expect(container.querySelector("section")?.textContent).toContain(viewedCommand);
-+  await act(() => { expect(client.back.mock.lastCall?.[1]()).toBe(true); });
-+  expect(container.textContent).not.toContain("pinned:row");
-+  expect(container.querySelector("section")).toBeNull();
-+  client.query.mockReset();
-+});
-+
- it.each(["Changes", "main.ts"])("opens %s at the checkpoint's review ordinal", async (label) => {
-   await show({ checkpoints: [checkpoint] });
-   await press(label);
 --- a/apps/mobile/src/features/threads/ThreadFeed.tsx
 +++ b/apps/mobile/src/features/threads/ThreadFeed.tsx
-@@ -1,4 +1,5 @@
- import { ChatOverviewOpen, ChatSwitchContext, useChatHold } from "./thread-switcher-input";
-+import { CommandViewerProvider, ViewedCommandContext } from "./thread-command-output";
- import { CollapsibleUserMessageBody } from "./CollapsibleUserMessageBody";
- import { msg, T, useGT, useLocale, useMessages } from "gt-react-native";
- import { m } from "../../i18n/messages";
-@@ -262,6 +263,7 @@
-   feedEntryHistoryEndOrdinal,
-   threadFeedCompactionLabels,
-   failedFeedRunIds,
-+  commandPreviewRows,
-   deriveThreadFeedPresentation,
-   threadFeedRunIsUnsettled,
-   isContextCompactionActivityGroup,
-@@ -2481,22 +2483,29 @@
- 
+@@ -2903,6 +2903,50 @@
+   }
+
    if (entry.type === "thinking") {
-     if (entry.activity && !entry.providerStartingLabel) {
--      const { previewRows, overflow } = entry.activity;
--      const manual = previewRows?.some((row) =>
--        props.expandedWorkRows[row.id] || row.branch?.collapsed || row.preview?.more?.expanded,
--      ) ?? false;
++    if (entry.activity && !entry.providerStartingLabel) {
 +      const activity = entry.activity;
-       return (
--        <LiveActivityPreview
--          key={JSON.stringify([props.environmentId, props.threadId, entry.runId, entry.createdAt,
--            props.contentWidth, props.workRowSizing.textSizeKey, manual])}
--          manual={manual}
--        >
--          {previewRows?.length ? renderWorkLog(previewRows, true) : null}
--          {overflow ? <Text className="text-xs text-foreground-muted">+{overflow} {m(msg("running"))}</Text> : null}
--          {!entry.activity.running || entry.label ? (
--            <ThreadThinkingRow rowSizing={props.workRowSizing} iconSubtleColor={iconSubtleColor} label={entry.label} />
--          ) : null}
--        </LiveActivityPreview>
++      return (
 +        <ViewedCommandContext.Consumer>
 +          {(selected) => {
 +            const { rows, overflow } = commandPreviewRows(activity, entry.runId, selected);
-+            const manual = rows.some((row) =>
-+              props.expandedWorkRows[row.id] || row.branch?.collapsed || row.preview?.more?.expanded,
++            const manual = rows.some(
++              (row) =>
++                props.expandedWorkRows[row.id] ||
++                row.branch?.collapsed ||
++                row.preview?.more?.expanded,
 +            );
 +            return (
 +              <LiveActivityPreview
-+                key={JSON.stringify([props.environmentId, props.threadId, entry.runId, entry.createdAt,
-+                  props.contentWidth, props.workRowSizing.textSizeKey, manual])}
++                key={JSON.stringify([
++                  props.environmentId,
++                  props.threadId,
++                  entry.runId,
++                  entry.createdAt,
++                  props.contentWidth,
++                  props.workRowSizing.textSizeKey,
++                  manual,
++                ])}
 +                manual={manual}
 +              >
 +                {rows.length ? renderWorkLog(rows, true) : null}
-+                {overflow ? <Text className="text-xs text-foreground-muted">+{overflow} {m(msg("running"))}</Text> : null}
++                {overflow ? (
++                  <Text className="text-xs text-foreground-muted">
++                    +{overflow} {m(msg("running"))}
++                  </Text>
++                ) : null}
 +                {!activity.running || entry.label ? (
-+                  <ThreadThinkingRow rowSizing={props.workRowSizing} iconSubtleColor={iconSubtleColor} label={entry.label} />
++                  <ThreadThinkingRow
++                    rowSizing={props.workRowSizing}
++                    iconSubtleColor={iconSubtleColor}
++                    label={entry.label}
++                  />
 +                ) : null}
 +              </LiveActivityPreview>
 +            );
 +          }}
 +        </ViewedCommandContext.Consumer>
-       );
-     }
++      );
++    }
      return (
-@@ -3545,6 +3554,15 @@
+       <ThreadThinkingRow
+         detailRef={props.detailRef}
+@@ -4091,6 +4135,19 @@
  }
- 
+
  export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
 +  const focused = useIsFocused();
 +  return (
-+    <CommandViewerProvider scope={scopedThreadKey(props.environmentId, props.threadId)} focused={focused} feed={props.feed}>
++    <CommandViewerProvider
++      scope={scopedThreadKey(props.environmentId, props.threadId)}
++      focused={focused}
++      feed={props.feed}
++    >
 +      <ThreadFeedContent {...props} />
 +    </CommandViewerProvider>
 +  );
@@ -297,11 +138,11 @@
 +++ b/apps/mobile/src/features/threads/markdownCodeHighlightState.ts
 @@ -1,5 +1,6 @@
  import { useMemo } from "react";
- 
+
 +import { MAX_CODE_LENGTH } from "../../lib/codeRuns";
  import { resolveHighlightLanguage } from "../../lib/highlightLanguage";
  import { highlightCode, type HighlightedLines, type HighlightScheme } from "../../lib/highlights";
- 
+
 @@ -13,7 +14,7 @@
    const language = input.language?.trim();
    return useMemo(
@@ -311,31 +152,58 @@
          ? highlightCode(code, resolveHighlightLanguage({ language }), theme)
          : null,
      [code, enabled, language, theme],
---- a/apps/mobile/src/features/threads/thread-command-output.test.tsx
+--- /dev/null
 +++ b/apps/mobile/src/features/threads/thread-command-output.test.tsx
-@@ -1,7 +1,11 @@
- import { expect, it, vi } from "vite-plus/test";
+@@ -0,0 +1,72 @@
++import { expect, it, vi } from "vite-plus/test";
 +import { codeRuns } from "../../lib/codeRuns";
 +import { splitTextBlocks, outputBlocks } from "./commandBlocks";
 +import { findCommandOutput } from "@t3tools/client-runtime/work-log/command-label";
- import { outputMatchScrollTop } from "./thread-command-output";
- 
- vi.mock("react-native", () => ({}));
++import { outputMatchScrollTop } from "./thread-command-output";
++
++vi.mock("react-native", () => ({}));
 +vi.mock("../../lib/backHandler", () => ({}));
- vi.mock("../../components/ui/AppText", () => ({}));
- vi.mock("react-native-safe-area-context", () => ({}));
- vi.mock("../../components/ui/IconButton", () => ({}));
-@@ -26,3 +30,31 @@
-   expect(outputMatchScrollTop(afterScroll, search, 8)).toBeUndefined();
-   expect(outputMatchScrollTop(afterScroll, { ...search, index: 1 }, 16)).toBe(77);
- });
++vi.mock("../../components/ui/AppText", () => ({}));
++vi.mock("react-native-safe-area-context", () => ({}));
++vi.mock("../../components/ui/IconButton", () => ({}));
++vi.mock("./CopyTextButton", () => ({}));
++vi.mock("../../lib/highlights", () => ({}));
++vi.mock("@legendapp/list/react-native", () => ({}));
++vi.mock("react-native-gesture-handler", () => ({}));
++vi.mock("react-native-reanimated", () => ({ default: {} }));
++vi.mock("../../components/ui/OverlayPortal", () => ({}));
++vi.mock("../../components/ui/Dialog", () => ({}));
++vi.mock("../../components/ui/Button", () => ({}));
++vi.mock("../../lib/clock", () => ({}));
++vi.mock("../../lib/copyTextWithHaptic", () => ({}));
++vi.mock("../../state/entities", () => ({}));
++vi.mock("../../state/orchestration", () => ({}));
++vi.mock("../../state/query", () => ({}));
++
++it("waits for native geometry and accounts for soft wraps and the truncation banner", () => {
++  const search = { query: "hit", index: 0 };
++  const lines = ["long", "wrap", "hit\n", "last", "HIT"].map((text, i) => ({
++    text,
++    y: i * 20,
++    height: 20,
++  }));
++  const layout = { lines, height: 60, top: 17, revealed: null };
++  expect(outputMatchScrollTop({ ...layout, top: null }, search, 8)).toBeUndefined();
++  expect(outputMatchScrollTop({ ...layout, lines: [] }, search, 8)).toBeUndefined();
++  expect(outputMatchScrollTop(layout, search, 8)).toBe(37);
++  const afterScroll = { ...layout, revealed: search };
++  expect(outputMatchScrollTop(afterScroll, search, 8)).toBeUndefined();
++  expect(outputMatchScrollTop(afterScroll, { ...search, index: 1 }, 16)).toBe(77);
++});
 +
 +it("bounds native runs without dropping code, blank lines or Unicode", () => {
 +  const token = (content: string, color = "red") => ({ content, color, fontStyle: null });
 +  expect(codeRuns([[token("a"), token("b")], [], [token("c")]])).toEqual([
 +    { text: "ab\n\nc", color: "red", start: 0 },
 +  ]);
-+  const lines = Array.from({ length: 500 }, () => Array.from({ length: 20 }, (_, i) => token("🧪", String(i % 2))));
++  const lines = Array.from({ length: 500 }, () =>
++    Array.from({ length: 20 }, (_, i) => token("🧪", String(i % 2))),
++  );
 +  const code = lines.map((line) => line.map((part) => part.content).join("")).join("\n");
 +  const blocks = splitTextBlocks(code, lines, 8);
 +  expect(blocks[0]?.lines?.length).toBe(8);
@@ -345,7 +213,8 @@
 +
 +it("keeps searchable offsets and the active hit across ANSI boundaries and dense blocks", () => {
 +  const spans = Array.from({ length: 600 }, (_, i) => ({
-+    text: i % 2 ? "b " : "a", style: { color: i % 2 ? "green" : "red" },
++    text: i % 2 ? "b " : "a",
++    style: { color: i % 2 ? "green" : "red" },
 +  }));
 +  const prelude = "log\n".repeat(12);
 +  const result = findCommandOutput([{ text: prelude, style: null }, ...spans], "ab", 205);
@@ -354,75 +223,95 @@
 +  expect(blocks[1]?.start).toBe(prelude.length);
 +  expect(blocks[1]?.spans.length).toBeLessThanOrEqual(3);
 +  expect(blocks[1]?.spans.find((part) => part.match === "active")?.text).toBe("ab");
-+  expect(blocks.map((block) => block.spans.map((span) => span.text).join("")).join("\n"))
-+    .toBe(prelude + "ab ".repeat(300));
++  expect(blocks.map((block) => block.spans.map((span) => span.text).join("")).join("\n")).toBe(
++    prelude + "ab ".repeat(300),
++  );
 +});
 --- a/apps/mobile/src/features/threads/thread-command-output.tsx
 +++ b/apps/mobile/src/features/threads/thread-command-output.tsx
-@@ -2,10 +2,11 @@
- import type { EnvironmentId, ThreadId, TurnItemId } from "@t3tools/contracts";
+@@ -2,21 +2,57 @@
+ import type { EnvironmentId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
  import { TERMINAL_PALETTES, terminalOutputSpans } from "@t3tools/shared/terminalOutput";
  import type React from "react";
--import { useLayoutEffect, useMemo, useRef, useState } from "react";
-+import { createContext, useCallback, useContext, useLayoutEffect, useMemo, useRef, useState } from "react";
- import {
-   KeyboardAvoidingView,
-   Modal,
+-import { useMemo, useRef, useState } from "react";
+-import { ScrollView, View, useWindowDimensions } from "react-native";
++import {
++  createContext,
++  useCallback,
++  useContext,
++  useLayoutEffect,
++  useMemo,
++  useRef,
++  useState,
++} from "react";
++import {
++  useWindowDimensions,
++  KeyboardAvoidingView,
++  Modal,
 +  Platform,
-   ScrollView,
-   Text as RNText,
-   View,
-@@ -13,8 +14,10 @@
- } from "react-native";
- import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
- import { IconButton } from "../../components/ui/IconButton";
++  ScrollView,
++  Text as RNText,
++  View,
++  type TextLayoutEvent,
++} from "react-native";
++import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
++import { IconButton } from "../../components/ui/IconButton";
 +import { OverlayPortal } from "../../components/ui/OverlayPortal";
 +import { useHardwareBack } from "../../lib/backHandler";
- import { CopyTextButton } from "./CopyTextButton";
--import { highlightCommand, type HighlightedLines, withTokenStarts } from "../../lib/highlights";
++import { CopyTextButton } from "./CopyTextButton";
 +import { highlightCommand, type HighlightedLines } from "../../lib/highlights";
- import {
-   commandHighlightLanguage,
-   findCommandOutput,
-@@ -26,6 +29,12 @@
++import {
++  commandHighlightLanguage,
++  findCommandOutput,
++  withVisibleControlCharacters,
++} from "@t3tools/client-runtime/work-log/command-label";
+ import { GestureDetector, usePanGesture } from "react-native-gesture-handler";
+ import Animated, { clamp, useAnimatedStyle, useSharedValue } from "react-native-reanimated";
+
+-import { AppText as Text } from "../../components/ui/AppText";
++import { AppText as Text, AppTextInput, type AppTextProps } from "../../components/ui/AppText";
+ import { Button } from "../../components/ui/Button";
+ import * as Dialog from "../../components/ui/Dialog";
+ import { tryCopyTextWithHaptic } from "../../lib/copyTextWithHaptic";
+ import { useDeadlinePassed } from "../../lib/clock";
+-import { cn } from "../../lib/cn";
+ import { useServerConfigs } from "../../state/entities";
  import { orchestrationEnvironment } from "../../state/orchestration";
  import { useEnvironmentQuery } from "../../state/query";
- 
+
 +import { LegendList, type LegendListRef } from "@legendapp/list/react-native";
 +import { turnItemOutputText } from "@t3tools/client-runtime/work-log/item-detail";
-+import type { ThreadFeedActivity, ThreadFeedEntry } from "../../lib/threadActivity";
++import type {
++  ThreadFeedActivity,
++  ThreadFeedEntry,
++} from "@t3tools/client-runtime/work-log/thread-feed";
 +import { MAX_CODE_LENGTH, codeRuns } from "../../lib/codeRuns";
 +import { splitTextBlocks, blockKey, outputBlocks, type TextBlock } from "./commandBlocks";
 +
  const FOLLOW_SLACK = 8;
- 
+
  export function useCommandOutputStreaming(environmentId: EnvironmentId): boolean {
-@@ -34,28 +43,100 @@
+@@ -25,101 +61,840 @@
    );
  }
- 
+
 -/** Mount only while useCommandOutputStreaming holds; unmount to stop subscriptions for collapsed rows or other threads. */
+-export function ThreadCommandOutput(props: {
 +type OutputSource = {
-+  readonly environmentId: EnvironmentId;
-+  readonly threadId: ThreadId;
-+  readonly itemId: TurnItemId;
+   readonly environmentId: EnvironmentId;
+   readonly threadId: ThreadId;
+   readonly itemId: TurnItemId;
 +};
 +
- type Detail = {
++type Detail = {
+   readonly resizeLabel?: string;
    readonly themeAppearance: "light" | "dark";
 +  readonly row?: ThreadFeedActivity;
-   readonly command?: string | undefined;
-   readonly repeatsLabel?: boolean | undefined;
-   readonly exitCode?: number | undefined;
- };
- 
--export function ThreadCommandOutput(
--  props: Detail & {
--    readonly environmentId: EnvironmentId;
--    readonly threadId: ThreadId;
--    readonly itemId: TurnItemId;
--  },
--) {
++  readonly command?: string | undefined;
++  readonly repeatsLabel?: boolean | undefined;
++  readonly exitCode?: number | undefined;
++};
++
 +type Content = Detail & {
 +  readonly stream?: OutputSource;
 +  readonly text: string;
@@ -435,20 +324,35 @@
 +const CommandViewerContext = createContext<((request: Viewer) => void) | null>(null);
 +
 +function useOutput(source: OutputSource | undefined) {
-+  return useEnvironmentQuery(source ? orchestrationEnvironment.v2.commandOutput({
-+    environmentId: source.environmentId,
-+    input: { threadId: source.threadId, itemId: source.itemId },
-+  }) : null);
++  return useEnvironmentQuery(
++    source
++      ? orchestrationEnvironment.v2.commandOutput({
++          environmentId: source.environmentId,
++          input: { threadId: source.threadId, itemId: source.itemId },
++        })
++      : null,
++  );
 +}
 +
 +// Own the dialog above the list. A running command can move to another group, or its
 +// entire thinking row can disappear before the final output frame arrives.
-+export function CommandViewerProvider({ scope, focused, feed, children }: {
++export function CommandViewerProvider({
++  scope,
++  focused,
++  feed,
++  children,
++}: {
 +  scope: string;
 +  focused: boolean;
 +  feed: readonly ThreadFeedEntry[];
 +  children: React.ReactNode;
-+}) {
+ }) {
+-  const gt = useGT();
+-  const { data, error } = useEnvironmentQuery(
+-    orchestrationEnvironment.v2.commandOutput({
+-      environmentId: props.environmentId,
+-      input: { threadId: props.threadId, itemId: props.itemId },
+-    }),
 +  const [active, setActive] = useState<(Viewer & { scope: string }) | null>(null);
 +  const open = useCallback((request: Viewer) => setActive({ ...request, scope }), [scope]);
 +  const viewer = focused && active?.scope === scope ? active : null;
@@ -459,9 +363,11 @@
 +    for (let i = feed.length - 1; i >= 0; --i) {
 +      const entry = feed[i]!;
 +      if (entry.type !== "activity-group" || entry.runId !== source.runId) continue;
-+      const match = entry.activities.find((row) =>
-+        row.projectedItem.sourceThreadId === source.projectedItem.sourceThreadId &&
-+        row.projectedItem.sourceItemId === source.projectedItem.sourceItemId);
++      const match = entry.activities.find(
++        (row) =>
++          row.projectedItem.sourceThreadId === source.projectedItem.sourceThreadId &&
++          row.projectedItem.sourceItemId === source.projectedItem.sourceItemId,
++      );
 +      if (match) return match;
 +    }
 +    return source;
@@ -474,10 +380,21 @@
 +      </ViewedCommandContext.Provider>
 +      {viewer && <ThreadCommandViewer viewer={viewer} row={latest} close={close} />}
 +    </CommandViewerContext.Provider>
-+  );
+   );
+-  const scrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
+-  const followRef = useRef(true);
+-  const text = data?.output.text ?? "";
+-  const spans = useMemo(
+-    () =>
+-      terminalOutputSpans(text.replaceAll("\t", "    "), TERMINAL_PALETTES[props.themeAppearance]),
+-    [text, props.themeAppearance],
 +}
 +
-+function ThreadCommandViewer({ viewer, row, close }: {
++function ThreadCommandViewer({
++  viewer,
++  row,
++  close,
++}: {
 +  viewer: Viewer;
 +  row: ThreadFeedActivity | null;
 +  close: () => void;
@@ -487,74 +404,83 @@
 +  const { data } = useOutput(content.stream);
 +  const item = row?.projectedItem.item;
 +  const command = item?.type === "command_execution" ? item : null;
-+  const [last, setLast] = useState({ text: content.text, truncated: content.truncated, exitCode: content.exitCode });
++  const [last, setLast] = useState({
++    text: content.text,
++    truncated: content.truncated,
++    exitCode: content.exitCode,
++  });
 +  const output = data?.output;
-+  const text = output?.text || (!content.stream && command && !row?.fetchesDetail ? turnItemOutputText(command) : null) || last.text;
++  const text =
++    output?.text ||
++    (!content.stream && command && !row?.fetchesDetail ? turnItemOutputText(command) : null) ||
++    last.text;
 +  const truncated = output?.truncated ?? last.truncated;
 +  const exitCode = command?.exitCode ?? last.exitCode;
 +  if (text !== last.text || truncated !== last.truncated || exitCode !== last.exitCode) {
 +    setLast({ text, truncated, exitCode });
 +  }
-+  return <CommandModal {...content} text={text} truncated={truncated} exitCode={exitCode} initial={viewer} close={close} />;
++  return (
++    <CommandModal
++      {...content}
++      text={text}
++      truncated={truncated}
++      exitCode={exitCode}
++      initial={viewer}
++      close={close}
++    />
++  );
 +}
 +
 +export function ThreadCommandOutput(props: Detail & OutputSource) {
-   const gt = useGT();
--  const { data, error } = useEnvironmentQuery(
--    orchestrationEnvironment.v2.commandOutput({
--      environmentId: props.environmentId,
--      input: { threadId: props.threadId, itemId: props.itemId },
--    }),
--  );
++  const gt = useGT();
 +  const { environmentId, threadId, itemId } = props;
 +  const stream = { environmentId, threadId, itemId };
 +  const { data, error } = useOutput(stream);
-   const message = error
-     ? gt`Couldn't load output: ${{ error }}`
-     : data === null
-@@ -65,7 +146,7 @@
-         : gt`No output.`;
-   return (
-     <CommandDetail
--      {...props}
-+      {...props} stream={stream}
-       text={data?.output.text ?? ""}
-       truncated={data?.output.truncated}
-       fallback={message}
-@@ -73,57 +154,53 @@
++  const message = error
++    ? gt`Couldn't load output: ${{ error }}`
++    : data === null
++      ? gt`Loading output…`
++      : data.running
++        ? null
++        : gt`No output.`;
++  return (
++    <>
++      <CommandDetail
++        {...props}
++        stream={stream}
++        text={data?.output.text ?? ""}
++        truncated={data?.output.truncated}
++        fallback={data?.savedOutputPath === undefined ? message : null}
++      />
++      {data?.savedOutputPath !== undefined ? (
++        <CommandOutputNotice path={data.savedOutputPath} />
++      ) : null}
++    </>
    );
- }
- 
--function CommandCodeText({
--  command,
--  theme,
--  large,
--}: {
--  readonly large?: boolean;
--  readonly command: string;
--  readonly theme: "light" | "dark";
--}) {
--  const code = withVisibleControlCharacters(command);
--  const lines = useMemo(
--    () => highlightCommand(code, commandHighlightLanguage(code), theme),
--    [code, theme],
--  );
--  return <HighlightedCodeText code={code} lines={lines} large={!!large} />;
--}
--
--export function HighlightedCodeText({
--  code,
--  lines,
--  large,
--}: {
+-  if (text.length === 0 && data?.savedOutputPath === undefined) {
+-    const message = error
+-      ? gt`Couldn't load output: ${{ error }}`
+-      : data === null
+-        ? gt`Loading output…`
+-        : data.running
+-          ? null
+-          : gt`No output.`;
+-    return message === null ? null : (
+-      <Text className="pt-1.5 font-mono text-2xs leading-normal text-foreground-muted">
+-        {message}
+-      </Text>
++}
++
 +// Share the parsed script between the inline and full-screen views. Cache entries
 +// live only while the inline view or its viewer owns this command.
 +function useCommandCode(command: string | undefined, theme: Detail["themeAppearance"]) {
 +  return useMemo(() => {
 +    if (!command) return null;
 +    const code = withVisibleControlCharacters(command);
-+    const lines = code.length <= MAX_CODE_LENGTH
-+      ? highlightCommand(code, commandHighlightLanguage(code), theme) : null;
++    const lines =
++      code.length <= MAX_CODE_LENGTH
++        ? highlightCommand(code, commandHighlightLanguage(code), theme)
++        : null;
 +    // Shorter blocks for token-dense scripts keep ordinary Python and shell
 +    // syntax visible without building a single giant Android Spannable.
 +    const dense = lines && lines.length > 3 && lines.some((line) => line.length > 12);
@@ -566,98 +492,160 @@
 +  if (blocks.length === 1) {
 +    const block = blocks[0]!;
 +    return (
-+      <ScrollView nestedScrollEnabled directionalLockEnabled keyboardShouldPersistTaps="handled"
-+        className={large ? "flex-1" : "max-h-48 min-w-0 flex-1"}>
++      <ScrollView
++        nestedScrollEnabled
++        directionalLockEnabled
++        keyboardShouldPersistTaps="handled"
++        className={large ? "flex-1" : "max-h-48 min-w-0 flex-1"}
++      >
 +        <HighlightedCodeText code={block.text} lines={block.lines} large={large} />
 +      </ScrollView>
-+    );
-+  }
+     );
+   }
+-  const output = (
 +  return (
 +    <View className={large ? "flex-1" : "h-48 min-w-0 flex-1"}>
 +      {/* oxlint-disable-next-line t3code/require-registered-list-scroll -- A nested script viewport owns its own scroll. */}
-+      <LegendList data={blocks} keyExtractor={blockKey} showImmediately={large}
-+        estimatedItemSize={blocks[0]?.lines?.length === 3 ? (large ? 116 : 80) : 160} drawDistance={48}
-+        keyboardShouldPersistTaps="handled" nestedScrollEnabled directionalLockEnabled
-+        renderItem={({ item }) => <HighlightedCodeText code={item.text} lines={item.lines} large={large} />}
++      <LegendList
++        data={blocks}
++        keyExtractor={blockKey}
++        showImmediately={large}
++        estimatedItemSize={blocks[0]?.lines?.length === 3 ? (large ? 116 : 80) : 160}
++        drawDistance={48}
++        keyboardShouldPersistTaps="handled"
++        nestedScrollEnabled
++        directionalLockEnabled
++        renderItem={({ item }) => (
++          <HighlightedCodeText code={item.text} lines={item.lines} large={large} />
++        )}
 +      />
 +    </View>
 +  );
 +}
 +
-+export function HighlightedCodeText({ code, lines, large }: {
-   readonly large?: boolean;
-   readonly code: string;
-   readonly lines: HighlightedLines | null;
- }) {
--  const highlighted = (lines ? withTokenStarts(lines) : undefined)?.flatMap((line, lineIndex) => {
--    const separator = lineIndex > 0 ? "\n" : "";
--    return [
--      separator,
--      ...line.map(({ token, start }) => {
--        // Plain RN Text inherits the mono font; AppText would reset it to sans.
--        return (
--          <RNText key={start} style={token.color ? { color: token.color } : undefined}>
--            {token.content}
--          </RNText>
--        );
--      }),
--    ];
--  });
--  return (
--    <Text
--      selectable
--      textBreakStrategy="simple"
--      className={
--        large
--          ? "font-mono text-xs leading-normal text-foreground"
--          : "font-mono text-2xs leading-normal text-foreground"
--      }
--    >
--      {highlighted ?? code}
++export function HighlightedCodeText({
++  code,
++  lines,
++  large,
++  ...textProps
++}: Pick<AppTextProps, "numberOfLines" | "onTextLayout"> & {
++  readonly large?: boolean;
++  readonly code: string;
++  readonly lines: HighlightedLines | null;
++}) {
 +  const runs = codeRuns(lines);
 +  return (
-+    <Text selectable textBreakStrategy="simple" style={{ includeFontPadding: false }}
-+      className={large ? "font-mono text-xs leading-normal text-foreground" : "font-mono text-2xs leading-normal text-foreground"}>
-+      {runs?.map(({ start, text, color }) => color ? <RNText key={start} style={{ color }}>{text}</RNText> : text) ?? code}
-     </Text>
-   );
- }
-@@ -160,26 +237,101 @@
-   return undefined;
- }
- 
--function OutputText({
--  result,
--  search,
--  large,
--  multiline,
--  truncated,
--}: {
--  result: ReturnType<typeof findCommandOutput>;
++    <Text
++      selectable
++      {...textProps}
++      textBreakStrategy="simple"
++      style={{ includeFontPadding: false }}
++      className={
++        large
++          ? "font-mono text-xs leading-normal text-foreground"
++          : "font-mono text-2xs leading-normal text-foreground"
++      }
++    >
++      {runs?.map(({ start, text, color }) =>
++        color ? (
++          <RNText key={start} style={{ color }}>
++            {text}
++          </RNText>
++        ) : (
++          text
++        ),
++      ) ?? code}
++    </Text>
++  );
++}
++
++type OutputSearch = { query: string; index: number };
++
++type OutputLayout = {
++  lines: readonly Pick<TextLayoutEvent["nativeEvent"]["lines"][number], "text" | "y" | "height">[];
++  height: number;
++  top: number | null;
++  revealed: OutputSearch | null;
++};
++
++// Native lines include soft wraps. Wait for both viewport and banner geometry before scrolling.
++export function outputMatchScrollTop(
++  layout: OutputLayout,
++  search: OutputSearch | null,
++  start: number | undefined,
++) {
++  if (
++    !search ||
++    layout.revealed === search ||
++    start === undefined ||
++    !layout.height ||
++    layout.top === null
++  ) {
++    return undefined;
++  }
++  let end = 0;
++  for (const line of layout.lines) {
++    end += line.text.length;
++    if (start < end) return Math.max(0, layout.top + line.y - (layout.height - line.height) / 2);
++  }
++  return undefined;
++}
++
 +type OutputResult = ReturnType<typeof findCommandOutput>;
 +type OutputBlock = ReturnType<typeof outputBlocks>[number];
 +
-+function OutputBlockText({ block, large, onTextLayout }: {
++function OutputBlockText({
++  block,
++  large,
++  onTextLayout,
++}: {
 +  block: OutputBlock;
 +  large: boolean;
 +  onTextLayout?: ((event: TextLayoutEvent) => void) | undefined;
 +}) {
 +  return (
-+    <Text selectable textBreakStrategy="simple" style={{ includeFontPadding: false }}
-+      className={large ? "font-mono text-xs leading-normal text-foreground" : "font-mono text-2xs leading-normal text-foreground-muted"}
-+      onTextLayout={onTextLayout}>
-+      {block.spans.map((span, index) => !span.match && !span.style ? span.text : (
-+        // oxlint-disable-next-line react/no-array-index-key -- Style fragments have no local state.
-+        <RNText key={index} style={span.style ?? undefined}
-+          className={span.match === "active" ? "bg-warning-foreground/40 underline" : span.match ? "bg-warning-foreground/15" : undefined}>
-+          {span.text}
-+        </RNText>
-+      ))}
++    <Text
++      selectable
++      textBreakStrategy="simple"
++      style={{ includeFontPadding: false }}
++      className={
++        large
++          ? "font-mono text-xs leading-normal text-foreground"
++          : "font-mono text-2xs leading-normal text-foreground-muted"
++      }
++      onTextLayout={onTextLayout}
++    >
++      {block.spans.map((span, index) =>
++        !span.match && !span.style ? (
++          span.text
++        ) : (
++          // oxlint-disable-next-line react/no-array-index-key -- Style fragments have no local state.
++          <RNText
++            key={index}
++            style={span.style ?? undefined}
++            className={
++              span.match === "active"
++                ? "bg-warning-foreground/40 underline"
++                : span.match
++                  ? "bg-warning-foreground/15"
++                  : undefined
++            }
++          >
++            {span.text}
++          </RNText>
++        ),
++      )}
 +    </Text>
 +  );
 +}
 +
-+function LongOutput({ blocks, active, search, large, banner }: {
++function LongOutput({
++  blocks,
++  active,
++  search,
++  large,
++  banner,
++}: {
 +  blocks: OutputBlock[];
 +  active: number | undefined;
 +  search: OutputSearch | null;
@@ -668,7 +656,9 @@
 +  const [height, setHeight] = useState(0);
 +  const target = active === undefined ? -1 : blocks.findLastIndex((block) => block.start <= active);
 +  const targetBlock = blocks[target];
-+  const [geometry, setGeometry] = useState<{ index: number; lines: OutputLayout["lines"] } | null>(null);
++  const [geometry, setGeometry] = useState<{ index: number; lines: OutputLayout["lines"] } | null>(
++    null,
++  );
 +  const lines = geometry?.index === target ? geometry.lines : null;
 +  const local = active !== undefined && targetBlock ? active - targetBlock.start : undefined;
 +  // First bring an off-screen block into the virtual window, then center the
@@ -676,202 +666,255 @@
 +  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Synchronize the native viewport with the selected search match.
 +  useLayoutEffect(() => {
 +    if (!search || target < 0 || !height || local === undefined) return;
-+    const y = lines && outputMatchScrollTop({ lines, top: height, height, revealed: null }, search, local);
-+    void list.current?.scrollToIndex({ index: target, animated: false,
++    const y =
++      lines && outputMatchScrollTop({ lines, top: height, height, revealed: null }, search, local);
++    void list.current?.scrollToIndex({
++      index: target,
++      animated: false,
 +      ...(y != null ? { viewOffset: height - y } : { viewPosition: 0.5 }),
 +    });
 +  }, [target, local, lines, height, search]);
 +  return (
-+    <View className={large ? "flex-1" : "h-56"} onLayout={(event) => setHeight(event.nativeEvent.layout.height)}>
++    <View
++      className={large ? "flex-1" : "h-56"}
++      onLayout={(event) => setHeight(event.nativeEvent.layout.height)}
++    >
 +      {/* oxlint-disable-next-line t3code/require-registered-list-scroll -- Output scrolls independently of the thread and its header. */}
-+      <LegendList ref={list} data={blocks} keyExtractor={blockKey} drawDistance={140}
-+        estimatedItemSize={240} initialScrollAtEnd={!search} maintainScrollAtEnd={!search}
++      <LegendList
++        ref={list}
++        data={blocks}
++        keyExtractor={blockKey}
++        drawDistance={140}
++        estimatedItemSize={240}
++        initialScrollAtEnd={!search}
++        maintainScrollAtEnd={!search}
 +        maintainScrollAtEndThreshold={FOLLOW_SLACK / Math.max(1, height)}
-+        ListHeaderComponent={banner} nestedScrollEnabled directionalLockEnabled keyboardShouldPersistTaps="handled"
++        ListHeaderComponent={banner}
++        nestedScrollEnabled
++        directionalLockEnabled
++        keyboardShouldPersistTaps="handled"
 +        extraData={target}
-+        renderItem={({ item, index }) => <OutputBlockText block={item} large={large}
-+          onTextLayout={target === index ? (event) => {
-+            const measured = event.nativeEvent.lines;
-+            setGeometry((prev) => prev?.index === index && prev.lines.length === measured.length &&
-+              prev.lines.every((line, i) => line.text === measured[i]?.text && line.y === measured[i]?.y && line.height === measured[i]?.height)
-+              ? prev : { index, lines: measured });
-+          } : undefined} />}
++        renderItem={({ item, index }) => (
++          <OutputBlockText
++            block={item}
++            large={large}
++            onTextLayout={
++              target === index
++                ? (event) => {
++                    const measured = event.nativeEvent.lines;
++                    setGeometry((prev) =>
++                      prev?.index === index &&
++                      prev.lines.length === measured.length &&
++                      prev.lines.every(
++                        (line, i) =>
++                          line.text === measured[i]?.text &&
++                          line.y === measured[i]?.y &&
++                          line.height === measured[i]?.height,
++                      )
++                        ? prev
++                        : { index, lines: measured },
++                    );
++                  }
++                : undefined
++            }
++          />
++        )}
 +      />
 +    </View>
 +  );
 +}
 +
-+function OutputText({ result, search, large, multiline, truncated }: {
++function OutputText({
++  result,
++  search,
++  large,
++  multiline,
++  truncated,
++}: {
 +  result: OutputResult;
-   search: OutputSearch | null;
-   large: boolean;
-   multiline: boolean;
-   truncated: boolean | undefined;
++  search: OutputSearch | null;
++  large: boolean;
++  multiline: boolean;
++  truncated: boolean | undefined;
 +}) {
 +  const blocks = useMemo(() => outputBlocks(result.parts), [result.parts]);
-+  const banner = truncated ? <Text className="pb-0.5 text-3xs text-foreground-muted"><T>Earlier output not shown</T></Text> : null;
-+  return blocks.length > 1 ? <LongOutput blocks={blocks} search={search} large={large} active={result.start} banner={banner} /> :
-+    <ShortOutput block={blocks[0]!} active={result.start} search={search} large={large} multiline={multiline} banner={banner} />;
++  const banner = truncated ? (
++    <Text className="pb-0.5 text-3xs text-foreground-muted">
++      <T>Earlier output not shown</T>
++    </Text>
++  ) : null;
++  return blocks.length > 1 ? (
++    <LongOutput
++      blocks={blocks}
++      search={search}
++      large={large}
++      active={result.start}
++      banner={banner}
++    />
++  ) : (
++    <ShortOutput
++      block={blocks[0]!}
++      active={result.start}
++      search={search}
++      large={large}
++      multiline={multiline}
++      banner={banner}
++    />
++  );
 +}
 +
-+function ShortOutput({ block, active, search, large, multiline, banner }: {
++function ShortOutput({
++  block,
++  active,
++  search,
++  large,
++  multiline,
++  banner,
++}: {
 +  block: OutputBlock;
 +  active: number | undefined;
 +  search: OutputSearch | null;
 +  large: boolean;
 +  multiline: boolean;
 +  banner: React.ReactElement | null;
- }) {
-   const scrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
-   const followRef = useRef(true);
-   const layout = useRef<OutputLayout>({ lines: [], height: 0, top: null, revealed: null });
-   const reveal = () => {
-     const metrics = layout.current;
--    const y = outputMatchScrollTop(metrics, search, result.start);
--    if (result.start === undefined || y !== undefined) metrics.revealed = search;
++}) {
++  const scrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
++  const followRef = useRef(true);
++  const layout = useRef<OutputLayout>({ lines: [], height: 0, top: null, revealed: null });
++  const reveal = () => {
++    const metrics = layout.current;
 +    const y = outputMatchScrollTop(metrics, search, active);
 +    if (active === undefined || y !== undefined) metrics.revealed = search;
-     if (y !== undefined) scrollRef.current?.scrollTo({ y, animated: false });
-   };
-   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reveal each user navigation once, even if the native text needs no new layout
-@@ -209,91 +361,29 @@
-         if (!search && followRef.current) scrollRef.current?.scrollToEnd({ animated: false });
++    if (y !== undefined) scrollRef.current?.scrollTo({ y, animated: false });
++  };
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reveal each user navigation once, even if the native text needs no new layout
++  useLayoutEffect(reveal, [reveal]);
++
++  return (
+     <ScrollView
+       ref={scrollRef}
+       nestedScrollEnabled
+       directionalLockEnabled
+       showsVerticalScrollIndicator
+-      className={props.resizeLabel ? "shrink" : "max-h-60"}
+-      onLayout={() => {
+-        if (followRef.current) scrollRef.current?.scrollToEnd({ animated: false });
++      keyboardShouldPersistTaps="handled"
++      className={large ? "flex-1" : multiline ? "max-h-56" : "max-h-56 min-w-0 flex-1"}
++      scrollEventThrottle={16}
++      onLayout={(event) => {
++        const height = event.nativeEvent.layout.height;
++        if (height !== layout.current.height) layout.current.revealed = null;
++        layout.current.height = height;
++        reveal();
+       }}
+-      contentContainerStyle={{ paddingRight: 8 }}
+-      scrollEventThrottle={100}
+       onScroll={(event) => {
+         const { contentOffset, contentSize, layoutMeasurement } = event.nativeEvent;
+         followRef.current =
+           contentSize.height - contentOffset.y - layoutMeasurement.height <= FOLLOW_SLACK;
+       }}
+       onContentSizeChange={() => {
+-        if (followRef.current) scrollRef.current?.scrollToEnd({ animated: false });
++        if (!search && followRef.current) scrollRef.current?.scrollToEnd({ animated: false });
        }}
      >
--      {truncated ? (
+-      {data?.output.truncated ? (
 -        <Text className="pb-0.5 text-3xs text-foreground-muted">
 -          <T>Earlier output not shown</T>
 -        </Text>
 -      ) : null}
 -      <Text
 -        selectable
--        textBreakStrategy="balanced"
--        className={
--          large
--            ? "font-mono text-xs leading-normal text-foreground"
--            : "font-mono text-2xs leading-normal text-foreground-muted"
--        }
--        onLayout={(event) => {
--          layout.current.top = event.nativeEvent.layout.y;
+-        className={cn(
+-          "font-mono text-2xs text-foreground-muted",
+-          !props.resizeLabel && "leading-normal",
+-        )}
 +      {banner}
-+      <View onLayout={(event) => {
-+        layout.current.top = event.nativeEvent.layout.y;
-+        reveal();
-+      }}>
-+        <OutputBlockText block={block} large={large} onTextLayout={search ? (event) => {
-+          layout.current.lines = event.nativeEvent.lines;
-           reveal();
--        }}
--        onTextLayout={
--          search
--            ? (event) => {
--                layout.current.lines = event.nativeEvent.lines;
--                reveal();
--              }
--            : undefined
--        }
--      >
--        {result.parts.map((span, index) =>
--          !span.match && span.style === null ? (
++      <View
++        onLayout={(event) => {
++          layout.current.top = event.nativeEvent.layout.y;
++          reveal();
++        }}
+       >
+-        {spans.map((span, index) =>
+-          span.style === null ? (
 -            span.text
 -          ) : (
--            // Spans never reorder and are rebuilt on each update.
+-            // Spans are rebuilt from scratch on every update and never reorder.
 -            // oxlint-disable-next-line react/no-array-index-key
--            <RNText key={index} style={span.style ?? undefined}>
--              {span.match ? (
--                <RNText
--                  className={
--                    span.match === "active"
--                      ? "bg-warning-foreground/40 underline"
--                      : "bg-warning-foreground/15"
--                  }
--                >
--                  {span.text}
--                </RNText>
--              ) : (
--                span.text
--              )}
--            </RNText>
+-            <Text key={index} style={span.style}>
+-              {span.text}
+-            </Text>
 -          ),
 -        )}
 -      </Text>
-+        } : undefined} />
++        <OutputBlockText
++          block={block}
++          large={large}
++          onTextLayout={
++            search
++              ? (event) => {
++                  layout.current.lines = event.nativeEvent.lines;
++                  reveal();
++                }
++              : undefined
++          }
++        />
 +      </View>
      </ScrollView>
    );
- }
- 
--export function CommandDetail(
--  props: Detail & {
--    readonly text: string;
--    readonly truncated?: boolean | undefined;
--    readonly fallback?: string | null;
--  },
--) {
++}
++
 +function useCommandActions({ command, text, exitCode }: Content, findOutput: () => void) {
-   const gt = useGT();
--  const { text, command, exitCode } = props;
--  const [page, setPage] = useState<"command" | "output" | null>(null);
--  const [search, setSearch] = useState<OutputSearch | null>(null);
--  const longCommand = !!command && (command.length > 72 || /[\r\n]/.test(command));
--  const compact = !!(props.repeatsLabel && text && command && !longCommand);
--  const multiline = text.length > 160 || text.includes("\n");
--  const spans = useMemo(
--    () => terminalOutputSpans(text, TERMINAL_PALETTES[props.themeAppearance]),
--    [text, props.themeAppearance],
--  );
--  const plain = useMemo(() => findCommandOutput(spans, "", 0), [spans]);
--  const result = search ? findCommandOutput(spans, search.query, search.index) : plain;
--  const step = (index: number) => {
--    if (search && result.count) setSearch({ query: search.query, index });
--  };
-   const findLabel = gt`Find in output`;
-   const find = (
-     <IconButton
-       icon="magnifyingglass"
-       accessibilityLabel={findLabel}
-       onPress={() => {
--        setPage("output");
--        setSearch({ query: "", index: 0 });
++  const gt = useGT();
++  const findLabel = gt`Find in output`;
++  const find = (
++    <IconButton
++      icon="magnifyingglass"
++      accessibilityLabel={findLabel}
++      onPress={() => {
 +        findOutput();
-       }}
-     />
-   );
-@@ -302,19 +392,6 @@
-   ) : null;
-   const copyOutput = (
-     <CopyTextButton key="output" toolbar accessibilityLabel={gt`Copy output`} text={text} />
--  );
--  const close = () => {
--    setSearch(null);
--    setPage(null);
--  };
--  const output = (
--    <OutputText
--      result={plain}
--      search={null}
--      large={false}
--      multiline={multiline}
--      truncated={props.truncated}
--    />
-   );
-   const exit = exitCode ? (
-     <Text
-@@ -326,11 +403,61 @@
-     </Text>
-   ) : null;
- 
++      }}
++    />
++  );
++  const copyCommand = command ? (
++    <CopyTextButton key="command" toolbar accessibilityLabel={gt`Copy command`} text={command} />
++  ) : null;
++  const copyOutput = (
++    <CopyTextButton key="output" toolbar accessibilityLabel={gt`Copy output`} text={text} />
++  );
++  const exit = exitCode ? (
++    <Text
++      numberOfLines={1}
++      adjustsFontSizeToFit
++      className="font-mono text-2xs leading-normal text-danger-foreground"
++    >
++      exit {exitCode}
++    </Text>
++  ) : null;
++
 +  return { findLabel, find, copyCommand, copyOutput, exit };
 +}
 +
 +// Keep the two scroll views attached once visited. Hiding a large rich-text
 +// subtree with display:none causes Fabric to lay it out again on tab changes.
 +function PageLayer({ visible, children }: { visible: boolean; children: React.ReactNode }) {
-+  return <View pointerEvents={visible ? "auto" : "none"} renderToHardwareTextureAndroid
-+    accessibilityElementsHidden={!visible} importantForAccessibility={visible ? "auto" : "no-hide-descendants"}
-+    style={{ position: "absolute", inset: 0, opacity: visible ? 1 : 0 }}>
-+    {children}
-+  </View>;
+   return (
+-    <>
+-      {props.resizeLabel ? (
+-        <ResizableOutput label={props.resizeLabel}>{output}</ResizableOutput>
++    <View
++      pointerEvents={visible ? "auto" : "none"}
++      renderToHardwareTextureAndroid
++      accessibilityElementsHidden={!visible}
++      importantForAccessibility={visible ? "auto" : "no-hide-descendants"}
++      style={{ position: "absolute", inset: 0, opacity: visible ? 1 : 0 }}
++    >
++      {children}
++    </View>
++  );
 +}
 +
 +type WindowProps = { children: React.ReactNode; close: () => void };
@@ -897,106 +940,143 @@
 +function CommandModal(props: Content & { initial: Viewer; close: () => void }) {
 +  const gt = useGT();
 +  const { text, command, initial, close } = props;
-+  const Window = Platform.OS === "android" && props.row ? AndroidCommandWindow : NativeCommandWindow;
++  const Window =
++    Platform.OS === "android" && props.row ? AndroidCommandWindow : NativeCommandWindow;
 +  const [page, setPage] = useState(initial.page);
 +  const [focusSearch, setFocusSearch] = useState(initial.find);
 +  const [both, setBoth] = useState(false);
-   const commandPage = page === "command" && !!command;
--  const expanded = page ? (
--    <Modal visible presentationStyle="fullScreen" animationType="slide" onRequestClose={close}>
--      <SafeAreaProvider style={{ flex: 1 }}>
--        <View className="flex-1 bg-screen">
-+  const [search, setSearch] = useState<OutputSearch | null>(initial.find ? { query: "", index: 0 } : null);
++  const commandPage = page === "command" && !!command;
++  const [search, setSearch] = useState<OutputSearch | null>(
++    initial.find ? { query: "", index: 0 } : null,
++  );
 +  const { findLabel, find, copyCommand, copyOutput, exit } = useCommandActions(props, () => {
 +    setFocusSearch(true);
 +    setSearch({ query: "", index: 0 });
 +  });
 +  const output = both || !commandPage ? text : "";
-+  const spans = useMemo(() => terminalOutputSpans(output, TERMINAL_PALETTES[props.themeAppearance], 512), [output, props.themeAppearance]);
-+  const result = useMemo(() => findCommandOutput(spans, search?.query ?? "", search?.index ?? 0), [spans, search]);
++  const spans = useMemo(
++    () => terminalOutputSpans(output, TERMINAL_PALETTES[props.themeAppearance], 512),
++    [output, props.themeAppearance],
++  );
++  const result = useMemo(
++    () => findCommandOutput(spans, search?.query ?? "", search?.index ?? 0),
++    [spans, search],
++  );
 +  const step = (index: number) => {
 +    if (search && result.count) setSearch({ query: search.query, index });
 +  };
 +  return (
 +    <Window close={close}>
-+        <View className="flex-1 bg-screen" accessibilityViewIsModal>
-           <SafeAreaView style={{ flex: 1 }}>
-             <KeyboardAvoidingView behavior="padding" style={{ flex: 1 }}>
-               <View className="flex-row items-center border-b border-border-subtle bg-header px-1 py-1">
-@@ -343,7 +470,8 @@
-                       selected={commandPage}
-                       variant={commandPage ? "tonal" : "standard"}
-                       onPress={() => {
--                        setSearch(null);
-+                        setBoth(true);
-+                        setFocusSearch(false);
-                         setPage("command");
-                       }}
-                     />
-@@ -352,7 +480,7 @@
-                       accessibilityLabel={gt`Output`}
-                       selected={!commandPage}
-                       variant={commandPage ? "standard" : "tonal"}
--                      onPress={() => setPage("output")}
-+                      onPress={() => { setBoth(true); setPage("output"); }}
-                     />
-                   </View>
-                 ) : (
-@@ -367,10 +495,10 @@
-                 )}
-                 {commandPage ? copyCommand : copyOutput}
-               </View>
--              {search && (
-+              {!commandPage && search && (
-                 <View className="flex-row items-center gap-1 border-b border-border-subtle pl-3">
-                   <AppTextInput
--                    autoFocus
-+                    autoFocus={focusSearch}
-                     autoCapitalize="none"
-                     autoCorrect={false}
-                     accessibilityLabel={findLabel}
-@@ -416,41 +544,56 @@
-                   />
-                 </View>
-               )}
--              {/* Keep both scroll positions when switching between the script and its output. */}
--              <View className="flex-1 px-3 py-2">
--                {command && (
--                  <ScrollView
--                    style={{ display: commandPage ? "flex" : "none" }}
--                    keyboardShouldPersistTaps="handled"
--                    showsVerticalScrollIndicator
--                  >
--                    <CommandCodeText command={command} theme={props.themeAppearance} large />
--                  </ScrollView>
--                )}
--                {!!text && (
--                  <View className={commandPage ? "hidden" : "flex-1"}>
--                    <OutputText
--                      result={result}
--                      search={search}
--                      large
--                      multiline={multiline}
--                      truncated={props.truncated}
--                    />
--                  </View>
--                )}
++      <View className="flex-1 bg-screen" accessibilityViewIsModal>
++        <SafeAreaView style={{ flex: 1 }}>
++          <KeyboardAvoidingView behavior="padding" style={{ flex: 1 }}>
++            <View className="flex-row items-center border-b border-border-subtle bg-header px-1 py-1">
++              <IconButton icon="arrow.left" accessibilityLabel={gt`Back`} onPress={close} />
++              {command && text ? (
++                <View className="min-w-0 flex-1 flex-row items-center justify-center gap-1">
++                  <IconButton
++                    icon="terminal"
++                    accessibilityLabel={gt`Command`}
++                    selected={commandPage}
++                    variant={commandPage ? "tonal" : "standard"}
++                    onPress={() => {
++                      setBoth(true);
++                      setFocusSearch(false);
++                      setPage("command");
++                    }}
++                  />
++                  <IconButton
++                    icon="text.alignleft"
++                    accessibilityLabel={gt`Output`}
++                    selected={!commandPage}
++                    variant={commandPage ? "standard" : "tonal"}
++                    onPress={() => {
++                      setBoth(true);
++                      setPage("output");
++                    }}
++                  />
++                </View>
++              ) : (
++                <Text className="flex-1 px-2 font-t3-medium text-base" numberOfLines={1}>
++                  {commandPage ? gt`Command` : gt`Output`}
++                </Text>
++              )}
++              {!!text && (
++                <View className="min-w-12 items-center">{commandPage || search ? exit : find}</View>
++              )}
++              {commandPage ? copyCommand : copyOutput}
++            </View>
++            {!commandPage && search && (
++              <View className="flex-row items-center gap-1 border-b border-border-subtle pl-3">
++                <AppTextInput
++                  autoFocus={focusSearch}
++                  autoCapitalize="none"
++                  autoCorrect={false}
++                  accessibilityLabel={findLabel}
++                  placeholder={findLabel}
++                  className="min-h-11 min-w-0 flex-1 rounded-xl px-3 py-1.5"
++                  maxLength={200}
++                  returnKeyType="search"
++                  submitBehavior="submit"
++                  value={search.query}
++                  onChangeText={(query) => setSearch({ query, index: 0 })}
++                  onSubmitEditing={() => step(result.next)}
++                  onKeyPress={(event) => {
++                    if (event.nativeEvent.key === "Escape") setSearch(null);
++                  }}
++                />
++                <Text
++                  accessibilityLiveRegion="polite"
++                  numberOfLines={1}
++                  className={
++                    result.count
++                      ? "text-xs text-foreground-muted tabular-nums"
++                      : "text-xs text-danger-foreground tabular-nums"
++                  }
++                >
++                  {result.label}
++                </Text>
++                <IconButton
++                  icon="chevron.up"
++                  accessibilityLabel={gt`Previous match`}
++                  disabled={!result.count}
++                  onPress={() => step(result.previous)}
++                />
++                <IconButton
++                  icon="chevron.down"
++                  accessibilityLabel={gt`Next match`}
++                  disabled={!result.count}
++                  onPress={() => step(result.next)}
++                />
++                <IconButton
++                  icon="xmark"
++                  accessibilityLabel={gt`Close search`}
++                  onPress={() => setSearch(null)}
++                />
++              </View>
++            )}
 +
-+              <View className="flex-1 mx-3 my-2">
-+                {initial.blocks && (both || commandPage) && <PageLayer visible={commandPage}>
++            <View className="flex-1 mx-3 my-2">
++              {initial.blocks && (both || commandPage) && (
++                <PageLayer visible={commandPage}>
 +                  <CommandText blocks={initial.blocks} large />
-+                </PageLayer>}
-+                {(both || !commandPage) && <PageLayer visible={!commandPage}>
-+                  <OutputText result={result} search={search} large multiline truncated={props.truncated} />
-+                </PageLayer>}
-               </View>
-             </KeyboardAvoidingView>
-           </SafeAreaView>
-         </View>
--      </SafeAreaProvider>
--    </Modal>
--  ) : null;
--
++                </PageLayer>
++              )}
++              {(both || !commandPage) && (
++                <PageLayer visible={!commandPage}>
++                  <OutputText
++                    result={result}
++                    search={search}
++                    large
++                    multiline
++                    truncated={props.truncated}
++                  />
++                </PageLayer>
++              )}
++            </View>
++          </KeyboardAvoidingView>
++        </SafeAreaView>
++      </View>
 +    </Window>
 +  );
 +}
@@ -1012,12 +1092,19 @@
 +    const show = props.row && openViewer ? openViewer : setLocal;
 +    show({ content: props, blocks, page, find });
 +  };
-+  const { find, copyCommand, copyOutput, exit } = useCommandActions(props, () => open("output", true));
++  const { find, copyCommand, copyOutput, exit } = useCommandActions(props, () =>
++    open("output", true),
++  );
 +  const longCommand = !!command && (command.length > 72 || /[\r\n]/.test(command));
 +  const compact = !!(props.repeatsLabel && text && command && !longCommand);
 +  const multiline = text.length > 160 || text.includes("\n");
 +  const spans = useMemo(
-+    () => terminalOutputSpans(text, TERMINAL_PALETTES[props.themeAppearance], 512),
++    () =>
++      terminalOutputSpans(
++        text.replaceAll("\t", "    "),
++        TERMINAL_PALETTES[props.themeAppearance],
++        512,
++      ),
 +    [text, props.themeAppearance],
 +  );
 +  const plain = useMemo(() => findCommandOutput(spans, "", 0), [spans]);
@@ -1030,87 +1117,97 @@
 +      truncated={props.truncated}
 +    />
 +  );
-   return (
-     <View className="gap-1 py-1">
-       {/* Keep the row mounted so opening the modal preserves the feed layout. */}
--      {expanded}
--      {command && !compact && (
++  return (
++    <View className="gap-1 py-1">
++      {/* Keep the row mounted so opening the modal preserves the feed layout. */}
 +      {local && <CommandModal {...props} initial={local} close={() => setLocal(null)} />}
 +      {blocks && !compact && (
-         <View className="flex-row items-center gap-1.5">
-           <Text
-             style={{ alignSelf: longCommand ? "flex-start" : "center" }}
-@@ -462,13 +605,7 @@
-           >
-             $
-           </Text>
--          <ScrollView
--            nestedScrollEnabled
--            directionalLockEnabled
--            className="max-h-48 min-w-0 flex-1"
--          >
--            <CommandCodeText command={command} theme={props.themeAppearance} />
--          </ScrollView>
++        <View className="flex-row items-center gap-1.5">
++          <Text
++            style={{ alignSelf: longCommand ? "flex-start" : "center" }}
++            className={
++              exitCode
++                ? "font-mono text-2xs leading-normal text-danger-foreground"
++                : "font-mono text-2xs leading-normal text-foreground-muted"
++            }
++          >
++            $
++          </Text>
 +          <CommandText blocks={blocks} />
-           {!longCommand && copyCommand}
-         </View>
-       )}
-@@ -478,7 +615,7 @@
-           <IconButton
-             icon="arrow.up.left.and.arrow.down.right"
-             accessibilityLabel={gt`Expand command`}
--            onPress={() => setPage("command")}
++          {!longCommand && copyCommand}
++        </View>
++      )}
++      {longCommand ? (
++        <View className="flex-row items-center justify-end gap-1">
++          <View className="flex-1">{exit}</View>
++          <IconButton
++            icon="arrow.up.left.and.arrow.down.right"
++            accessibilityLabel={gt`Expand command`}
 +            onPress={() => open("command")}
-           />
-           {copyCommand}
-         </View>
-@@ -500,7 +637,7 @@
-               <IconButton
-                 icon="arrow.up.left.and.arrow.down.right"
-                 accessibilityLabel={gt`Expand output`}
--                onPress={() => setPage("output")}
++          />
++          {copyCommand}
++        </View>
+       ) : (
+-        <View className="pt-1.5">{output}</View>
++        exit
+       )}
+-      {data?.savedOutputPath !== undefined ? (
+-        <CommandOutputNotice path={data.savedOutputPath} />
++      {text ? (
++        <View className={multiline ? "gap-0.5" : "flex-row items-center gap-1.5"}>
++          {props.resizeLabel ? (
++            <ResizableOutput label={props.resizeLabel}>{output}</ResizableOutput>
++          ) : (
++            output
++          )}
++          <View
++            className={
++              multiline
++                ? "flex-row flex-wrap items-center justify-end gap-1"
++                : "max-w-[65%] flex-row flex-wrap items-center justify-end gap-1"
++            }
++          >
++            {find}
++            {multiline && (
++              <IconButton
++                icon="arrow.up.left.and.arrow.down.right"
++                accessibilityLabel={gt`Expand output`}
 +                onPress={() => open("output")}
-               />
-             )}
-             {compact && command && (
---- a/apps/mobile/src/features/threads/thread-work-log.tsx
-+++ b/apps/mobile/src/features/threads/thread-work-log.tsx
-@@ -1556,6 +1556,7 @@
-           {command ? (
-             streamsOutput ? (
-               <ThreadCommandOutput
-+                row={row}
-                 command={command.input}
-                 repeatsLabel={sameCommand && fitsLabel && !row.live}
-                 exitCode={command.exitCode}
-@@ -1566,6 +1567,7 @@
-               />
-             ) : (
-               <CommandDetail
-+                row={row}
-                 command={command.input}
-                 repeatsLabel={sameCommand && fitsLabel && !row.live}
-                 exitCode={command.exitCode}
-@@ -1666,6 +1668,7 @@
-           </ScrollView>}
-           {!command && streamsOutput ? (
-             <ThreadCommandOutput
-+              row={row}
-               environmentId={props.environmentId}
-               threadId={row.projectedItem.sourceThreadId}
-               itemId={row.projectedItem.sourceItemId}
++              />
++            )}
++            {compact && command && (
++              <CopyTextButton
++                toolbar
++                accessibilityLabel={gt`Copy command`}
++                text={command}
++                icon="terminal"
++              />
++            )}
++            {copyOutput}
++          </View>
++        </View>
++      ) : props.fallback ? (
++        <Text className="font-mono text-2xs leading-normal text-foreground-muted">
++          {props.fallback}
++        </Text>
+       ) : null}
+-    </>
++    </View>
+   );
+ }
+
 --- a/apps/mobile/src/features/threads/thread-workflow-opening.tsx
 +++ b/apps/mobile/src/features/threads/thread-workflow-opening.tsx
-@@ -21,7 +21,7 @@
+@@ -23,7 +23,7 @@
  import { SubagentRow } from "./SubagentRow";
  import { WorkLogBlock } from "./work-log-layout";
  import { useOpenLinkedThread } from "./useOpenLinkedThread";
 -import { withTokenStarts } from "../../lib/highlights";
 +import { codeRuns } from "../../lib/codeRuns";
- 
+
  const FOLDED_SCRIPT_LINES = 10;
- 
-@@ -170,21 +170,9 @@
+
+@@ -179,21 +179,9 @@
    const lineCount = script.split("\n").length;
    const canFold = lineCount > FOLDED_SCRIPT_LINES;
    const shownLines = canFold && !expanded ? FOLDED_SCRIPT_LINES : lineCount;
@@ -1165,106 +1262,19 @@
 +  }
 +  return runs;
 +}
---- a/apps/mobile/src/lib/threadActivity.test.ts
-+++ b/apps/mobile/src/lib/threadActivity.test.ts
-@@ -29,6 +29,7 @@
- 
- import {
-   buildThreadFeed,
-+  commandPreviewRows,
-   workEntryRowLabel,
-   threadFeedCompactionLabels,
-   createThreadFeedCache,
-@@ -565,7 +566,7 @@
-   });
-   const feed = (items: OrchestrationV2TurnItem[]) =>
-     buildThreadFeed([userMessage(), ...items].map((item, i) => projected(item, i)));
--  const tools = (rows: ThreadFeedEntry[]) =>
-+  const tools = (rows: readonly ThreadFeedEntry[]) =>
-     rows.flatMap((row) => (row.type === "activity-group" ? row.activities : []));
-   const open = new Set([runId]);
-   const filter = failureFilterId(runId);
-@@ -833,6 +834,37 @@
-     expect(settled?.previewRows?.[1]).toMatchObject({ live: false, status: "failure", canExpand: true });
-     expect(settled?.previewRows?.[2]?.branch?.last).toBe(true);
-     expect(settled?.previewRows?.[2]?.preview?.more).toBeUndefined();
-+  });
-+
-+  it("pins only the viewed command above the normal preview without mutating the fold", () => {
-+    const items = [parent("root"), call("one", "root"), call("two", "root"), call("three", "root")];
-+    const source = feed(items);
-+    const selected = tools(source).find((row) => row.workEntry.id === "one")!;
-+    const last = deriveThreadFeedPresentation(source, running, new Set(), new Set(), start).at(-1);
-+    if (last?.type !== "thinking" || !last.activity) throw new Error("Missing preview");
-+    const activity = last.activity;
-+    const original = activity.previewRows!;
-+    const pinned = commandPreviewRows(activity, runId, selected);
-+    expect(pinned.rows.map((row) => row.workEntry.id)).toEqual(["one", "root", "two", "three"]);
-+    expect(pinned.rows[0]?.branch).toBeUndefined();
-+    expect(pinned.rows.at(-1)?.preview?.more).toBeUndefined();
-+    expect(original.at(-1)?.preview?.more?.count).toBe(1);
-+    expect(commandPreviewRows(activity, runId, original[1]!).rows).toBe(original);
-+    expect(commandPreviewRows(activity, runId, null).rows).toBe(original);
-+    expect(commandPreviewRows(activity, RunId.make("next"), selected).rows).toBe(original);
-+    expect(commandPreviewRows({ ...activity, live: false }, runId, selected).rows).toBe(original);
-+  });
-+
-+  it("counts a displaced running root only once", () => {
-+    const source = feed(["one", "two", "three"].map((id) => ({
-+      ...call(id), status: "running" as const, completedAt: null,
-+    })));
-+    const last = deriveThreadFeedPresentation(source, running, new Set(), new Set(), start).at(-1);
-+    if (last?.type !== "thinking" || !last.activity) throw new Error("Missing preview");
-+    const pinned = commandPreviewRows(last.activity, runId, tools(source)[0]!);
-+    expect(pinned.rows.map((row) => row.workEntry.id)).toEqual(["one", "two", "three"]);
-+    expect(pinned.overflow).toBe(0);
-+    expect(last.activity).toMatchObject({ running: 3, overflow: 1 });
-   });
- 
-   it("holds the last tool tree in the gap before the next public summary", () => {
---- a/apps/mobile/src/lib/threadActivity.ts
-+++ b/apps/mobile/src/lib/threadActivity.ts
-@@ -1192,6 +1192,40 @@
-   elapsedSeconds?: number;
-   earlierImages?: number;
-   previewRows?: ThreadFeedActivity[];
-+}
-+
-+/** A pinned preview is presentation only. Never put it into the turn counters or cached folds. */
-+export function commandPreviewRows(
-+  activity: MobileActivity,
-+  runId: RunId | null,
-+  selected: ThreadFeedActivity | null,
-+) {
-+  const rows = activity.previewRows ?? [];
-+  const overflow = activity.overflow ?? 0;
-+  if (!selected || !activity.live || selected.runId !== runId || rows.some((row) =>
-+    row.projectedItem.sourceThreadId === selected.projectedItem.sourceThreadId &&
-+    row.projectedItem.sourceItemId === selected.projectedItem.sourceItemId
-+  )) return { rows, overflow };
-+
-+  const item = selected.projectedItem.item;
-+  const live = selected.lifecycleStatus === "inProgress";
-+  // A child lifted out of a tree no longer owns a connector or a '+more' button.
-+  const { branch: _branch, ...standalone } = selected;
-+  const pinned: ThreadFeedActivity = {
-+    ...standalone,
-+    live,
-+    preview: { label: selected.summary },
-+  };
-+  const parent = item.parentItemId;
-+  const remaining = !parent ? rows : rows.map((row) => {
-+    const more = row.preview?.more;
-+    if (!more || more.expanded || row.branch?.parentId !== parent) return row;
-+    return { ...row, preview: { label: row.preview!.label,
-+      ...(more.count > 1 ? { more: { ...more, count: more.count - 1 } } : {}) },
-+      ...(more.count === 1 ? { branch: { ...row.branch, last: true } } : {}),
-+    };
-+  });
-+  return { rows: [pinned, ...remaining], overflow: live && !parent ? Math.max(0, overflow - 1) : overflow };
- }
- 
- interface ThreadFeedRunFold {
+--- a/apps/mobile/src/lib/filePreview.test.ts
++++ b/apps/mobile/src/lib/filePreview.test.ts
+@@ -354,6 +354,10 @@
+ vi.mock("../features/threads/LinkRequestCard", () => ({ LinkRequestCard: () => null }));
+ vi.mock("../features/threads/worktree-setup-card", () => ({}));
+ vi.mock("../features/threads/CopyTextButton", () => ({ CopyTextButton: () => null }));
++vi.mock("../features/threads/thread-command-output", async () => ({
++  ViewedCommandContext: (await import("react")).createContext(null),
++  CommandViewerProvider: ({ children }: { children: ReactNode }) => children,
++}));
+ vi.mock("../features/threads/thread-work-log", () => ({ THREAD_DISCLOSURE_TRANSITION_MS: 100 }));
+ vi.mock("../features/threads/thread-subagent-group", () => ({ ThreadSubagentGroup: () => null }));
+ vi.mock("../features/threads/CollapsibleUserMessageBody", () => ({
 --- a/apps/mobile/src/native/HighlightedCodeBlock.tsx
 +++ b/apps/mobile/src/native/HighlightedCodeBlock.tsx
 @@ -7,7 +7,8 @@
@@ -1300,16 +1310,3 @@
      </Text>
    );
    // Inside the scroller: on iOS an ancestor JS responder disables a ScrollView's panning.
---- a/apps/mobile/src/lib/filePreview.test.ts
-+++ b/apps/mobile/src/lib/filePreview.test.ts
-@@ -325,6 +325,10 @@
- vi.mock("../features/threads/LinkRequestCard", () => ({ LinkRequestCard: () => null }));
- vi.mock("../features/threads/worktree-setup-card", () => ({}));
- vi.mock("../features/threads/CopyTextButton", () => ({ CopyTextButton: () => null }));
-+vi.mock("../features/threads/thread-command-output", async () => ({
-+  ViewedCommandContext: (await import("react")).createContext(null),
-+  CommandViewerProvider: ({ children }: { children: ReactNode }) => children,
-+}));
- vi.mock("../features/threads/thread-work-log", () => ({ THREAD_DISCLOSURE_TRANSITION_MS: 100 }));
- vi.mock("../features/threads/CollapsibleUserMessageBody", () => ({
-   CollapsibleUserMessageBody: (props: { children: ReactNode }) => props.children,

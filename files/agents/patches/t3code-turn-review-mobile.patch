@@ -1,9 +1,106 @@
+--- a/apps/mobile/src/features/review/ReviewSheet.tsx
++++ b/apps/mobile/src/features/review/ReviewSheet.tsx
+@@ -20,6 +20,7 @@
+ import { NativeScrollView } from "../../native/NativeScrollViewMarker";
+
+ import { AppText as Text } from "../../components/ui/AppText";
++import { IconButton } from "../../components/ui/IconButton";
+ import { Button } from "../../components/ui/Button";
+ import { EmptyState } from "../../components/ui/EmptyState";
+ import { SymbolView } from "../../components/ui/AppSymbol";
+@@ -506,6 +507,9 @@
+ type ReviewSheetProps = StaticScreenProps<{
+   readonly environmentId: EnvironmentId;
+   readonly threadId: ThreadId;
++  readonly turn?: number;
++  readonly editRunId?: RunId;
++  readonly editItem?: { id: TurnItemId; revision: string };
+   readonly repositoryPath?: string;
+   /** A turn's changed file to open at, from a chat file link's Open diff. */
+   readonly turnCount?: number;
+@@ -544,18 +548,19 @@
+
+   const {
+     error,
++    editHistory,
+     reviewSections,
+     gitChoices,
+     gitRepository,
+     gitCwd,
+     selectedSection: activeSection,
+     refreshSelectedSection,
++    selectedCheckpoint,
+     selectSection,
+     isSelectedSectionPending,
+   } = useReviewSections({
++    ...props.route.params,
+     enabled: isEnvironmentReady,
+-    environmentId,
+-    threadId,
+     reviewCache,
+     repositoryPath: gitRepositoryPath,
+   });
+@@ -817,6 +822,18 @@
+   const allFilesHidden = reviewFiles.length === 0 && fileFilter.hiddenCount > 0;
+   const listHeader = (() => {
+     const children: ReactElement[] = [];
++    if (editHistory) {
++      const { index, count, select } = editHistory;
++      children.push(
++        <View key="edit-navigation" className="flex-row items-center justify-center gap-2 bg-sheet">
++          <IconButton accessibilityLabel={gt`Previous edit`} icon="chevron.left" disabled={index === 0}
++            onPress={() => { commentSelection.clearSelection(); select(index - 1); }} />
++          <Text className="text-sm tabular-nums text-foreground">{index + 1} / {count}</Text>
++          <IconButton accessibilityLabel={gt`Next edit`} icon="chevron.right" disabled={index === count - 1}
++            onPress={() => { commentSelection.clearSelection(); select(index + 1); }} />
++        </View>,
++      );
++    }
+
+     if (error) {
+       children.push(
+--- /dev/null
++++ b/apps/mobile/src/features/review/turnEdits.test.ts
+@@ -0,0 +1,33 @@
++import type { ThreadStructureTurnItem } from "@t3tools/client-runtime/state/models";
++import type { RunId } from "@t3tools/contracts/baseSchemas";
++import { expect, it } from "vite-plus/test";
++import { buildReviewParsedDiff } from "./reviewModel";
++import { editPatch, turnEdits } from "./turnEdits";
++
++const edit = { fileName: "src/my file.ts", status: "completed" } as const;
++
++it.each([
++  { oldStr: "old", newStr: "new" },
++  { diffStr: "-old\n+new\n" },
++  { diffStr: "@@ -12 +12 @@\n-old\n+new\n" },
++  { diffStr: "--- old\n+++ new\n@@ -1 +1 @@\n-old\n+new\n" },
++])("opens a provider edit in the native Review parser %j", (body) => {
++  const parsed = buildReviewParsedDiff(editPatch({ ...edit, ...body }), "fixture");
++  expect(parsed).toMatchObject({ kind: "files", additions: 1, deletions: 1, files: [{path: edit.fileName}] });
++});
++
++it("preserves full patches and avoids showing failures or clipped inputs as changes", () => {
++  const diffStr = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -0,0 +1 @@\n+one\n";
++  expect(editPatch({ ...edit, diffStr })).toBe(diffStr);
++  expect(editPatch({ ...edit, diffStr, status: "failed" })).toBeNull();
++  expect(editPatch({ ...edit, newStr: "excerpt\n… output truncated for transport" })).toBeNull();
++  expect(editPatch(edit)).toBeNull();
++});
++
++it("retains repeated edits in order within the requested run and file", () => {
++  const change = { ...edit, type: "file_change", runId: "r", ordinal: 2 };
++  const items = [change, { ...change, ordinal: 1 }, { ...change, fileName: "lib" },
++    { ...change, runId: "other" }, { ...change, toolNonExecutionKind: "denied" }] as unknown as ThreadStructureTurnItem[];
++  expect(turnEdits(items, "r" as RunId, edit.fileName).map(item => item.ordinal)).toEqual([1, 2]);
++  expect(turnEdits(items, "r" as RunId)).toHaveLength(3);
++});
 --- /dev/null
 +++ b/apps/mobile/src/features/review/turnEdits.ts
 @@ -0,0 +1,44 @@
 +import { createTwoFilesPatch } from "diff";
 +import type { ThreadStructureTurnItem } from "@t3tools/client-runtime/state/models";
-+import type { RunId } from "@t3tools/contracts";
++import type { RunId } from "@t3tools/contracts/baseSchemas";
 +import { quoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
 +
 +type Edit = Extract<ThreadStructureTurnItem, { type: "file_change" }>;
@@ -45,64 +142,28 @@
 +  }
 +  return "diff --git " + left + " " + right + "\n--- " + left + "\n+++ " + right + "\n" + patch + suffix;
 +}
---- /dev/null
-+++ b/apps/mobile/src/features/review/turnEdits.test.ts
-@@ -0,0 +1,33 @@
-+import type { ThreadStructureTurnItem } from "@t3tools/client-runtime/state/models";
-+import type { RunId } from "@t3tools/contracts";
-+import { expect, it } from "vite-plus/test";
-+import { buildReviewParsedDiff } from "./reviewModel";
-+import { editPatch, turnEdits } from "./turnEdits";
-+
-+const edit = { fileName: "src/my file.ts", status: "completed" } as const;
-+
-+it.each([
-+  { oldStr: "old", newStr: "new" },
-+  { diffStr: "-old\n+new\n" },
-+  { diffStr: "@@ -12 +12 @@\n-old\n+new\n" },
-+  { diffStr: "--- old\n+++ new\n@@ -1 +1 @@\n-old\n+new\n" },
-+])("opens a provider edit in the native Review parser %j", (body) => {
-+  const parsed = buildReviewParsedDiff(editPatch({ ...edit, ...body }), "fixture");
-+  expect(parsed).toMatchObject({ kind: "files", additions: 1, deletions: 1, files: [{path: edit.fileName}] });
-+});
-+
-+it("preserves full patches and avoids showing failures or clipped inputs as changes", () => {
-+  const diffStr = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -0,0 +1 @@\n+one\n";
-+  expect(editPatch({ ...edit, diffStr })).toBe(diffStr);
-+  expect(editPatch({ ...edit, diffStr, status: "failed" })).toBeNull();
-+  expect(editPatch({ ...edit, newStr: "excerpt\n… output truncated for transport" })).toBeNull();
-+  expect(editPatch(edit)).toBeNull();
-+});
-+
-+it("retains repeated edits in order within the requested run and file", () => {
-+  const change = { ...edit, type: "file_change", runId: "r", ordinal: 2 };
-+  const items = [change, { ...change, ordinal: 1 }, { ...change, fileName: "lib" },
-+    { ...change, runId: "other" }, { ...change, toolNonExecutionKind: "denied" }] as unknown as ThreadStructureTurnItem[];
-+  expect(turnEdits(items, "r" as RunId, edit.fileName).map(item => item.ordinal)).toEqual([1, 2]);
-+  expect(turnEdits(items, "r" as RunId)).toHaveLength(3);
-+});
 --- a/apps/mobile/src/features/review/useReviewSections.ts
 +++ b/apps/mobile/src/features/review/useReviewSections.ts
-@@ -5,11 +5,14 @@
-   workingTreeStatusRevision,
+@@ -7,11 +7,14 @@
  } from "@t3tools/client-runtime/state/revisionedQuery";
- import { Atom } from "effect/reactivity";
--import { useMemo } from "react";
+ import * as AsyncResult from "effect/reactivity/AsyncResult";
+ import * as Atom from "effect/reactivity/Atom";
+-import { useContext, useMemo } from "react";
++import { useContext, useMemo, useState } from "react";
 +import { turnItemDetailRevision } from "@t3tools/client-runtime/work-log/item-detail";
 +import { orchestrationEnvironment } from "../../state/orchestration";
 +import { editPatch, turnEdits } from "./turnEdits";
-+import { useMemo, useState } from "react";
  import { msg, useMessages } from "gt-react-native";
- 
- import { deriveThreadCheckpointSummaries } from "@t3tools/client-runtime/state/thread-checkpoints";
--import type { EnvironmentId, ReviewDiffPreviewSource, ThreadId } from "@t3tools/contracts";
-+import type { EnvironmentId, ReviewDiffPreviewSource, ThreadId, RunId, TurnItemId } from "@t3tools/contracts";
- 
- import { useCheckpointDiff } from "../../state/queries";
- import { useEnvironmentQuery } from "../../state/query";
-@@ -42,6 +45,9 @@
+
+ import type { ThreadCheckpointSummary } from "@t3tools/client-runtime/state/thread-checkpoints";
+-import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
++import type { EnvironmentId, ThreadId, RunId, TurnItemId } from "@t3tools/contracts/baseSchemas";
+ import type { ReviewDiffPreviewSource } from "@t3tools/contracts/review";
+
+ import { mobilePreferencesAtom, saveMobilePreferences } from "../../state/preferences";
+@@ -60,6 +63,9 @@
  );
- 
+
  export function useReviewSections(input: {
 +  readonly editRunId?: RunId;
 +  readonly editItem?: { id: TurnItemId; revision: string };
@@ -110,20 +171,21 @@
    readonly enabled?: boolean;
    readonly environmentId?: EnvironmentId;
    readonly threadId?: ThreadId;
-@@ -49,7 +55,8 @@
+@@ -68,7 +74,8 @@
  }) {
    const { environmentId, reviewCache, threadId } = input;
    const messages = useMessages();
 -  const enabled = input.enabled ?? true;
 +  const history = input.editRunId !== undefined || input.editItem !== undefined;
 +  const enabled = !history && (input.enabled ?? true);
-   const fileAccessSession = useEnvironmentQuery(
-     environmentId === undefined ? null : environmentSession.sessionStateAtom(environmentId),
+   const preferences = useAtomValue(mobilePreferencesAtom);
+   const savePreferences = useAtomCommand(saveMobilePreferences);
+   const defaultSection = AsyncResult.isSuccess(preferences)
+@@ -136,6 +143,26 @@
+       : environmentThreadDetails.checkpointSummariesAtom(selectedThreadDetailRef),
    );
-@@ -65,6 +72,25 @@
-   );
-   const { canReadFiles } = fileAccess;
-   const selectedThread = useSelectedThreadProjection();
+   const atomRegistry = useContext(RegistryContext);
++  const selectedThread = useQuietThreadStructure(history ? selectedThreadDetailRef : null);
 +  const projection = selectedThread?.environmentId === environmentId &&
 +    selectedThread?.projection.thread.id === threadId ? selectedThread?.projection : undefined;
 +  const edits = useMemo(() => input.editRunId && projection
@@ -143,13 +205,13 @@
 +  const item = record?.type === "file_change" && record.id === target?.id && record.threadId === threadId
 +    ? record : undefined;
 +  const patch = useMemo(() => item ? editPatch(item) : null, [item]);
-   const { selectedThreadCwd } = useSelectedThreadWorktree();
-   const { selectedThreadProject } = useThreadSelection();
    const diffPreviewQuery = (sourceKind: ReviewGitSectionKind) =>
-@@ -203,7 +229,30 @@
+     canReadFiles && enabled && environmentId !== undefined && gitCwd !== null
+       ? reviewEnvironment.diffPreview({
+@@ -297,7 +324,31 @@
      }
    };
- 
+
 +  if (history) {
 +    const pending = detail.isPending || (!projection && !input.editItem);
 +    const section: ReviewSectionItem = {
@@ -160,6 +222,7 @@
 +    };
 +    return {
 +      error: detail.error ? messages(msg("Could not load diff")) : null,
++      gitCwd, gitRepository, gitChoices: [],
 +      isSelectedSectionPending: pending, reviewSections: [section], selectedSection: section,
 +      refreshSelectedSection: async () => { if (!hasBody) detail.refresh(); },
 +      selectedCheckpoint: undefined, selectSection: (_id: string) => {},
@@ -177,139 +240,111 @@
      error:
        (selectedSection?.kind === "turn"
          ? activeTurnDiff.error
---- a/apps/mobile/src/features/review/ReviewSheet.tsx
-+++ b/apps/mobile/src/features/review/ReviewSheet.tsx
-@@ -1,6 +1,6 @@
- import { settlePromise, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
- import { AsyncResult } from "effect/reactivity";
--import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
-+import type { EnvironmentId, RunId, ThreadId, TurnItemId } from "@t3tools/contracts";
- import { formatDiffCount } from "@t3tools/client-runtime/diff-count";
- import { LegendList } from "@legendapp/list/react-native";
- import { useNavigation, type StaticScreenProps } from "@react-navigation/native";
-@@ -19,6 +19,7 @@
- import { NativeScrollView } from "../../native/NativeScrollViewMarker";
- 
- import { AppText as Text } from "../../components/ui/AppText";
-+import { IconButton } from "../../components/ui/IconButton";
- import { Button } from "../../components/ui/Button";
- import { EmptyState } from "../../components/ui/EmptyState";
- import { SymbolView } from "../../components/ui/AppSymbol";
-@@ -407,6 +408,8 @@
-   readonly environmentId: EnvironmentId;
-   readonly threadId: ThreadId;
-   readonly turn?: number;
-+  readonly editRunId?: RunId;
-+  readonly editItem?: { id: TurnItemId; revision: string };
-   readonly path?: string;
- }>;
- 
-@@ -433,6 +436,7 @@
- 
-   const {
-     error,
-+    editHistory,
-     reviewSections,
-     selectedSection,
-     refreshSelectedSection,
-@@ -440,9 +444,8 @@
-     selectSection,
-     isSelectedSectionPending,
-   } = useReviewSections({
-+    ...props.route.params,
-     enabled: isEnvironmentReady,
--    environmentId,
--    threadId,
-     reviewCache,
-   });
-   useReviewDiffPrewarming({
-@@ -671,6 +674,18 @@
-   const allFilesHidden = reviewFiles.length === 0 && fileFilter.hiddenCount > 0;
-   const listHeader = (() => {
-     const children: ReactElement[] = [];
-+    if (editHistory) {
-+      const { index, count, select } = editHistory;
-+      children.push(
-+        <View key="edit-navigation" className="flex-row items-center justify-center gap-2 bg-sheet">
-+          <IconButton accessibilityLabel={gt`Previous edit`} icon="chevron.left" disabled={index === 0}
-+            onPress={() => { commentSelection.clearSelection(); select(index - 1); }} />
-+          <Text className="text-sm tabular-nums text-foreground">{index + 1} / {count}</Text>
-+          <IconButton accessibilityLabel={gt`Next edit`} icon="chevron.right" disabled={index === count - 1}
-+            onPress={() => { commentSelection.clearSelection(); select(index + 1); }} />
-+        </View>,
-+      );
-+    }
- 
-     if (error) {
-       children.push(
-@@ -759,7 +774,7 @@
-         } : null}
-         sectionMenu={sectionMenu}
-         selectedSection={selectedSection}
--        showSectionToolbar={showSectionToolbar}
-+        showSectionToolbar={showSectionToolbar && !props.route.params.editRunId && !props.route.params.editItem}
-         showChangedFilesToggle={showChangedFilesToggle}
-         selectedRepositoryKey={selectedRepository?.key ?? null}
-         onSelectRepository={handleSelectRepository}
-@@ -809,6 +824,7 @@
-                   <NativeReviewDiffView
-                     collapsable={false}
-                     testID="review-native-diff-view"
-+                    initialFileId={targetFile ?? ""}
-                     loadingFallback={
-                       <View style={contentStatusContainerStyle}>
-                         <ContentStatus loading detail={gt`Loading diff…`} />
 --- a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
 +++ b/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
-@@ -1731,7 +1731,12 @@
-                       getDraft={() => !canCiteAssistantText || props.queuedRunEdit || props.activePendingUserInput || props.activePendingApproval || !props.composerDraftKey ? null : getComposerDraftSnapshot(props.composerDraftKey).text}
-                       setDraft={props.onChangeDraftMessage}
-                       openFile={loc => navigation.navigate("ThreadFile", { environmentId: props.environmentId, threadId: props.selectedThread.id, path: loc.path.split("/"), ...(loc.line ? { line: String(loc.line) } : {}) })}
--                      openDiff={(_runId, turn, path) => navigation.navigate("ThreadReview", { environmentId: props.environmentId, threadId: props.selectedThread.id, turn, ...(path ? { path } : {}) })}
-+                      openDiff={(runId, turn, path) => navigation.navigate("ThreadReview", {
-+                        environmentId: props.environmentId,
-+                        threadId: props.selectedThread.id,
-+                        ...(turn === null ? { editRunId: runId } : { turn }),
-+                        ...(path ? { path } : {}),
-+                      })}
-                     />}
-                     {props.missingWorkspace ? (
-                       <MissingWorkspaceCard
+@@ -2031,9 +2031,50 @@
+         }
+       : undefined,
+     statusLines,
+-    footer: props.missingWorkspace ? (
+-      <MissingWorkspaceCard thread={props.selectedThread} workspace={props.missingWorkspace} />
+-    ) : null,
++    detailLive,
++    footer: (
++      <>
++        {progressProjection && !props.draftMode && showContent && (
++          <ProgressPanel
++            key={selectedThreadKey}
++            thread={props.selectedThread}
++            projection={progressProjection}
++            history={props.historyControls}
++            connected={detailLive}
++            position={() => readingPosition(listRef.current?.getState())}
++            getDraft={() =>
++              !canCiteAssistantText ||
++              props.queuedRunEdit ||
++              props.activePendingUserInput ||
++              props.activePendingApproval ||
++              !props.composerDraftKey
++                ? null
++                : getComposerDraftSnapshot(props.composerDraftKey).text
++            }
++            setDraft={props.onChangeDraftMessage}
++            openFile={(loc) =>
++              navigation.navigate("ThreadFile", {
++                environmentId: props.environmentId,
++                threadId: props.selectedThread.id,
++                path: loc.path.split("/"),
++                ...(loc.line ? { line: String(loc.line) } : {}),
++              })
++            }
++            openDiff={(runId, turn, path) =>
++              navigation.navigate("ThreadReview", {
++                environmentId: props.environmentId,
++                threadId: props.selectedThread.id,
++                ...(turn === null ? { editRunId: runId } : { turn }),
++                ...(path ? { path } : {}),
++              })
++            }
++          />
++        )}
++        {props.missingWorkspace ? (
++          <MissingWorkspaceCard thread={props.selectedThread} workspace={props.missingWorkspace} />
++        ) : null}
++      </>
++    ),
+     worktreeSetup: props.worktreeSetup,
+     preparingWorktree:
+       props.creationState?.kind === "preparing" &&
 --- a/apps/mobile/src/features/threads/thread-work-log.tsx
 +++ b/apps/mobile/src/features/threads/thread-work-log.tsx
-@@ -38,7 +38,8 @@
+@@ -41,24 +41,26 @@
  import { MaskedView } from "@expo/ui/community/masked-view";
  import type { LegendListRef } from "@legendapp/list/react-native";
  import { AnimatedLegendList } from "@legendapp/list/reanimated";
 -import { useIsFocused } from "@react-navigation/native";
-+import { turnItemDetailRevision } from "@t3tools/client-runtime/work-log/item-detail";
 +import { useIsFocused, useNavigation } from "@react-navigation/native";
  import {
++  useContext,
++  useMemo,
    useEffect,
    useId,
-@@ -1019,7 +1020,11 @@
-     readonly expanded: boolean;
+   useLayoutEffect,
+-  useMemo,
+   useRef,
+   useState,
++  useSyncExternalStore,
+   type ComponentProps,
+   type ReactNode,
+ } from "react";
+ import {
+   Animated as NativeAnimated,
+   type ColorValue,
++  Easing,
+   Pressable,
+   ScrollView,
+   StyleSheet,
+-  Text as RNText,
+   useAnimatedValue,
+   View,
+ } from "react-native";
+@@ -1307,7 +1309,14 @@
+     readonly onCopyRow: (request: Omit<WorkRowCopyRequest, "fetchTurnItem">) => void;
    },
  ) {
 -  const { row, expanded } = props;
 +  const { row } = props;
 +  const navigation = useNavigation();
-+  const change = row.projectedItem.item.type === "file_change" && !row.projectedItem.item.toolNonExecutionKind
-+    ? row.projectedItem.item : null;
++  const change =
++    row.projectedItem.item.type === "file_change" && !row.projectedItem.item.toolNonExecutionKind
++      ? row.projectedItem.item
++      : null;
 +  const expanded = !change && props.expanded;
-   const { branch } = row;
++  const { branch } = row;
    const gt = useGT();
    const messages = useMessages();
-@@ -1190,7 +1195,7 @@
-   // Signed in, the notice is an ordinary row again.
-   const opensMcpSignIn = mcpSignInTarget !== null && !mcpSignedIn;
-   // A sign-in notice opens its sheet instead; a nested button would be out of VoiceOver's reach.
--  const canExpand = row.canExpand && notifiedSubagentThreadId === undefined && !opensMcpSignIn;
-+  const canExpand = !change && row.canExpand && notifiedSubagentThreadId === undefined && !opensMcpSignIn;
-   const reasoning = row.projectedItem.item.type === "reasoning" ? row.projectedItem.item : null;
-   const fetchedItem = fetchedDetail.data?.item ?? null;
-   const isRead = toolGroupAction(row.workEntry) === "read";
-@@ -1327,7 +1332,7 @@
+   const serverIcon = useMcpServerIcon(row.workEntry.toolSource?.key);
+@@ -1686,7 +1695,7 @@
            ) : null
          }
          accessibilityRole={
@@ -318,16 +353,30 @@
              ? "link"
              : canExpand || opensMcpSignIn
                ? "button"
-@@ -1341,7 +1346,7 @@
-               : accessiblePreview
+@@ -1702,18 +1711,32 @@
+                 : accessiblePreview
          }
          accessibilityHint={
 -          notifiedSubagentThreadId !== undefined
-+          change ? gt`Opens the file change in Review.` : notifiedSubagentThreadId !== undefined
-             ? gt`Opens this agent's thread. Long press to copy.`
-             : opensMcpSignIn
-               ? gt`Opens the sign-in. Long press to copy.`
-@@ -1353,6 +1358,15 @@
+-            ? gt`Opens this agent's thread. Long press to copy.`
+-            : opensMcpSignIn
+-              ? gt`Opens the sign-in. Long press to copy.`
+-              : canExpand
+-                ? expanded
+-                  ? gt`Double tap to hide full details. Long press to copy.`
+-                  : gt`Double tap to show full details. Long press to copy.`
+-                : gt`Long press to copy.`
++          change
++            ? gt`Opens the file change in Review.`
++            : notifiedSubagentThreadId !== undefined
++              ? gt`Opens this agent's thread. Long press to copy.`
++              : opensMcpSignIn
++                ? gt`Opens the sign-in. Long press to copy.`
++                : canExpand
++                  ? expanded
++                    ? gt`Double tap to hide full details. Long press to copy.`
++                    : gt`Double tap to show full details. Long press to copy.`
++                  : gt`Long press to copy.`
          }
          accessibilityState={canExpand ? { expanded } : undefined}
          onPress={() => {
@@ -336,92 +385,13 @@
 +              environmentId: props.environmentId,
 +              threadId: row.projectedItem.sourceThreadId,
 +              path: change.fileName,
-+              editItem: { id: row.projectedItem.sourceItemId, revision: turnItemDetailRevision(change) },
++              editItem: {
++                id: row.projectedItem.sourceItemId,
++                revision: turnItemDetailRevision(change),
++              },
 +            });
 +            return;
 +          }
            if (notifiedSubagentThreadId !== undefined) {
              openLinkedThread({
                environmentId: String(props.environmentId),
---- a/apps/mobile/src/TurnChanges.test.tsx
-+++ b/apps/mobile/src/TurnChanges.test.tsx
-@@ -308,73 +308,11 @@
-   expect(openDiff).toHaveBeenCalledWith("run", 8, "pkg/main.ts");
- });
- 
--it("opens only this turn's edits in order and loads one detail at a time", async () => {
--  client.query.mockImplementation((id) => ({
--    data: { item: { ...edit, id, diffStr: "+patch-" + id } },
--  }));
--  await show(
--    {
--      turnItems: [
--        { ...edit, id: "b", ordinal: 2 },
--        { ...edit, id: "other", runId: "old" },
--        edit,
--        { ...edit, id: "hidden", toolNonExecutionKind: "denied" },
--      ],
--    },
--    true,
--  );
-+it.each(["Changes", "main.ts"])("opens %s in Review without inventing a checkpoint", async (label) => {
-+  await show({ turnItems: [edit, { ...edit, id: "b", ordinal: 2, diffStr: "+private" }] }, true);
-+  await press(label);
-+  expect(openDiff).toHaveBeenCalledWith("run", null, label === "Changes" ? undefined : label);
-   expect(client.turnItem).not.toHaveBeenCalled();
--  await press("Changes");
--  expect(container.textContent).toContain("+patch-a");
--  expect(client.turnItem).toHaveBeenCalledWith({
--    environmentId: "env",
--    input: { threadId: "thread", itemId: "a", revision: DateTime.formatIso(time) },
--  });
--  await press("Next edit");
--  expect(container.textContent).toContain("+patch-b");
--  expect(container.textContent).not.toContain("+patch-a");
--  await press("Changes");
--  expect(container.textContent).not.toContain("+patch-b");
--  expect(openDiff).not.toHaveBeenCalled();
--});
--
--it.each([
--  [{ isPending: true }, "Loading diff"],
--  [{ error: "offline" }, "Could not load diff"],
--  [{ data: { item: null } }, "No diff available"],
--])("reports the result of a detail query %j", async (query, label) => {
--  client.query.mockReturnValue(query);
--  await show({ turnItems: [edit] });
--  await press("main.ts");
--  expect(container.textContent).toContain(label);
--});
--
--it("filters by file, shows before/after, and distinguishes missing and failed edits", async () => {
--  client.query.mockReturnValue({ data: { item: edit } });
--  await show({
--    checkpoints: [{ ...checkpoint, status: "missing", files: [] }],
--    turnItems: [
--      edit,
--      { ...edit, id: "b", ordinal: 2, fileName: "lib.ts", oldStr: "before()", newStr: "after()" },
--      {
--        ...edit,
--        id: "c",
--        ordinal: 3,
--        fileName: "bad.ts",
--        status: "failed",
--        diffStr: "provider failure",
--      },
--    ],
--  });
--  await press("lib.ts");
--  expect(container.textContent).toContain("before()");
--  expect(container.textContent).toContain("after()");
--  expect(container.textContent).not.toContain("Next edit");
--  await press("main.ts");
--  expect(container.textContent).toContain("No diff available");
--  await press("bad.ts");
--  expect(container.textContent).toContain("Edit failed");
--  expect(container.textContent).not.toContain("provider failure");
--  expect(client.turnItem.mock.calls.every(([target]) => target.input.itemId === "a")).toBe(true);
--  expect(openDiff).not.toHaveBeenCalled();
-+  expect(container.textContent).not.toContain("+private");
-+  expect(container.textContent).not.toContain("Changes");
- });

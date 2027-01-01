@@ -1,81 +1,8 @@
-diff --git a/apps/mobile/src/features/threads/PiSheet.tsx b/apps/mobile/src/features/threads/PiSheet.tsx
-new file mode 100644
---- /dev/null
-+++ b/apps/mobile/src/features/threads/PiSheet.tsx
-@@ -0,0 +1,66 @@
-+import { useState, type ReactNode } from "react";
-+import { FormSheet } from "react-native-screens";
-+import { Platform, ScrollView, useWindowDimensions, View } from "react-native";
-+import { useSafeAreaInsets } from "react-native-safe-area-context";
-+import { useResolveClassNames } from "uniwind";
-+import { AppBar } from "../../components/ui/AppBar";
-+import { BottomSheetContext } from "../../components/ui/BottomSheetContext";
-+import { RoutedFormSheetContext } from "../../components/ui/RoutedFormSheetContext";
-+import { ScreenContent } from "../../components/ui/ScreenContent";
-+
-+export function PiSheet(props: {
-+  readonly children: ReactNode;
-+  readonly onClose: () => void;
-+  readonly dismissDisabled?: boolean;
-+}) {
-+  const containerStyle = useResolveClassNames("bg-header");
-+  const [isOpen, setIsOpen] = useState(true);
-+  const isAndroid = Platform.OS === "android";
-+  const { height: windowHeight } = useWindowDimensions();
-+  const { bottom: bottomInset } = useSafeAreaInsets();
-+  return (
-+    <FormSheet
-+      isOpen={isOpen}
-+      detents={isAndroid ? "fitToContents" : [0.5, 0.9]}
-+      prefersGrabberVisible={false}
-+      preventNativeDismiss={props.dismissDisabled}
-+      nativeContainerStyle={containerStyle}
-+      onDismiss={props.onClose}
-+      onNativeDismiss={props.onClose}
-+    >
-+      <BottomSheetContext value>
-+        <RoutedFormSheetContext value={false}>
-+          <View
-+            collapsable={false}
-+            className={isAndroid ? "flex-col-reverse bg-header" : "absolute inset-0 bg-header"}
-+            style={isAndroid ? { maxHeight: windowHeight * 0.92 } : undefined}
-+          >
-+            <ScreenContent fitToContents={isAndroid}>
-+              <ScrollView
-+                nestedScrollEnabled={isAndroid}
-+                contentInsetAdjustmentBehavior="automatic"
-+                keyboardShouldPersistTaps="handled"
-+                className={isAndroid ? "shrink grow-0" : "flex-1"}
-+                contentContainerStyle={
-+                  isAndroid ? { paddingBottom: Math.max(bottomInset, 18) + 18 } : undefined
-+                }
-+              >
-+                <View className="px-5 py-2">{props.children}</View>
-+              </ScrollView>
-+            </ScreenContent>
-+            <AppBar
-+              sheet
-+              title="Pi"
-+              onBack={props.dismissDisabled ? undefined : () => setIsOpen(false)}
-+              hideBottomBorder
-+            />
-+            <View
-+              pointerEvents="none"
-+              className="absolute top-1 h-1 w-8 self-center rounded-full bg-header-foreground/40"
-+            />
-+          </View>
-+        </RoutedFormSheetContext>
-+      </BottomSheetContext>
-+    </FormSheet>
-+  );
-+}
-diff --git a/apps/mobile/src/features/threads/PiQueue.tsx b/apps/mobile/src/features/threads/PiQueue.tsx
-new file mode 100644
 --- /dev/null
 +++ b/apps/mobile/src/features/threads/PiQueue.tsx
-@@ -0,0 +1,529 @@
+@@ -0,0 +1,667 @@
 +import { MenuView } from "@react-native-menu/menu";
-+import type { OrchestrationV2QueueMessages, ProviderQueueControl } from "@t3tools/contracts";
++import type { OrchestrationV2QueueMessages, ProviderQueueControl } from "@t3tools/contracts/orchestrationV2";
 +import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 +import {
 +  isAtomCommandInterrupted,
@@ -92,37 +19,39 @@ new file mode 100644
 +import { uuidv4 } from "../../lib/uuid";
 +import { threadEnvironment } from "../../state/threads";
 +import { useAtomCommand } from "../../state/use-atom-command";
++import { SettingsDragHandle } from "../settings/components/SettingsDragHandle";
++import { CopyTextButton } from "./CopyTextButton";
++import { usePiFocus } from "./usePiFocus";
 +import { parsePiQueueComposerCommand } from "./piQueueCommands";
 +
 +type Queue = OrchestrationV2QueueMessages;
 +type Action = Omit<ProviderQueueControl, "revision">;
++type EditDraft = { id: string; text: string; original: string; owner: string };
++// ThreadDetailBody remounts on chat switches. Keep pending edits in memory only.
++const unsaved = new Map<string, EditDraft>();
 +type QueueStatus = "next" | "held" | "pending" | "running" | "failed";
 +
 +const QUEUE_STATUS_META = {
-+  next: { label: "Next", icon: "play", tint: "accent-primary-text", text: "text-primary-text" },
++  next: { label: "Next", icon: "play", tint: "accent-primary-text" },
 +  held: {
 +    label: "Held",
 +    icon: "pause",
 +    tint: "accent-warning-foreground",
-+    text: "text-warning-foreground",
 +  },
 +  pending: {
 +    label: "Pending",
 +    icon: "circle.dashed",
 +    tint: "accent-icon-muted",
-+    text: "text-foreground-secondary",
 +  },
 +  running: {
 +    label: "Running",
 +    icon: "terminal",
 +    tint: "accent-adaptive-sky-600-400",
-+    text: "text-adaptive-sky-700-300",
 +  },
 +  failed: {
 +    label: "Failed",
 +    icon: "exclamationmark.circle",
 +    tint: "accent-danger-foreground",
-+    text: "text-danger-foreground",
 +  },
 +} as const;
 +
@@ -140,16 +69,26 @@ new file mode 100644
 +  enabled: boolean,
 +) {
 +  const [open, setOpen] = useState(false);
-+  const [owner, setOwner] = useState<string | null>(null);
++  const threadKey = JSON.stringify([thread.environmentId, thread.id]);
++  const [owner, setOwner] = useState<string | null>(() => unsaved.get(threadKey)?.owner ?? null);
 +  const [busy, setBusy] = useState(false);
 +  const pending = useRef(false);
++  const [draft, updateDraft] = useState<EditDraft | null>(() => unsaved.get(threadKey) ?? null);
++  const setDraft = (next: EditDraft | null) => {
++    if (next) unsaved.set(threadKey, next);
++    else unsaved.delete(threadKey);
++    updateDraft(next);
++  };
++  const [move, setMove] = useState<{ id: string; target: number; revision: string; expected: string[] } | null>(null);
 +  const command = useAtomCommand(threadEnvironment.controlProviderQueue, { reportFailure: false });
 +  const providerThreadId = thread.activeProviderThreadId;
 +  const plan = queue?.plan;
 +  const editor = plan?.editor;
-+  const mine = editor && editor.owner === owner ? editor : null;
++  const mine = editor && editor.owner === owner && (!draft || draft.id === editor.id) &&
++    queue?.items.some((row) => row.id === editor.id) ? editor : null;
 +  const readOnly = !enabled || !providerThreadId || !plan;
-+  const locked = readOnly || busy || !!editor;
++  const locked = readOnly || busy || !!editor || !!draft || !!move;
++  const recovering = !!draft && !mine;
 +  function show() {
 +    Keyboard.dismiss();
 +    setOpen(true);
@@ -177,7 +116,12 @@ new file mode 100644
 +    }
 +  }
 +  async function perform(action: Action) {
-+    if (pending.current) return false;
++    if (pending.current || (move && action.action !== "move")) return false;
++    if (draft && action.action !== "save-edit" && action.action !== "cancel-edit" &&
++        !(action.action === "begin-edit" && action.id === draft.id)) {
++      show();
++      return false;
++    }
 +    if (editor && action.action !== "save-edit" && action.action !== "cancel-edit") {
 +      Dialog.alert("Pi queue", "Finish the active edit first.");
 +      return false;
@@ -194,10 +138,48 @@ new file mode 100644
 +        cause instanceof Error ? cause.message : "Check the queue before retrying.",
 +      );
 +    }
++    if (success && (action.action === "save-edit" || action.action === "cancel-edit")) {
++      setOwner(null);
++      setDraft(null);
++    }
 +    pending.current = false;
 +    setBusy(false);
 +    return success;
 +  }
++  // Pi accepts one adjacent move per revision. Wait for the exact published order
++  // before continuing a drag, even when the snapshot beats the RPC response.
++  async function step(id: string, target: number) {
++    if (!queue || !plan || readOnly || editor || draft || pending.current) return;
++    const order = queue.items.map((item) => item.id);
++    const from = order.indexOf(id);
++    if (from < 0 || from === target || target < 0 || target >= order.length) return;
++    const direction = target > from ? 1 : -1;
++    order.splice(from, 1);
++    order.splice(from + direction, 0, id);
++    setMove({ id, target, revision: plan.revision, expected: order });
++    if (!(await perform({ action: "move", id, direction }))) setMove(null);
++  }
++  const continueMove = useEffectEvent(step);
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- verify the remote order before each subsequent one-step move
++  useEffect(() => {
++    if (!move || busy) return;
++    if (queue && plan && !readOnly && !editor) {
++      if (plan.revision === move.revision) {
++        const timeout = setTimeout(() => {
++          setMove(null);
++          Dialog.alert("Pi queue", "Move not confirmed. Check the queue before retrying.");
++        }, 5000);
++        return () => clearTimeout(timeout);
++      }
++      if (queue.items.length === move.expected.length && queue.items.every((row, i) => row.id === move.expected[i])) {
++        if (move.expected[move.target] === move.id) setMove(null);
++        else void continueMove(move.id, move.target);
++        return;
++      }
++    }
++    setMove(null);
++    Dialog.alert("Pi queue", "Queue changed. Check the order before moving again.");
++  }, [move, busy, queue, plan, readOnly, editor]);
 +  const renew = useEffectEvent(() => {
 +    if (mine && enabled && !pending.current) {
 +      void send({ action: "renew-edit", owner: mine.owner, id: mine.id }).catch(() => {
@@ -211,10 +193,11 @@ new file mode 100644
 +    return () => clearInterval(timer);
 +  }, [open, mine?.owner, mine?.id]);
 +  async function edit(id: string) {
++    if (locked && !(recovering && draft?.id === id && !busy && !readOnly && !editor)) return false;
 +    const next = uuidv4();
-+    if (locked) return false;
 +    setOwner(next);
 +    show();
++    if (draft) setDraft({ ...draft, owner: next });
 +    return perform({ action: "begin-edit", id, owner: next });
 +  }
 +  async function submit(text: string) {
@@ -262,6 +245,13 @@ new file mode 100644
 +    close: () => setOpen(false),
 +    busy,
 +    locked,
++    draft,
++    setDraft,
++    recovering,
++    reorder: (id: string, target: number) => {
++      if (!locked) void step(id, target);
++    },
++    moving: !!move,
 +    mine,
 +    readOnly,
 +    edit,
@@ -270,15 +260,62 @@ new file mode 100644
 +  };
 +}
 +
-+export function PiQueue({ model }: { model: ReturnType<typeof usePiQueue> }) {
++type Model = ReturnType<typeof usePiQueue>;
++
++export function PiQueue({ model, restore }: { model: Model; restore?: (text: string) => boolean }) {
 +  const { queue, locked, mine, perform, readOnly, busy } = model;
 +  const [expanded, setExpanded] = useState<string | null>(null);
 +  const [expandedQueue, setExpandedQueue] = useState(true);
 +  const showDetails = expandedQueue || !!mine;
++  const [heights] = useState(() => new Map<string, number>());
++  const [drag, setDrag] = useState<{ id: string; revision: string; dy: number } | null>(null);
++  const focus = usePiFocus(true);
++  const items = queue?.items ?? [];
++  const from = drag && drag.revision === queue?.plan?.revision && !locked
++    ? items.findIndex((row) => row.id === drag.id) : -1;
++  const destination = (translation: number) => {
++    const step = translation > 0 ? 1 : -1;
++    let to = from;
++    let distance = Math.abs(translation);
++    while (to >= 0 && items[to + step]) {
++      const height = heights.get(items[to + step]!.id);
++      if (!height || distance < height / 2) break;
++      to += step;
++      distance -= height;
++    }
++    return to;
++  };
++  const to = destination(drag?.dy ?? 0);
++  const draft = model.draft;
++  const recovery = draft && model.recovering ? (
++    <View ref={focus} className="gap-2 py-2">
++      <Text className="text-sm text-warning-foreground">Unsaved edit · editing session ended</Text>
++      <View className="flex-row flex-wrap items-center gap-2">
++        <CopyTextButton accessibilityLabel="Copy unsaved edit" text={draft.text} buttonSize={44} />
++        {items.some((row) => row.id === draft.id) && (
++          <Button label="Edit again" disabled={busy || readOnly || !!queue?.plan?.editor}
++            onPress={() => void model.edit(draft.id)} />
++        )}
++        {restore && !!draft.text && (
++          <Button label="Add to composer" disabled={busy} onPress={() => {
++            if (restore(draft.text)) {
++              model.setDraft(null);
++              model.close();
++            }
++          }} />
++        )}
++        <Button label="Discard" disabled={busy} onPress={() => Dialog.confirm({
++          title: "Discard unsaved edit?", confirmText: "Discard", destructive: true,
++          onConfirm: () => model.setDraft(null),
++        })} />
++      </View>
++      <Text selectable className="text-sm text-foreground">{draft.text}</Text>
++    </View>
++  ) : null;
 +  // Android's portal menu is outside the native form sheet. Anchor a native popup here.
 +  const android = Platform.OS === "android";
 +  const QueueMenu = android ? MenuView : Menu;
-+  if (!queue?.total) return null;
++  if (!queue?.total) return recovery;
 +  const clearQueue = () =>
 +    Dialog.confirm({
 +      title: "Clear all queued messages?",
@@ -288,6 +325,7 @@ new file mode 100644
 +    });
 +  return (
 +    <View className="border-b border-border-subtle py-2">
++      {recovery}
 +      <View className="min-h-11 flex-row items-center gap-2">
 +        <Pressable
 +          accessibilityRole="button"
@@ -369,17 +407,41 @@ new file mode 100644
 +              const preview = item.text || (item.imageCount ? "Image only message" : "No text");
 +              const images = item.imageCount + (item.imageCount === 1 ? " image" : " images");
 +              return (
-+                <View key={item.id} className={index ? "border-t border-border-subtle" : undefined}>
++                <View key={item.id}
++                  ref={(mine ? mine.id === item.id : !recovery && item.dispatchHead) ? focus : undefined}
++                  onLayout={(event) => heights.set(item.id, event.nativeEvent.layout.height)}
++                  className={index ? "border-t border-border-subtle" : undefined}
++                  style={from < 0 ? undefined : index === from
++                    ? { zIndex: 1, elevation: 4, transform: [{ translateY: drag!.dy }] }
++                    : { transform: [{ translateY: (from < index && index <= to ? -1 : to <= index && index < from ? 1 : 0) * (heights.get(drag!.id) ?? 0) }] }}
++                >
 +                  {mine?.id === item.id ? (
 +                    <Editor
 +                      key={mine.owner}
 +                      editor={mine}
++                      draft={draft}
++                      onChange={model.setDraft}
 +                      position={index + 1}
 +                      disabled={readOnly || busy}
 +                      perform={perform}
 +                    />
 +                  ) : (
-+                    <View className="flex-row items-start gap-1 py-1">
++                    <View className={index === from ? "flex-row items-start gap-1 bg-header py-1" : "flex-row items-start gap-1 py-1"}>
++                      {!locked && items.length > 1 && (
++                        <SettingsDragHandle
++                          longPress
++                          title={"queued message " + (index + 1)}
++                          canMoveUp={index > 0}
++                          canMoveDown={index + 1 < items.length}
++                          onStart={() => setDrag({ id: item.id, revision: queue.plan!.revision, dy: 0 })}
++                          onMove={(dy) => setDrag((active) => active && { ...active, dy })}
++                          onEnd={(dy, cancelled) => {
++                            setDrag(null);
++                            if (!cancelled && from === index) model.reorder(item.id, destination(dy));
++                          }}
++                          onStep={(direction) => model.reorder(item.id, index + (direction === "up" ? -1 : 1))}
++                        />
++                      )}
 +                      <Pressable
 +                        accessibilityRole="button"
 +                        accessibilityLabel={[
@@ -413,14 +475,7 @@ new file mode 100644
 +                            <Text className="text-xs tabular-nums text-foreground-muted">
 +                              {String(index + 1).padStart(2, "0")}
 +                            </Text>
-+                            <View className="flex-row items-center gap-1">
-+                              <SymbolView
-+                                name={meta.icon}
-+                                size={14}
-+                                tintColorClassName={meta.tint}
-+                              />
-+                              <Text className={"text-xs " + meta.text}>{meta.label}</Text>
-+                            </View>
++                            <SymbolView name={meta.icon} size={16} tintColorClassName={meta.tint} />
 +                            {item.imageCount > 0 && (
 +                              <View className="flex-row items-center gap-1">
 +                                <SymbolView
@@ -549,18 +604,24 @@ new file mode 100644
 +
 +function Editor({
 +  editor,
++  draft,
++  onChange,
 +  position,
 +  disabled,
 +  perform,
 +}: {
 +  editor: { id: string; owner: string; text: string };
++  draft: EditDraft | null;
++  onChange: (draft: EditDraft) => void;
 +  position: number;
 +  disabled: boolean;
 +  perform: (action: Action) => Promise<boolean>;
 +}) {
-+  const [text, setText] = useState(editor.text);
-+  const [contentHeight, setContentHeight] = useState(EDITOR_MIN_HEIGHT);
++  const text = draft?.text ?? editor.text;
++  const changed = draft && draft.original !== editor.text;
 +  const { id, owner } = editor;
++  const save = () => void perform({ action: "save-edit", id, owner, text });
++  const [contentHeight, setContentHeight] = useState(EDITOR_MIN_HEIGHT);
 +  const height = Math.min(EDITOR_MAX_HEIGHT, Math.max(EDITOR_MIN_HEIGHT, contentHeight));
 +  const scrollEnabled = contentHeight > EDITOR_MAX_HEIGHT;
 +  return (
@@ -572,12 +633,13 @@ new file mode 100644
 +          {String(position).padStart(2, "0")}
 +        </Text>
 +      </View>
++      {changed && <Text selectable className="text-xs text-warning-foreground">Queue message changed · {editor.text}</Text>}
 +      <AppTextInput
 +        multiline
 +        accessibilityLabel="Queued message"
 +        className="min-h-12 rounded-xl px-3 py-2 text-sm"
 +        value={text}
-+        onChangeText={setText}
++        onChangeText={(value) => onChange({ id, owner, text: value, original: draft?.original ?? editor.text })}
 +        onContentSizeChange={({ nativeEvent }) => setContentHeight(nativeEvent.contentSize.height)}
 +        editable={!disabled}
 +        maxLength={65536}
@@ -586,6 +648,7 @@ new file mode 100644
 +        textAlignVertical="top"
 +      />
 +      <View className="flex-row flex-wrap items-center justify-end gap-2">
++        <CopyTextButton accessibilityLabel="Copy queue edit" text={text} buttonSize={44} />
 +        <Button
 +          label="Cancel"
 +          icon="xmark"
@@ -597,22 +660,346 @@ new file mode 100644
 +          icon="checkmark"
 +          tone="primary"
 +          disabled={disabled}
-+          onPress={() => void perform({ action: "save-edit", id, owner, text })}
++          onPress={() => changed ? Dialog.confirm({
++            title: "Replace the updated queue message?", confirmText: "Replace", onConfirm: save,
++          }) : save()}
 +        />
 +      </View>
 +    </View>
 +  );
 +}
-diff --git a/apps/mobile/src/features/threads/piMobile.test.ts b/apps/mobile/src/features/threads/piMobile.test.ts
-new file mode 100644
+--- /dev/null
++++ b/apps/mobile/src/features/threads/PiSheet.tsx
+@@ -0,0 +1,92 @@
++import { useCallback, useRef, useState, type ReactNode } from "react";
++import { FormSheet } from "react-native-screens";
++import { Platform, ScrollView, useWindowDimensions, View } from "react-native";
++import { useSafeAreaInsets } from "react-native-safe-area-context";
++import { useResolveClassNames } from "uniwind";
++import { GestureHandlerRootView } from "react-native-gesture-handler";
++import { PiFocus, type PiRow } from "./usePiFocus";
++import { AppBar } from "../../components/ui/AppBar";
++import { BottomSheetContext } from "../../components/ui/BottomSheetContext";
++import { RoutedFormSheetContext } from "../../components/ui/RoutedFormSheetContext";
++import { ScreenContent } from "../../components/ui/ScreenContent";
++
++export function PiSheet(props: {
++  readonly children: ReactNode;
++  readonly onClose: () => void;
++  readonly dismissDisabled?: boolean;
++  readonly prioritizeQueue?: boolean;
++}) {
++  const scroll = useRef<React.ComponentRef<typeof ScrollView>>(null);
++  const content = useRef<PiRow>(null);
++  const reveal = useCallback((row: PiRow) => {
++    requestAnimationFrame(() => {
++      if (!content.current) return;
++      row.measureLayout(content.current, (_, y) => {
++        scroll.current?.scrollTo({ y: Math.max(0, y - 52), animated: false });
++      });
++    });
++  }, []);
++  const containerStyle = useResolveClassNames("bg-header");
++  const [isOpen, setIsOpen] = useState(true);
++  const isAndroid = Platform.OS === "android";
++  const { height: windowHeight } = useWindowDimensions();
++  const { bottom: bottomInset } = useSafeAreaInsets();
++  return (
++    <FormSheet
++      isOpen={isOpen}
++      detents={isAndroid ? "fitToContents" : [0.5, 0.9]}
++      prefersGrabberVisible={false}
++      preventNativeDismiss={props.dismissDisabled}
++      nativeContainerStyle={containerStyle}
++      onDismiss={props.onClose}
++      onNativeDismiss={props.onClose}
++    >
++      <BottomSheetContext value>
++        <RoutedFormSheetContext value={false}>
++          <GestureHandlerRootView
++            collapsable={false}
++            // Keep the scroll view first for Material nested scrolling. The gesture root
++            // forwards style directly to native and does not resolve Uniwind classes.
++            style={
++              isAndroid
++                ? [
++                    containerStyle,
++                    { maxHeight: windowHeight * 0.92, flex: 0, flexDirection: "column-reverse" },
++                  ]
++                : { flex: 1 }
++            }
++          >
++            <ScreenContent fitToContents={isAndroid}>
++              <ScrollView
++                ref={scroll}
++                nestedScrollEnabled={isAndroid}
++                contentInsetAdjustmentBehavior="automatic"
++                keyboardShouldPersistTaps="handled"
++                className={isAndroid ? "shrink grow-0" : "flex-1"}
++                contentContainerStyle={
++                  isAndroid ? { paddingBottom: Math.max(bottomInset, 12) } : undefined
++                }
++              >
++                <View ref={content} collapsable={false} className="px-5 py-2">
++                  <PiFocus value={{ reveal, queue: !!props.prioritizeQueue }}>
++                    {props.children}
++                  </PiFocus>
++                </View>
++              </ScrollView>
++            </ScreenContent>
++            <AppBar
++              sheet
++              title="Pi"
++              onBack={props.dismissDisabled ? undefined : () => setIsOpen(false)}
++              hideBottomBorder
++            />
++            <View
++              pointerEvents="none"
++              className="absolute top-1 h-1 w-8 self-center rounded-full bg-header-foreground/40"
++            />
++          </GestureHandlerRootView>
++        </RoutedFormSheetContext>
++      </BottomSheetContext>
++    </FormSheet>
++  );
++}
+--- a/apps/mobile/src/features/threads/ThreadComposer.tsx
++++ b/apps/mobile/src/features/threads/ThreadComposer.tsx
+@@ -218,6 +218,9 @@
+   readonly canSteerActiveTurn: boolean;
+   readonly hidden: boolean;
+   readonly editorRef?: RefObject<ComposerEditorHandle | null>;
++  readonly piQueue?: OrchestrationV2QueueMessages | undefined;
++  readonly onPiCommand?: (text: string) => Promise<boolean>;
++  readonly piQueueBusy?: boolean;
+   readonly onChangeDraftMessage: (value: string) => void;
+   readonly onPickDraftMedia: (source: ComposerMediaSource) => Promise<void>;
+   readonly onPickDraftFiles: () => Promise<void>;
+@@ -519,6 +522,7 @@
+     pullRequestRepository: project?.repositoryIdentity?.displayName ?? null,
+     threadPullRequests: props.selectedThread.pullRequests,
+     selectedProviderStatus,
++    piQueue: props.piQueue,
+     hasThread: !props.isDraft,
+     hasCompactableConversation: props.hasCompactableConversation,
+     onChangeDraftMessage: props.onChangeDraftMessage,
+@@ -678,6 +682,18 @@
+         onDismiss={voiceInput.cancel}
+       />
+     ) : null;
++  const nativePasteSubmit = useSubmitAfterNativeImages({
++    draftKey: composerDraftKey,
++    readResetGeneration,
++    blocked: voiceInput.blocksSubmission,
++    onPasteImages: props.onNativePasteImages,
++    onSubmit: (followUp) => {
++      if (canSend) void handleSend(followUp);
++    },
++  });
++
++  const { pendingImages: pendingNativeImageCount, pendingText: pendingPastedTextAttachmentCount } =
++    nativePasteSubmit;
+   const [compactRowWidth, setCompactRowWidth] = useState(0);
+   const compactAttachmentLimit = compactRowWidth >= 500 ? 3 : 1;
+   // Animate only while typing; a thread switch or restored draft lands in place.
+--- a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
++++ b/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
+@@ -205,7 +205,6 @@
+ import { serverEnvironment } from "../../state/server";
+ import { useEnvironmentScopeDenied } from "../../state/session";
+ import type { PendingUserInputDraftAnswer } from "@t3tools/client-runtime/state/pending-user-input";
+-import type { RunStopPresentation } from "@t3tools/client-runtime/state/thread-execution";
+ import {
+   buildThreadFeed,
+   createThreadFeedCache,
+@@ -495,9 +494,10 @@
+ function ThreadTimelineFeed(
+   props: Omit<ComponentProps<typeof ThreadFeed>, "feed"> & {
+     readonly pendingCreationMessage: QueuedThreadMessage | null;
++    readonly timeline: Atom.Writable<readonly ThreadFeedEntry[]>;
+   },
+ ) {
+-  const { pendingCreationMessage, ...feedProps } = props;
++  const { pendingCreationMessage, timeline, ...feedProps } = props;
+   const resolve = useMessages();
+   const locale = useLocale();
+   const timelineVisibleTurnItems = useTimelineVisibleTurnItems(feedProps.detailRef);
+@@ -557,6 +557,15 @@
+   );
+ }
+
++function TimelineNavigator({
++  timeline,
++  ...props
++}: Omit<ComponentProps<typeof ConversationNavigator>, "feed"> & {
++  readonly timeline: Atom.Atom<readonly ThreadFeedEntry[]>;
++}) {
++  return <ConversationNavigator {...props} feed={useAtomValue(timeline)} />;
++}
++
+ // Anchors, the submitted message, follow state and pending scrolls belong to
+ // one thread, so the body remounts when the thread changes.
+ export function ThreadDetailScreen(props: ThreadDetailScreenProps) {
+@@ -597,6 +606,9 @@
+   const navigation = useNavigation();
+   const openLinkedThread = useOpenLinkedThread();
+   const openInspector = useOpenThreadInspector();
++  const progressProjection =
++    useQuietThreadStructure(props.selectedThreadDetailRef)?.projection ?? null;
++  const [timeline] = useState(() => Atom.make<readonly ThreadFeedEntry[]>([]));
+   const { session: voiceInputSession, pendingSendOwnerKey } = useGlobalVoiceInput();
+   const reportedModelSelection = useThreadReportedModelSelection(props.selectedThreadDetailRef);
+   const deviceSupportEnabled =
+@@ -909,13 +921,77 @@
+   };
+   const tasks = props.selectedThread.pendingBackgroundTasks;
+   const { userAction, background } = splitPendingBackgroundWork(tasks, messages);
+-  const extensionStatus = props.extensionStatuses?.length
+-    ? {
+-        label: `Pi · ${props.extensionStatuses.map((status) => status.text).join(" · ")}`,
+-        onPress: () =>
+-          Dialog.alert("Pi", props.extensionStatuses?.map((status) => status.text).join("\n\n")),
+-      }
+-    : null;
++  const liveGoalTasks = props.extensionStatuses?.find(
++    (status) => status.goalTasks !== undefined,
++  )?.goalTasks;
++  const [goalTaskSnapshotState, setGoalTaskSnapshotState] = useState<{
++    readonly threadKey: string;
++    readonly cache: GoalTaskSnapshotCache;
++    readonly activeGoalId: string | null;
++  }>({ threadKey: selectedThreadKey, cache: new Map(), activeGoalId: null });
++  const goalTaskSnapshotCache =
++    goalTaskSnapshotState.threadKey === selectedThreadKey ? goalTaskSnapshotState.cache : new Map();
++  useEffect(() => {
++    setGoalTaskSnapshotState((current) =>
++      current.threadKey === selectedThreadKey
++        ? current
++        : { threadKey: selectedThreadKey, cache: new Map(), activeGoalId: null },
++    );
++  }, [selectedThreadKey]);
++  useEffect(() => {
++    if (!liveGoalTasks) return;
++    setGoalTaskSnapshotState((current) => {
++      const base =
++        current.threadKey === selectedThreadKey
++          ? current
++          : { threadKey: selectedThreadKey, cache: new Map(), activeGoalId: null };
++      const existing = base.cache.get(selectedThreadKey + ":" + liveGoalTasks.goalId);
++      if (existing?.goal === liveGoalTasks && base.activeGoalId === liveGoalTasks.goalId)
++        return current;
++      return {
++        threadKey: selectedThreadKey,
++        cache: updateGoalTaskSnapshot(selectedThreadKey, liveGoalTasks, base.cache),
++        activeGoalId: liveGoalTasks.goalId,
++      };
++    });
++  }, [selectedThreadKey, liveGoalTasks]);
++  const goalTasks = resolveGoalTasks(
++    selectedThreadKey,
++    goalTaskSnapshotState.threadKey === selectedThreadKey
++      ? goalTaskSnapshotState.activeGoalId
++      : null,
++    liveGoalTasks,
++    goalTaskSnapshotCache,
++  );
++  const queue = props.extensionStatuses?.find((status) => status.key === "queue")?.queueMessages;
++  const context = props.extensionStatuses?.find((status) => status.piContext)?.piContext;
++  const pi = usePiQueue(props.selectedThread, queue, props.canOperateThread);
++  const freehand = props.extensionStatuses?.find(
++    (status) => status.key === "envy-freehand-edit",
++  )?.text;
++  const piHasThreadQueue =
++    queuedCount > 0 &&
++    props.serverConfig?.providers.some(
++      (provider) =>
++        provider.instanceId === props.selectedThread.modelSelection.instanceId &&
++        provider.driver === "pi",
++    );
++  const extensionStatus =
++    piHasThreadQueue || pi.draft || queue?.total || goalTasks || context || freehand
++      ? {
++          ...piSummary(queue, goalTasks, context, pi.recovering, freehand),
++          onPress: pi.show,
++        }
++      : props.extensionStatuses?.length
++        ? {
++            label: `Pi · ${props.extensionStatuses.map((status) => status.text).join(" · ")}`,
++            onPress: () =>
++              Dialog.alert(
++                "Pi",
++                props.extensionStatuses?.map((status) => status.text).join("\n\n"),
++              ),
++          }
++        : null;
+   // One Stop interrupts the whole run, so only one line offers it.
+   const workLine = (
+     key: "user-action" | "background",
+@@ -1122,6 +1198,10 @@
+   const showFloatingStatus =
+     showWorkingControl || queuedCount > 0 || devicePreviewCount > 0 || browserTabCount > 0;
+   const selectedThreadFeed = props.selectedThreadFeed;
++  const overrideTimeline = useMemo(
++    () => (selectedThreadFeed ? Atom.make(selectedThreadFeed) : null),
++    [selectedThreadFeed],
++  );
+   const rowsRef = selectedThreadFeed === undefined ? props.selectedThreadDetailRef : null;
+   // A palette message result opens the thread at that message: earlier
+   // history loads until the message is in the feed, which then scrolls to it.
+@@ -1527,14 +1607,7 @@
+     }
+   };
+   const showContent = props.showContent ?? true;
+-  // Showing the thread counts as viewing it, before its live shell arrives too.
+-  useAtomMount(
+-    threadVisitTracker(
+-      showContent && !props.draftMode
+-        ? { environmentId: props.environmentId, threadId: props.selectedThread.id }
+-        : null,
+-    ),
+-  );
++
+   const layoutVariant = props.layoutVariant ?? "compact";
+   const isSplitLayout = layoutVariant !== "compact";
+   const contentMaxWidth =
+@@ -2072,6 +2145,11 @@
+                     }
+                     showScrollToEnd={showScrollToEndButton}
+                     onScrollToEnd={handleScrollToEnd}
++                    onOpenConversation={
++                      Platform.OS === "android" && props.conversationRef
++                        ? () => props.conversationRef?.current?.()
++                        : undefined
++                    }
+                     queuedCount={queuedCount}
+                     onOpenQueue={() => {
+                       Keyboard.dismiss();
+@@ -2337,6 +2415,14 @@
+                             : gt`Ask anything`
+                         }
+                         contentMaxWidth={contentMaxWidth}
++                        editorViewportHeight={
++                          props.activePendingApproval ||
++                          props.activePendingUserInput ||
++                          usageLimitsOpen ||
++                          props.draftMode
++                            ? 0
++                            : draftViewportHeight
++                        }
+                         draftControls={props.draftMode?.controls(draftViewportHeight)}
+                         commandMenuStyle={commandMenuStyle}
+                         connectionState={props.connectionStateLabel}
 --- /dev/null
 +++ b/apps/mobile/src/features/threads/piMobile.test.ts
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,87 @@
++import { piSummary } from "./piSummary";
 +import { expect, it } from "vite-plus/test";
-+import type { OrchestrationV2QueueMessages } from "@t3tools/contracts";
++import type { OrchestrationV2QueueMessages } from "@t3tools/contracts/orchestrationV2";
 +import {
 +  hasCompleteQueueId,
 +  parsePiQueueComposerCommand,
++  piAttachmentCommand,
++  piQueueInput,
 +  piQueueCompletions,
 +  piQueueTrigger,
 +} from "./piQueueCommands";
@@ -640,6 +1027,27 @@ new file mode 100644
 +  }
 +  expect(piQueueCompletions("ed", queue).map((item) => item.command)).toEqual(["queue edit"]);
 +});
++it("routes only Pi message commands with files to the outbox", () => {
++  expect(piAttachmentCommand("/queue add")).toEqual({ action: "add", text: "" });
++  expect(piAttachmentCommand("/queue steer x\ny")).toEqual({ action: "steer", text: "x\ny" });
++  expect(piAttachmentCommand("/queue add [file](t3-context://v1/file/a)")?.text)
++    .toBe("[file](t3-context://v1/file/a)");
++  for (const text of ["/queue address", "/queue edit row", "/queue remove row", "/pause", "plain"])
++    expect(piAttachmentCommand(text)).toBeNull();
++});
++
++it("keeps leading attachment chips when a queue command is typed after picking files", () => {
++  const file = "[qa-note.txt](t3-context://v1/file/abc)";
++  const chips = file + " ![image](t3-context://v1/image/def)";
++  expect(piAttachmentCommand(file + " /queue add mobile-check")).toEqual({
++    action: "add", text: file + " mobile-check",
++  });
++  expect(piAttachmentCommand(chips + " /queue steer")).toEqual({ action: "steer", text: chips });
++  expect(piAttachmentCommand(file + " see /queue add later")).toBeNull();
++  expect(piAttachmentCommand("see " + file + " /queue add later")).toBeNull();
++  expect(piQueueInput(file + " /queue clear").command).toBe("/queue clear");
++});
++
 +it("uses exact message IDs and labels image-only entries", () => {
 +  expect(hasCompleteQueueId("edit f-1", queue)).toBe(true);
 +  expect(hasCompleteQueueId("edit f-", queue)).toBe(false);
@@ -663,12 +1071,19 @@ new file mode 100644
 +  expect(parsePiQueueComposerCommand("/other")).toBeNull();
 +});
 +
-diff --git a/apps/mobile/src/features/threads/piQueueCommands.ts b/apps/mobile/src/features/threads/piQueueCommands.ts
-new file mode 100644
++
++it("prioritizes unsaved edits, held messages and critical context over routine activity", () => {
++  const usage = { tokens: 93, contextWindow: 100 } as NonNullable<Parameters<typeof piSummary>[2]>;
++  expect(piSummary(undefined, null, { ...usage, tokens: 37 }, false, undefined).label).toBe("Pi · 37%");
++  expect(piSummary(undefined, null, usage, false, "Editing")).toEqual({ label: "Pi · Context · 93%", warning: true });
++  expect(piSummary({ ...queue, paused: true }, null, usage, false, "Editing").label).toBe("Pi · Paused 2 · 93%");
++  expect(piSummary(queue, null, usage, true, "Editing").label).toContain("Pi · Unsaved edit");
++});
 --- /dev/null
 +++ b/apps/mobile/src/features/threads/piQueueCommands.ts
-@@ -0,0 +1,100 @@
-+import type { OrchestrationV2QueueMessages, ProviderQueueControl } from "@t3tools/contracts";
+@@ -0,0 +1,126 @@
++import type { OrchestrationV2QueueMessages, ProviderQueueControl } from "@t3tools/contracts/orchestrationV2";
++import { collectComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 +import type { ComposerTrigger } from "@t3tools/shared/composerTrigger";
 +import type { ComposerCommandItem } from "./ComposerCommandPopover";
 +
@@ -739,6 +1154,31 @@ new file mode 100644
 +  | { readonly kind: "edit"; readonly id?: string }
 +  | { readonly kind: "unsupported"; readonly message: string };
 +
++// The picker can insert document chips before the first typed word. Move only
++// leading attachment references into the body, never interpret commands in prose.
++export function piQueueInput(prompt: string) {
++  if (!prompt.includes("/queue") && !prompt.includes("/pause")) return { command: prompt, prefix: "" };
++  let end = 0;
++  if (!prompt.startsWith("/")) {
++    for (const ref of collectComposerContextReferences(prompt)) {
++      if ((ref.kind !== "file" && ref.kind !== "image") || prompt.slice(end, ref.start).trim()) break;
++      end = ref.end;
++    }
++  }
++  return { command: prompt.slice(end).trimStart(), prefix: prompt.slice(0, end).trim() };
++}
++
++// Files use the ordinary T3 outbox. Only these two commands carry a message body.
++export function piAttachmentCommand(prompt: string) {
++  const { command, prefix } = piQueueInput(prompt);
++  const match = /^\/queue[ \t]+(add|steer)(?:[ \t]+([\s\S]*))?$/.exec(command);
++  if (!match) return null;
++  return {
++    action: match[1] === "add" ? "add" as const : "steer" as const,
++    text: [prefix, match[2]?.trim()].filter(Boolean).join(" "),
++  };
++}
++
 +export function parsePiQueueComposerCommand(prompt: string): PiQueueComposerCommand | null {
 +  if (prompt.trimEnd() === "/pause")
 +    return { kind: "control", control: { action: "pause", paused: true } };
@@ -768,216 +1208,15 @@ new file mode 100644
 +    message: "Use /queue and the menu to choose an action or message ID.",
 +  };
 +}
-diff --git a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx b/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
---- a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
-+++ b/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
-@@ -1,5 +1,15 @@
- import { ChildThreadApprovals } from "./ChildThreadApprovals";
--import { GoalTasksSheet } from "./GoalTasksSheet";
-+import {
-+  GoalTasks,
-+} from "./GoalTasksSheet";
-+import {
-+  resolveGoalTasks,
-+  updateGoalTaskSnapshot,
-+  type GoalTaskSnapshotCache,
-+} from "./goalTaskSnapshots";
-+import { PiQueue, usePiQueue } from "./PiQueue";
-+import { PiContext } from "./PiContext";
-+import { PiSheet } from "./PiSheet";
- import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
- import { useOpenThreadInspector } from "./thread-inspector-navigation";
- import { useSidebarWorkspaceTabs } from "../layout/workspace/useSystemWorkspaceTabBar";
-@@ -779,20 +783,75 @@
-     props.selectedThread.pendingBackgroundTasks,
-     messages,
-   );
--  const [openGoalKey, setOpenGoalKey] = useState<string | null>(null);
--  const goalTasks = props.extensionStatuses?.find(
--    (status) => status.goalTasks !== undefined,
--  )?.goalTasks;
--  const extensionStatus = props.extensionStatuses?.length
-+  const liveGoalTasks = props.extensionStatuses?.find(
-+    (status) => status.goalTasks !== undefined,
-+  )?.goalTasks;
-+  const [goalTaskSnapshotState, setGoalTaskSnapshotState] = useState<{
-+    readonly threadKey: string;
-+    readonly cache: GoalTaskSnapshotCache;
-+    readonly activeGoalId: string | null;
-+  }>({ threadKey: selectedThreadKey, cache: new Map(), activeGoalId: null });
-+  const goalTaskSnapshotCache =
-+    goalTaskSnapshotState.threadKey === selectedThreadKey
-+      ? goalTaskSnapshotState.cache
-+      : new Map();
-+  useEffect(() => {
-+    setGoalTaskSnapshotState((current) =>
-+      current.threadKey === selectedThreadKey
-+        ? current
-+        : { threadKey: selectedThreadKey, cache: new Map(), activeGoalId: null },
-+    );
-+  }, [selectedThreadKey]);
-+  useEffect(() => {
-+    if (!liveGoalTasks) return;
-+    setGoalTaskSnapshotState((current) => {
-+      const base =
-+        current.threadKey === selectedThreadKey
-+          ? current
-+          : { threadKey: selectedThreadKey, cache: new Map(), activeGoalId: null };
-+      const existing = base.cache.get(selectedThreadKey + ":" + liveGoalTasks.goalId);
-+      if (existing?.goal === liveGoalTasks && base.activeGoalId === liveGoalTasks.goalId) return current;
-+      return {
-+        threadKey: selectedThreadKey,
-+        cache: updateGoalTaskSnapshot(selectedThreadKey, liveGoalTasks, base.cache),
-+        activeGoalId: liveGoalTasks.goalId,
-+      };
-+    });
-+  }, [selectedThreadKey, liveGoalTasks]);
-+  const goalTasks = resolveGoalTasks(
-+    selectedThreadKey,
-+    goalTaskSnapshotState.threadKey === selectedThreadKey ? goalTaskSnapshotState.activeGoalId : null,
-+    liveGoalTasks,
-+    goalTaskSnapshotCache,
-+  );
-+  const queue = props.extensionStatuses?.find((status) => status.key === "queue")?.queueMessages;
-+  const context = props.extensionStatuses?.find((status) => status.piContext)?.piContext;
-+  const pi = usePiQueue(props.selectedThread, queue, props.canOperateThread);
-+  const currentTask = goalTasks?.tasks.find((task) => task.id === goalTasks.currentTaskId);
-+  const summary = [
-+    props.extensionStatuses?.find((status) => status.key === "envy-freehand-edit")?.text,
-+    queue?.total ? (queue.paused ? "Paused " : "Queue ") + queue.total : null,
-+    context?.tokens != null && context.contextWindow
-+      ? Math.round((100 * context.tokens) / context.contextWindow) + "%"
-+      : null,
-+    goalTasks
-+      ? goalTasks.completed + "/" + goalTasks.total + " " + (currentTask?.title ?? goalTasks.title)
-+      : null,
-+  ]
-+    .filter(Boolean)
-+    .join(" · ");
-+  const statuses = props.extensionStatuses?.filter(
-+    (status) =>
-+      status.key === "envy-freehand-edit" ||
-+      status.key === "goal" ||
-+      status.piContext !== undefined ||
-+      (status.queueMessages?.total ?? 0) !== 0,
-+  );
-+  const extensionStatus = statuses?.length
-     ? {
--        label: `Pi · ${props.extensionStatuses.map((status) => status.text).join(" · ")}`,
--        onPress: () =>
--          goalTasks
--            ? setOpenGoalKey(`${selectedThreadKey}:${goalTasks.goalId}`)
--            : Dialog.alert(
--                "Pi",
--                props.extensionStatuses?.map((status) => status.text).join("\n\n"),
--              ),
-+        label:
-+          "Pi · " + (summary || statuses.map((status) => status.text).join(" · ")),
-+        onPress: pi.show,
-       }
-     : null;
-   const backgroundLine = ((): ThreadStatusLineModel | null => {
-@@ -2022,6 +2039,8 @@
-                         }
-                         serverConfig={props.serverConfig}
-                         queueCount={props.selectedThreadQueueCount}
-+                        piQueue={queue}
-+                        onPiCommand={pi.submit}
-                         activeThreadBusy={props.activeThreadBusy}
-                         redirectsApproval={
-                           props.activePendingApprovals.length > 0 &&
-@@ -2083,12 +2102,15 @@
-           </ComposerPopoverHost>
-         </KeyboardStickyView>
-       ) : null}
--      {goalTasks && openGoalKey === `${selectedThreadKey}:${goalTasks.goalId}` ? (
--        <GoalTasksSheet
--          key={goalTasks.goalId}
--          goal={goalTasks}
--          onClose={() => setOpenGoalKey(null)}
--        />
-+      {pi.open ? (
-+        <PiSheet
-+          onClose={pi.close}
-+          dismissDisabled={pi.busy || (!!pi.mine && !pi.readOnly)}
-+        >
-+          <PiQueue model={pi} />
-+          {goalTasks ? <GoalTasks key={goalTasks.goalId} goal={goalTasks} /> : null}
-+          {context ? <PiContext usage={context} /> : null}
-+        </PiSheet>
-       ) : null}
-     </View>
-   );
-diff --git a/apps/mobile/src/features/threads/ThreadComposer.tsx b/apps/mobile/src/features/threads/ThreadComposer.tsx
---- a/apps/mobile/src/features/threads/ThreadComposer.tsx
-+++ b/apps/mobile/src/features/threads/ThreadComposer.tsx
-@@ -1,3 +1,5 @@
-+import type { OrchestrationV2QueueMessages } from "@t3tools/contracts";
-+import { parsePiQueueComposerCommand } from "./piQueueCommands";
- import { Button } from "../../components/ui/Button";
- import * as Dialog from "../../components/ui/Dialog";
- import type { ComposerTextPaste } from "../../native/T3ComposerEditor.types";
-@@ -179,6 +181,8 @@
-   readonly canSteerActiveTurn: boolean;
-   readonly hidden: boolean;
-   readonly editorRef?: RefObject<ComposerEditorHandle | null>;
-+  readonly piQueue?: OrchestrationV2QueueMessages | undefined;
-+  readonly onPiCommand?: (text: string) => Promise<boolean>;
-   readonly onChangeDraftMessage: (value: string) => void;
-   readonly onPickDraftMedia: () => Promise<void>;
-   readonly onPickDraftFiles: () => Promise<void>;
-@@ -451,6 +455,7 @@
-     pullRequestRepository: project?.repositoryIdentity?.displayName ?? null,
-     threadPullRequests: props.selectedThread.pullRequests,
-     selectedProviderStatus,
-+    piQueue: props.piQueue,
-     hasThread: !props.isDraft,
-     hasCompactableConversation: props.hasCompactableConversation,
-     onChangeDraftMessage: props.onChangeDraftMessage,
-@@ -594,6 +599,33 @@
-         )
-       );
-     };
-+    if (
-+      queuedEdit === null &&
-+      !props.redirectsApproval &&
-+      selectedProviderStatus?.driver === "pi" &&
-+      parsePiQueueComposerCommand(draftAtSend.text)
-+    ) {
-+      const submit = props.onPiCommand;
-+      if (
-+        !submit ||
-+        props.isDraft ||
-+        !props.canOperateThread ||
-+        draftAtSend.attachments.length ||
-+        draftAtSend.context?.records.length
-+      ) {
-+        Dialog.alert(
-+          "Pi queue",
-+          "Use a connected Pi thread without attachments or additional context.",
-+        );
-+      } else if (stillSendable()) {
-+        const result = await settlePromise(() => submit(draftAtSend.text));
-+        if (AsyncResult.isFailure(result))
-+          Dialog.alert("Pi queue", "Check delivery before retrying.");
-+        else if (result.value && stillSendable()) setComposerDraftText(composerDraftKey, "");
-+      }
-+      inFlightThreadIdsRef.current.delete(threadKey);
-+      return;
-+    }
-     const sent = await settlePromise(() => onSendMessage(followUp, stillSendable));
-     inFlightThreadIdsRef.current.delete(threadKey);
-     if (AsyncResult.isFailure(sent)) {
-diff --git a/apps/mobile/src/features/threads/use-composer-command-menu.ts b/apps/mobile/src/features/threads/use-composer-command-menu.ts
 --- a/apps/mobile/src/features/threads/use-composer-command-menu.ts
 +++ b/apps/mobile/src/features/threads/use-composer-command-menu.ts
 @@ -1,3 +1,5 @@
 +import { hasCompleteQueueId, piQueueCompletions, piQueueTrigger } from "./piQueueCommands";
-+import type { OrchestrationV2QueueMessages } from "@t3tools/contracts";
++import type { OrchestrationV2QueueMessages } from "@t3tools/contracts/orchestrationV2";
  import { threadPullRequestKeyOf } from "@t3tools/client-runtime/thread-pull-requests";
- import * as Dialog from "../../components/ui/Dialog";
- import type {
-@@ -168,7 +170,18 @@
+ import {
+   composerSearchQuery,
+@@ -231,7 +233,18 @@
        description: resolve(msg("Start a fresh session")),
      });
    }
@@ -993,10 +1232,10 @@ diff --git a/apps/mobile/src/features/threads/use-composer-command-menu.ts b/app
 +  }
    for (const command of input.selectedProviderStatus?.slashCommands ?? []) {
 +    if (pi && (command.name === "queue" || command.name === "queue-control")) continue;
-     if (!command.name.toLowerCase().includes(query)) continue;
+     if (!foldSearchText(command.name).includes(query)) continue;
+     if (command.name.toLowerCase() === "fork") continue;
      if (command.name === "clear" && input.offersFreshSession) continue;
-     if (command.name === "compact" && !input.hasCompactableConversation) continue;
-@@ -271,6 +284,7 @@
+@@ -337,6 +350,7 @@
    pullRequestRepository = null,
    threadPullRequests,
    selectedProviderStatus,
@@ -1004,7 +1243,7 @@ diff --git a/apps/mobile/src/features/threads/use-composer-command-menu.ts b/app
    hasThread,
    hasCompactableConversation,
    offersUsageLimits = false,
-@@ -297,6 +311,7 @@
+@@ -366,6 +380,7 @@
    readonly pullRequestRepository?: string | null;
    readonly threadPullRequests?: ReadonlyArray<ThreadPullRequestLink>;
    readonly selectedProviderStatus: ServerProvider | null;
@@ -1012,20 +1251,20 @@ diff --git a/apps/mobile/src/features/threads/use-composer-command-menu.ts b/app
    readonly hasThread: boolean;
    readonly hasCompactableConversation: boolean;
    readonly offersUsageLimits?: boolean;
-@@ -360,6 +375,10 @@
-     if (!enabled || selection.start !== selection.end) {
-       return null;
+@@ -450,7 +465,9 @@
+   const detectedTrigger =
+     !enabled || selection.start !== selection.end
+       ? null
+-      : detectComposerMenuTrigger(draftMessage, triggerCursor, previous?.snapshot ?? null);
++      : (hasThread && selectedProviderStatus?.driver === "pi"
++          ? piQueueTrigger(draftMessage, selection.end)
++          : null) ?? detectComposerMenuTrigger(draftMessage, triggerCursor, previous?.snapshot ?? null);
+   const trigger =
+     previous !== null && sameComposerTrigger(previous.snapshot.trigger, detectedTrigger)
+       ? previous.snapshot.trigger
+@@ -517,6 +534,10 @@
      }
-+    if (hasThread && selectedProviderStatus?.driver === "pi") {
-+      const queueTrigger = piQueueTrigger(draftMessage, selection.end);
-+      if (queueTrigger) return queueTrigger;
-+    }
-     return detectComposerMenuTrigger(draftMessage, selection.end);
-   })();
-   const pathSearch = useComposerPathSearch({
-@@ -408,6 +427,10 @@
-     }
- 
+
      if (trigger.kind === "slash-command") {
 +      if (trigger.query.startsWith("queue ")) {
 +        const query = trigger.query.slice(6);

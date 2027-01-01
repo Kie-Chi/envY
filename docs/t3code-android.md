@@ -2,7 +2,7 @@
 
 ## 默认构建策略
 
-当前 Production APK 的基线是 versionCode 11，也就是 Production v11。
+当前 Production APK 的构建基线是 v12（versionCode 12）。7098 的原生 runtime 已变化，使用 v11 的设备需要先安装 v12 APK，才能接收该版本的 OTA 更新。
 
 普通 Android 构建命令默认使用 Production，不需要传入 --variant production。
 
@@ -26,16 +26,16 @@ nix run path:.#t3code-ota -- publish
 
 只有新增或修改 Android 原生能力时才提升 versionCode。原生能力包括 Android 原生模块、Kotlin 或 Java 代码、Expo 原生插件、Manifest、权限、原生资源、网络安全配置、安装器能力和会改变 native fingerprint 的配置。
 
-提升版本号必须显式声明新的版本号和原生变更确认。
+提升版本号时，必须显式指定新的版本号并确认原生变更。以下示例假设下一次原生升级使用 v13。
 
 ```sh
-NIXPKGS_ACCEPT_ANDROID_SDK_LICENSE=1 nix run path:.#t3code-android -- --build-number 12 --allow-native-version-bump
+NIXPKGS_ACCEPT_ANDROID_SDK_LICENSE=1 nix run path:.#t3code-android -- --build-number 13 --allow-native-version-bump
 ```
 
 发布 APK 时附带发布说明。
 
 ```sh
-NIXPKGS_ACCEPT_ANDROID_SDK_LICENSE=1 nix run path:.#t3code-android -- --build-number 12 --allow-native-version-bump --publish-apk "新增 Android 原生能力"
+NIXPKGS_ACCEPT_ANDROID_SDK_LICENSE=1 nix run path:.#t3code-android -- --build-number 13 --allow-native-version-bump --publish-apk "新增 Android 原生能力"
 ```
 
 --allow-native-version-bump 是人工确认开关。它不会自动判断补丁是否修改了原生代码，使用前应确认改动确实需要新的 APK。

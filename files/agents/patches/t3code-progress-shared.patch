@@ -1,30 +1,441 @@
 --- a/packages/client-runtime/package.json
 +++ b/packages/client-runtime/package.json
-@@ -531,6 +531,10 @@
-       "types": "./src/work-log/itemDetail.ts",
-       "default": "./src/work-log/itemDetail.ts"
-     },
-+    "./progress": {
-+      "types": "./src/progress.ts",
-+      "default": "./src/progress.ts"
+@@ -3,6 +3,7 @@
+   "private": true,
+   "type": "module",
+   "exports": {
++    "./progress": "./src/progress.ts",
+     "./work-log/turn-activity": "./src/work-log/turnActivity.ts",
+     "./thread-message-jump": "./src/threadMessageJump.ts",
+     "./html-render-citation": "./src/htmlRenderCitation.ts",
+--- /dev/null
++++ b/packages/client-runtime/src/draftSync.ts
+@@ -0,0 +1,397 @@
++// @effect-diagnostics globalTimers:off - The composer owns its debounce and cancels it synchronously on navigation.
++import type { ComposerContextId } from "@t3tools/contracts/composerContext";
++import type { DraftAttachment, DraftWrite, SharedDraft } from "@t3tools/contracts/rpc";
++import type { ThreadId } from "@t3tools/contracts/baseSchemas";
++import { draftDigest, draftReference, validDraft } from "@t3tools/shared/draftText";
++import {
++  formatComposerContextReference,
++  replaceComposerContextReferences,
++} from "@t3tools/shared/composerContextReferences";
++import * as Schema from "effect/Schema";
++
++// The base travels in the same local persistence transaction as the composer.
++export const DraftStamp = Schema.Struct({
++  version: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
++  digest: Schema.String,
++  pending: Schema.optionalKey(Schema.String),
++  hasAttachments: Schema.optionalKey(Schema.Boolean),
++  delivered: Schema.optionalKey(Schema.String),
++});
++export type DraftStamp = typeof DraftStamp.Type;
++export type DraftContent = Pick<SharedDraft, "text" | "attachments">;
++export type DraftLocal = DraftContent & { stamp: DraftStamp | undefined };
++export type DraftBinding = { file: DraftAttachment; contextId: ComposerContextId };
++
++// Context ids are editor-local. Only the pending upload id is stable across devices.
++export function bindDraftText(
++  text: string,
++  bindings: readonly DraftBinding[],
++  direction: "send" | "receive",
++) {
++  const references = new Map<string, string>();
++  for (const { file, contextId } of bindings) {
++    const wire = draftReference(file);
++    const local = { ...wire, contextId };
++    const [from, to] = direction === "send" ? [local, wire] : [wire, local];
++    references.set(from.kind + "/" + from.contextId, formatComposerContextReference(to));
++  }
++  return replaceComposerContextReferences(
++    text,
++    (ref) => references.get(ref.kind + "/" + ref.contextId) ?? ref.source,
++  );
++}
++
++// The desktop composer has distinct image and file lists. Use that order on both peers.
++export function draftContent(text: string, bindings: readonly DraftBinding[]): DraftContent {
++  const files = bindings.map(({ file }) => file);
++  return {
++    text: bindDraftText(text, bindings, "send"),
++    attachments: [
++      ...files.filter((file) => file.type === "image"),
++      ...files.filter((file) => file.type === "file"),
++    ],
++  };
++}
++
++function fileKey({ attachments }: DraftContent) {
++  return JSON.stringify(
++    attachments?.map((a) => [
++      a.type,
++      a.id,
++      a.name,
++      a.mimeType,
++      a.sizeBytes,
++      a.type === "file" ? a.source?._tag : undefined,
++    ]) ?? [],
++  );
++}
++function digest(draft: DraftContent) {
++  return draft.attachments?.length
++    ? draftDigest(JSON.stringify([draft.text, fileKey(draft)]))
++    : draftDigest(draft.text);
++}
++function same(left: DraftContent, right: DraftContent) {
++  return left.text === right.text && fileKey(left) === fileKey(right);
++}
++function empty(draft: DraftContent) {
++  return !draft.text && !draft.attachments?.length;
++}
++function combine(local: DraftContent, remote: DraftContent): DraftContent {
++  const files = new Map(
++    [...(local.attachments ?? []), ...(remote.attachments ?? [])].map((file) => [file.id, file]),
++  );
++  return {
++    text: [local.text, remote.text].filter(Boolean).join("\n\n"),
++    attachments: [...files.values()],
++  };
++}
++export type DraftSource = {
++  read: () => DraftLocal | null;
++  save: (stamp: DraftStamp, text?: string) => void;
++  // Stage downloads privately. Commit the entire editor only after checking both versions again.
++  prepare?: (draft: DraftContent, signal: AbortSignal) => Promise<(stamp: DraftStamp | undefined) => void>;
++  subscribe: (change: () => void) => () => void;
++  newId: () => string;
++};
++export async function appendHandoff(source: DraftSource, incoming: DraftContent, request: AbortController) {
++  const local = source.read();
++  if (!local || !source.prepare) return "busy";
++  const duplicateText = !incoming.text || local.text === incoming.text || local.text.endsWith("\n\n" + incoming.text);
++  const merged = combine(local, duplicateText ? { ...incoming, text: "" } : incoming);
++  if (same(local, merged)) return "duplicate";
++  if (merged.text.length > 32768) return "tooLong";
++  if (!validDraft(merged.text, merged.attachments)) return "invalid";
++  try {
++    const commit = await source.prepare(merged, request.signal);
++    const live = source.read();
++    if (request.signal.aborted || !live || !same(local, live) || local.stamp !== live.stamp) {
++      request.abort();
++      return "busy";
++    }
++    commit(local.stamp);
++    return "added";
++  } catch {
++    request.abort();
++    return "expired";
++  }
++}
++
++export type DraftStatus =
++  | { state: "offline" | "syncing" | "synced" | "paused" | "limit" }
++  | { state: "conflict"; local: DraftContent; remote: SharedDraft; canCombine: boolean };
++export type DraftChoice = "local" | "remote" | "both";
++export type DraftWriter = (input: DraftWrite) => Promise<SharedDraft | null>;
++
++export function draftBase(remote: SharedDraft): DraftStamp {
++  return {
++    version: remote.version,
++    digest: digest(remote),
++    ...(remote.attachments?.length ? { hasAttachments: true } : {}),
++  };
++}
++
++function clearing(threadId: ThreadId, base: DraftStamp, editId: string): DraftWrite {
++  return {
++    threadId,
++    version: base.version,
++    text: "",
++    editId,
++    ...(base.pending ? { afterEdit: base.pending } : {}),
++    ...(base.hasAttachments ? { attachments: [] } : {}),
++  };
++}
++
++// Called only after startTurn acknowledges the message. The composer may already
++// contain the next prompt, or its screen may have unmounted. Never reset its text.
++export async function deliveredDraft(
++  threadId: ThreadId,
++  editId: string,
++  sent: DraftStamp,
++  current: () => DraftStamp | undefined,
++  save: (stamp: DraftStamp) => void,
++  write: DraftWriter,
++) {
++  const live = current();
++  if (!live || live.version !== sent.version || live.delivered) return;
++  save({ ...sent, delivered: editId });
++  const reply = await write(clearing(threadId, sent, editId)).catch(() => null);
++  if (reply?.editId === editId && current()?.delivered === editId) save(draftBase(reply));
++}
++
++export function createDraftSync(
++  threadId: ThreadId,
++  source: DraftSource,
++  write: DraftWriter,
++  show: (status: DraftStatus) => void,
++) {
++  let remote: SharedDraft | null = null;
++  let status: DraftStatus = { state: "syncing" };
++  let active = false;
++  let writing = false;
++  let updating = false;
++  let failed = false;
++  let timer: ReturnType<typeof setTimeout> | undefined;
++  let unsubscribe: (() => void) | undefined;
++  let observed: DraftLocal | null = null;
++  let loading: AbortController | undefined;
++
++  function display(next: DraftStatus) {
++    if (status.state === next.state && next.state !== "conflict") return;
++    status = next;
++    show(next);
++  }
++  function save(stamp: DraftStamp, text?: string) {
++    updating = true;
++    try {
++      source.save(stamp, text);
++      observed = source.read();
++    } finally {
++      updating = false;
++    }
++  }
++  function accept(next: SharedDraft) {
++    if (!remote || next.version >= remote.version) remote = next;
++  }
++  function send(input: DraftWrite) {
++    writing = true;
++    display({ state: "syncing" });
++    void write(input)
++      .catch(() => null)
++      .then((reply) => {
++        writing = false;
++        if (!active) return;
++        if (reply) accept(reply);
++        failed = !reply;
++        reconcile();
++      });
++  }
++  function apply(local: DraftLocal, head: SharedDraft, content: DraftContent) {
++    if (!local.attachments?.length && !content.attachments?.length) {
++      save(draftBase(head), content.text);
++      return reconcile(true);
++    }
++    if (!source.prepare) return display({ state: "paused" });
++    const request = new AbortController();
++    loading = request;
++    display({ state: "syncing" });
++    void source
++      .prepare(content, request.signal)
++      .then((commit) => {
++        if (request.signal.aborted) return;
++        const live = source.read();
++        if (
++          !active ||
++          remote !== head ||
++          !live ||
++          local.stamp !== live.stamp ||
++          !same(live, local)
++        ) {
++          request.abort();
++          reconcile();
++          return;
++        }
++        loading = undefined;
++        updating = true;
++        try {
++          commit(draftBase(head));
++        } finally {
++          updating = false;
++        }
++        reconcile(true);
++      })
++      .catch(() => {
++        if (request.signal.aborted) return;
++        request.abort();
++        loading = undefined;
++        failed = true;
++        reconcile();
++      });
++  }
++  function reconcile(flush = false): void {
++    if (!active || updating) return;
++    loading?.abort();
++    loading = undefined;
++    clearTimeout(timer);
++    const local = source.read();
++    observed = local;
++    if (!local) return display({ state: "paused" });
++    if (local.text.length > 32768) return display({ state: "limit" });
++    if (!validDraft(local.text, local.attachments)) return display({ state: "paused" });
++    if (!remote || writing) return display({ state: "syncing" });
++    const { text, stamp } = local;
++    // The send path commits an acknowledged clear directly to the local store.
++    // Its stream notification may still be in transit when the next edit arrives.
++    if (stamp && remote.version < stamp.version && stamp.digest === draftDigest("")) {
++      remote = { version: stamp.version, text: "", editId: null };
++    }
++    const head = remote;
++    if (!validDraft(head.text, head.attachments)) return display({ state: "paused" });
++    if (failed) {
++      timer = setTimeout(() => {
++        failed = false;
++        reconcile();
++      }, 2000);
++      return display({ state: "offline" });
++    }
++    if (stamp && head.version < stamp.version) return display({ state: "syncing" });
++    if (stamp?.delivered) {
++      // Retry a lost delivery acknowledgement only against its original base or its own in-flight edit.
++      if (
++        stamp.version === head.version ||
++        (stamp.version + 1 === head.version && stamp.pending === head.editId)
++      ) {
++        const input = clearing(threadId, stamp, stamp.delivered);
++        if (flush) send(input);
++        else timer = setTimeout(() => reconcile(true), 500);
++        return display({ state: "syncing" });
++      }
++      if (empty(local)) return apply(local, head, head);
++      if (head.editId === stamp.delivered) {
++        save(draftBase(head));
++        return reconcile();
++      }
++    }
++    if (same(local, head)) {
++      if (
++        !stamp ||
++        stamp.version !== head.version ||
++        stamp.pending ||
++        stamp.delivered ||
++        stamp.digest !== digest(local) ||
++        !!stamp.hasAttachments !== !!local.attachments?.length
++      ) {
++        save(draftBase(head));
++      }
++      return display({ state: "synced" });
++    }
++    const own =
++      stamp?.pending && stamp.pending === head.editId && stamp.version + 1 === head.version;
++    if (
++      (!stamp && empty(local)) ||
++      (stamp &&
++        !own &&
++        !stamp.delivered &&
++        digest(local) === stamp.digest &&
++        head.version > stamp.version)
++    ) {
++      return apply(local, head, head);
++    }
++    if (
++      !own &&
++      (!stamp
++        ? head.version !== 0
++        : stamp.version !== head.version || stamp.digest !== digest(head))
++    ) {
++      const both = combine(local, head);
++      return display({
++        state: "conflict",
++        local,
++        remote: head,
++        canCombine: validDraft(both.text, both.attachments),
++      });
++    }
++    if (!stamp || own) save(draftBase(head));
++    display({ state: "syncing" });
++    if (!flush) {
++      timer = setTimeout(() => reconcile(true), 350);
++      return;
++    }
++    const editId = source.newId();
++    const withFiles = !!(local.attachments?.length || head.attachments?.length);
++    save({ ...draftBase(head), pending: editId, ...(withFiles ? { hasAttachments: true } : {}) });
++    send({
++      version: head.version,
++      threadId,
++      text,
++      editId,
++      ...(withFiles ? { attachments: local.attachments ?? [] } : {}),
++    });
++  }
++  function changed() {
++    if (updating) return;
++    const next = source.read();
++    if (observed === next) return;
++    if (!observed || !next || observed.stamp !== next.stamp || !same(observed, next)) reconcile();
++  }
++  return {
++    start() {
++      active = true;
++      unsubscribe = source.subscribe(changed);
++      reconcile();
++      return () => {
++        // Commit the last edit on navigation, before the composer callback is detached.
++        if (active && !loading && !failed && !writing && status.state === "syncing")
++          reconcile(true);
++        active = false;
++        loading?.abort();
++        clearTimeout(timer);
++        unsubscribe?.();
++      };
 +    },
-     "./work-log/turn-activity": {
-       "types": "./src/work-log/turnActivity.ts",
-       "default": "./src/work-log/turnActivity.ts"
++    refresh: changed,
++    receive(next: SharedDraft) {
++      if (!active || (remote && next.version <= remote.version)) return;
++      accept(next);
++      failed = false;
++      reconcile();
++    },
++    resolve(choice: DraftChoice, conflict: DraftStatus) {
++      const live = source.read();
++      if (
++        !active ||
++        !live ||
++        conflict.state !== "conflict" ||
++        conflict !== status ||
++        !same(live, conflict.local) ||
++        remote !== conflict.remote
++      )
++        return;
++      if (choice === "local") {
++        save(draftBase(remote));
++        return reconcile(true);
++      }
++      if (choice === "both" && !conflict.canCombine) return;
++      apply(live, remote, choice === "remote" ? remote : combine(live, remote));
++    },
++  };
++}
+--- a/packages/client-runtime/src/operations/commands.ts
++++ b/packages/client-runtime/src/operations/commands.ts
+@@ -149,6 +149,7 @@
+ }
+
+ export interface VisitThreadInput extends ThreadCommandInput {
++  readonly acknowledgedRunId?: RunId;
+   readonly visitedAt: string;
+   /** Counts toward search frecency; `searchQuery` is the palette query that picked it. */
+   readonly opened?: boolean;
+@@ -881,6 +882,7 @@
+     commandId: yield* allocateCommandId(input),
+     threadId: input.threadId,
+     visitedAt: input.visitedAt,
++    ...(input.acknowledgedRunId ? { acknowledgedRunId: input.acknowledgedRunId } : {}),
+     ...(input.opened ? { opened: true } : {}),
+     ...(input.searchQuery ? { searchQuery: input.searchQuery } : {}),
+   });
 --- /dev/null
 +++ b/packages/client-runtime/src/progress.test.ts
-@@ -0,0 +1,706 @@
+@@ -0,0 +1,828 @@
++import { activityCommandLabel } from "./work-log/turnActivity.ts";
++import { scopedThreadKey } from "./environment/scoped.ts";
 +import { DateTime } from "effect";
 +import { describe, expect, it, vi, onTestFinished } from "vite-plus/test";
-+import {
-+  ThreadId,
-+  type SharedDraft,
-+  MessageId,
-+  RunId,
-+  defaultProgressPreferences,
-+  quietCompletion,
-+  DEFAULT_SERVER_SETTINGS,
-+} from "@t3tools/contracts";
++import { ThreadId, MessageId, RunId } from "@t3tools/contracts/baseSchemas";
++import { type SharedDraft } from "@t3tools/contracts/rpc";
++import { defaultProgressPreferences, quietCompletion, DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 +import type { EnvironmentThreadShell, ThreadStructure } from "./state/models.ts";
 +import {
 +  activityStart,
@@ -44,10 +455,13 @@
 +  threadLabel,
 +  readingPosition,
 +  receiveTransfer,
++  appendHandoff,
 +  createDraftSync,
 +  draftBase,
 +  deliveredDraft,
 +  type DraftStamp,
++  type DraftLocal,
++  type DraftSource,
 +  type DraftWriter,
 +  type DraftStatus,
 +} from "./progress.ts";
@@ -114,6 +528,115 @@
 +    };
 +  }
 +  const settle = () => vi.advanceTimersByTimeAsync(400);
++  const photo = { type: "image", id: "pending-41234567-1234-4321-aaaa-333333333333",
++    name: "photo.png", mimeType: "image/png", sizeBytes: 128 } as const;
++  const report = { type: "file", id: "pending-41234567-1234-4321-aaaa-222222222222-pdf",
++    name: "report.pdf", mimeType: "application/pdf", sizeBytes: 64 } as const;
++  function withFiles() {
++    vi.useFakeTimers();
++    const local: { -readonly [K in keyof DraftLocal]: DraftLocal[K] } = { text: "", stamp: undefined };
++    const write = vi.fn<DraftWriter>(async ({ text, attachments, version, editId }) =>
++      ({ text, version: version + 1, editId, ...(attachments ? { attachments } : {}) }));
++    const prepare = vi.fn<NonNullable<DraftSource["prepare"]>>(async (content) => (stamp) => {
++      Object.assign(local, { stamp, text: content.text, attachments: content.attachments ?? [] });
++    });
++    let status: DraftStatus = { state: "syncing" };
++    let id = 0;
++    const source: DraftSource = {
++      read: () => ({ ...local }), newId: () => "edit" + ++id,
++      subscribe: () => () => {}, prepare,
++      save: (stamp, text) => Object.assign(local, { stamp, text: text ?? local.text }),
++    };
++    const sync = createDraftSync(threadId, source, write, (value) => { status = value; });
++    const stop = sync.start();
++    onTestFinished(() => { stop(); vi.clearAllTimers(); vi.useRealTimers(); });
++    return { ...sync, local, write, prepare, stop, status: () => status };
++  }
++  it("keeps the local editor and deduplicates handoff files without creating a sync version", async () => {
++    let local: DraftLocal = { text: "local", stamp: undefined, attachments: [photo] };
++    const source: DraftSource = {
++      read: () => local, newId: () => "unused", save: vi.fn(), subscribe: () => () => {},
++      prepare: async (content) => (stamp) => { local = { ...content, stamp }; },
++    };
++    const mixed = { text: "remote", attachments: [photo, report] };
++    expect(await appendHandoff(source, mixed, new AbortController())).toBe("added");
++    expect(local).toEqual({ text: "local\n\nremote", attachments: [photo, report], stamp: undefined });
++    expect(await appendHandoff(source, mixed, new AbortController())).toBe("duplicate");
++    const controller = new AbortController();
++    const pending = appendHandoff(source, { text: "new", attachments: [report] }, controller);
++    local = { ...local, text: "changed" };
++    expect(await pending).toBe("busy");
++    expect(controller.signal.aborted).toBe(true);
++    expect(local.text).toBe("changed");
++    expect(await appendHandoff({ ...source, prepare: async () => { throw new Error("gone"); } },
++      mixed, new AbortController())).toBe("expired");
++    expect(local.text).toBe("changed");
++  });
++  it("publishes attachment-only edits, resolves conflicts by id and observes a peer clear", async () => {
++    const device = withFiles();
++    device.receive(snapshot(0, ""));
++    device.local.attachments = [photo];
++    device.refresh();
++    await settle();
++    expect(device.write.mock.lastCall?.[0]).toMatchObject({ attachments: [photo], text: "", version: 0 });
++    device.local.attachments = [photo, report];
++    device.refresh();
++    device.receive({ ...snapshot(2, "other"), attachments: [photo] });
++    const conflict = device.status();
++    expect(conflict.state).toBe("conflict");
++    device.resolve("both", conflict);
++    await settle();
++    expect(device.write.mock.lastCall?.[0]).toMatchObject({ text: "other", attachments: [photo, report], version: 2 });
++    device.receive(snapshot(4, ""));
++    await settle();
++    expect(device.local).toMatchObject({ text: "", attachments: [], stamp: { version: 4 } });
++    expect(device.write).toHaveBeenCalledTimes(2);
++  });
++  it("does not replace an editor changed or unmounted during a download", async () => {
++    const device = withFiles();
++    device.receive({ ...snapshot(1, ""), attachments: [photo] });
++    device.local.text = "typing";
++    device.refresh();
++    await settle();
++    expect(device.prepare.mock.calls[0]?.[1].aborted).toBe(true);
++    expect(device.local.text).toBe("typing");
++    expect(device.status().state).toBe("conflict");
++    device.resolve("remote", device.status());
++    device.stop();
++    await settle();
++    expect(device.prepare.mock.calls[1]?.[1].aborted).toBe(true);
++    expect(device.local.text).toBe("typing");
++    expect(device.write).not.toHaveBeenCalled();
++  });
++  it("keeps both local fields intact on download failure and retries the latest snapshot", async () => {
++    const device = withFiles();
++    device.prepare.mockRejectedValueOnce(new Error("offline"));
++    device.receive({ ...snapshot(1, "first"), attachments: [photo] });
++    await settle();
++    expect(device.status().state).toBe("offline");
++    expect(device.local.text).toBe("");
++    device.receive({ ...snapshot(2, "second"), attachments: [report] });
++    await settle();
++    expect(device.local).toMatchObject({ text: "second", attachments: [report] });
++    expect(device.write).not.toHaveBeenCalled();
++  });
++  it("blocks unbound context links and enforces the combined image budget", async () => {
++    const device = withFiles();
++    device.receive(snapshot(0, ""));
++    device.local.text = "[leak](t3-context://v1/file/file_missing)";
++    device.local.attachments = [report];
++    device.refresh();
++    await settle();
++    expect(device.status().state).toBe("paused");
++    device.local.text = "";
++    device.local.attachments = Array.from({ length: 9 }, (_, index) => ({
++      ...photo, id: photo.id.slice(0, -1) + index, sizeBytes: 10 * 1024 * 1024,
++    }));
++    device.refresh();
++    await settle();
++    expect(device.status().state).toBe("paused");
++    expect(device.write).not.toHaveBeenCalled();
++  });
 +  it("replaces the complete prompt without echo or duplicate and resumes the last base", async () => {
 +    const device = setup();
 +    device.receive(snapshot(1, "ABC"));
@@ -296,6 +819,22 @@
 +    } as unknown as ThreadStructure,
 +    run,
 +  );
++
++it("summarizes multiline and long commands without losing the final argument", () => {
++  expect(activityCommandLabel("pwd")).toBe("pwd");
++  expect(activityCommandLabel("echo start\r\n\r\nexit 3\r\n")).toBe("3 lines · echo start … exit 3");
++  const label = activityCommandLabel("rg " + "🔎".repeat(100) + " --fixed-strings");
++  expect(label).toMatch(/^rg .* … .* --fixed-strings$/);
++  expect(label).not.toMatch(/[\ud800-\udfff]/u);
++});
++
++it("keeps the latest revision per execution, preserving reruns of the same command", () => {
++  const start = { ...base, threadId: "t" };
++  const ended = { ...start, updatedAt: time(3000), status: "failed", exitCode: 7 };
++  const stats = data(start, ended, start, { ...base, id: "retry" });
++  expect(stats.commands).toBe("2");
++  expect(stats.log).toEqual([ended, { ...base, id: "retry" }]);
++});
 +
 +describe("Turn report", () => {
 +  const previous = {
@@ -574,7 +1113,7 @@
 +  expect(sections.map((section) => section.rows.length)).toEqual([1, 1, 1]);
 +});
 +
-+it("uses the same page for rendering and marking results across groups", () => {
++it("only marks visible successful results in a batch", () => {
 +  const row = (status: string, index: number) =>
 +    ({
 +      id: status + index,
@@ -597,28 +1136,26 @@
 +    [5, 7],
 +    [5, 7],
 +  ]);
-+  expect(first.unread).toEqual([...first.groups[1]!.rows, ...first.groups[2]!.rows]);
++  expect(first.unread).toEqual(first.groups[2]!.rows);
 +  expect(first.unread.map((r) => r.id)).toEqual([
-+    "failed0",
-+    "failed1",
-+    "failed2",
-+    "failed3",
-+    "failed4",
 +    "completed0",
 +    "completed1",
 +    "completed2",
 +    "completed3",
 +    "completed4",
 +  ]);
++  const pinned = new Map(first.groups.flatMap((group) => group.rows).map((r, i) => [
++    scopedThreadKey({ environmentId: r.environmentId, threadId: r.id }), i,
++  ]));
++  const fresh = { ...row("completed", 9), updatedAt: "2030-01-01T00:00:00Z" };
++  expect(catchUpPage([fresh, ...rows], 5, pinned).unread).toEqual(first.unread);
 +  const expanded = catchUpPage(rows, 10);
 +  expect(expanded.more).toBe(false);
-+  expect(expanded.unread).toHaveLength(14);
++  expect(expanded.unread).toHaveLength(7);
 +  const afterVisit = rows.map((r) =>
 +    first.unread.includes(r) ? { ...r, lastVisitedAt: begin } : r,
 +  );
 +  expect(catchUpPage(afterVisit, 5).unread.map((r) => r.id)).toEqual([
-+    "failed5",
-+    "failed6",
 +    "completed5",
 +    "completed6",
 +  ]);
@@ -722,18 +1259,14 @@
 +});
 --- /dev/null
 +++ b/packages/client-runtime/src/progress.ts
-@@ -0,0 +1,397 @@
-+import { formatActivityDuration as duration } from "./work-log/turnActivity.ts";
+@@ -0,0 +1,404 @@
++import { formatActivityDuration as duration, uniqueExecutions } from "./work-log/turnActivity.ts";
++import { scopedThreadKey } from "./environment/scoped.ts";
 +import { commandProgress } from "@t3tools/shared/toolOutput";
-+import {
-+  isListedThreadLineage,
-+  quietCompletion,
-+  type MessageId,
-+  type OrchestrationV2TurnItem,
-+  type ProgressPreferences,
-+  type ProgressTransfer,
-+  type RunId,
-+} from "@t3tools/contracts";
++import { isListedThreadLineage, type OrchestrationV2TurnItem } from "@t3tools/contracts/orchestrationV2";
++import { quietCompletion, type ProgressPreferences } from "@t3tools/contracts/settings";
++import { type MessageId, type RunId } from "@t3tools/contracts/baseSchemas";
++import { type ProgressTransfer } from "@t3tools/contracts/rpc";
 +import { noOutputDeadline, turnProgressSince } from "@t3tools/shared/turnProgress";
 +import type { EnvironmentThreadShell, ThreadStructure } from "./state/models.ts";
 +
@@ -820,9 +1353,12 @@
 +}
 +
 +export function report(p: ThreadStructure, run: Run, history?: ReportHistory) {
-+  const entries = p.turnItems
-+    .filter((item) => item.runId === run.id && !item.toolNonExecutionKind)
-+    .sort((a, b) => a.ordinal - b.ordinal);
++  const entries = uniqueExecutions(
++    p.turnItems
++      .filter((item) => item.runId === run.id && !item.toolNonExecutionKind)
++      .sort((a, b) => a.ordinal - b.ordinal),
++    (item) => item.type === "command_execution" ? item : undefined,
++  );
 +  const commands = entries.filter((item) => item.type === "command_execution");
 +  const calls = entries.filter((item) => tools.has(item.type));
 +  const pending = entries.some(
@@ -966,7 +1502,7 @@
 +  );
 +}
 +
-+function needsInput(thread: EnvironmentThreadShell) {
++export function needsInput(thread: EnvironmentThreadShell) {
 +  return (
 +    thread.hasPendingApprovals ||
 +    thread.hasPendingUserInput ||
@@ -1058,16 +1594,24 @@
 +  return sections;
 +}
 +
-+export function catchUpPage(threads: readonly EnvironmentThreadShell[], limit: number) {
-+  const groups = catchUp(threads).map(({ title, rows }) => ({
-+    title,
-+    total: rows.length,
-+    rows: rows.slice(0, limit),
-+  }));
++export function catchUpPage(
++  threads: readonly EnvironmentThreadShell[],
++  limit: number,
++  order?: ReadonlyMap<string, number>,
++) {
++  const groups = catchUp(threads).map(({ title, rows }) => {
++    if (order?.size) {
++      const rank = (row: EnvironmentThreadShell) => order.get(scopedThreadKey({environmentId: row.environmentId, threadId: row.id})) ?? Infinity;
++      rows.sort((a, b) => rank(a) - rank(b));
++    }
++    return { title, total: rows.length, rows: rows.slice(0, limit) };
++  });
 +  return {
 +    groups,
 +    count: groups.reduce((n, group) => n + group.total, 0),
-+    unread: groups.flatMap(({ rows }) => rows.filter((row) => resultVisit(row) !== null)),
++    unread: groups.flatMap(({ title, rows }) =>
++      title === "Completed" ? rows.filter((row) => resultVisit(row) !== null) : [],
++    ),
 +    more: groups.some((group) => group.total > group.rows.length),
 +  };
 +}
@@ -1120,9 +1664,40 @@
 +  }
 +  return undefined;
 +}
+--- a/packages/client-runtime/src/state/environmentThreads.ts
++++ b/packages/client-runtime/src/state/environmentThreads.ts
+@@ -320,8 +320,15 @@
+   );
+ }
+
++function hasActiveRun(thread: OrchestrationV2ThreadProjection): boolean {
++  return thread.runs.some(
++    (run) => run.status === "preparing" || run.status === "starting" || run.status === "running",
++  );
++}
++
+ function cachedThreadState(value: EnvironmentThreadState): EnvironmentThreadState {
+-  const live = value.status === "live" && Option.isSome(value.data);
++  // A retained running projection cannot confirm that a command is idle.
++  const live = value.status === "live" && Option.isSome(value.data) && !hasActiveRun(value.data.value);
+   return {
+     ...value,
+     data: Option.map(value.data, restoreCachedProjectionVisibility),
+@@ -1921,7 +1928,10 @@
+           Effect.gen(function* () {
+             const latest = yield* SubscriptionRef.get(state);
+             const sequence = yield* SubscriptionRef.get(lastSequence);
+-            const canResume = Option.isSome(latest.data) && !(yield* Ref.get(forceSnapshot));
++            // A side chat can finish while only its parent is subscribed.
++            const canResume = Option.isSome(latest.data) &&
++              !(latest.data.value.thread.lineage.sideChat && hasActiveRun(latest.data.value)) &&
++              !(yield* Ref.get(forceSnapshot));
+             yield* Ref.set(resuming, canResume);
+             const acceptBoundedSnapshot = yield* Ref.get(acceptsBoundedSocketSnapshots);
+             const acceptTextDeltas = (yield* Ref.get(deltaResyncs)) < MAX_TEXT_DELTA_RESYNCS;
 --- a/packages/client-runtime/src/state/models.ts
 +++ b/packages/client-runtime/src/state/models.ts
-@@ -206,8 +206,11 @@
+@@ -232,8 +232,11 @@
    readonly workflowRun: OrchestrationV2ThreadShell["workflowRun"] | null;
    readonly activeProviderThreadId: OrchestrationV2ThreadShell["activeProviderThreadId"];
    readonly latestRun: ThreadRunSummary | null;
@@ -1134,7 +1709,7 @@
    readonly latestUserMessageAt: string | null;
    readonly latestUserAuthoredMessageAt?: string | null;
    readonly hasPendingApprovals: boolean;
-@@ -345,6 +348,7 @@
+@@ -399,6 +402,7 @@
      environmentId,
      id: thread.id,
      projectId: thread.projectId,
@@ -1142,7 +1717,7 @@
      title:
        thread.lineage.relationshipToParent === "subagent"
          ? formatSubagentDisplayTitle(thread.title)
-@@ -372,6 +376,8 @@
+@@ -427,6 +431,8 @@
      latestRun,
      runtime,
      blockedOnThreadWait: thread.blockedOnThreadWait ?? false,
@@ -1153,10 +1728,19 @@
        ? {}
 --- a/packages/client-runtime/src/state/server.ts
 +++ b/packages/client-runtime/src/state/server.ts
-@@ -1590,6 +1590,23 @@
- 
+@@ -1592,6 +1592,32 @@
    return {
      configValueAtom,
+     skillMentionsAtom,
++    subscribeDashboard: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
++      label: "environment-data:server:subscribe-dashboard",
++      tag: WS_METHODS.subscribeDashboard,
++      idleTtlMs: 0,
++    }),
++    changeDashboard: createEnvironmentRpcCommand(runtime, {
++      label: "environment-data:server:change-dashboard",
++      tag: WS_METHODS.changeDashboard,
++    }),
 +    subscribeDraft: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
 +      label: "environment-data:server:subscribe-draft",
 +      tag: WS_METHODS.subscribeDraft,
@@ -1179,7 +1763,7 @@
        tag: WS_METHODS.serverRunStorageCleanup,
 --- a/packages/client-runtime/src/state/threadShell.test.ts
 +++ b/packages/client-runtime/src/state/threadShell.test.ts
-@@ -303,7 +303,7 @@
+@@ -477,7 +477,7 @@
    });
 
    it("rolls a side chat's questions and approvals up to its parent row", () => {
@@ -1188,7 +1772,7 @@
      const root = v2ThreadShell;
      const sideChat = {
        ...root,
-@@ -321,6 +321,7 @@
+@@ -495,6 +495,7 @@
      const request = { id: RuntimeRequestId.make("ask"), createdAt: v2Now };
      const parentRef = { environmentId, threadId: root.id };
      const parent = threads.threadShellAtom(parentRef);
@@ -1196,7 +1780,7 @@
      const inputs = threads.childThreadInputsAtom(parentRef);
      const disposeParent = registry.mount(parent);
      const disposeInputs = registry.mount(inputs);
-@@ -345,6 +346,7 @@
+@@ -519,6 +520,7 @@
        });
 
      withRequest("user_input");
@@ -1204,7 +1788,7 @@
      expect(registry.get(parent)?.pendingSubagentRequest).toBe("user_input");
      expect(childThreadInputsTitle(registry.get(inputs))).toBe("Side chat needs input");
      expect(registry.get(threads.navigationThreadShellsAtom).map((thread) => thread.id)).toEqual([
-@@ -355,6 +357,7 @@
+@@ -529,6 +531,7 @@
      expect(registry.get(parent)?.pendingSubagentRequest).toBe("user_input");
 
      withRequest("command");
@@ -1212,7 +1796,7 @@
      expect(registry.get(parent)?.pendingSubagentRequest).toBe("approval");
      expect(childThreadInputsTitle(registry.get(inputs))).toBe("Side chat needs approval");
 
-@@ -376,6 +379,7 @@
+@@ -550,6 +553,7 @@
        ...v2ShellSnapshot,
        threads: [root, sideChat, helper],
      });
@@ -1220,7 +1804,7 @@
      expect(registry.get(parent)?.pendingSubagentRequest).toBe("approval");
      expect(
        registry.get(sideChats).map((thread) => [thread.id, thread.pendingSubagentRequest]),
-@@ -385,6 +389,20 @@
+@@ -559,6 +563,20 @@
      expect(registry.get(parent)?.pendingSubagentRequest).toBeNull();
      expect(registry.get(sideChats).map((thread) => thread.pendingSubagentRequest)).toEqual([null]);
      expect(registry.get(inputs)).toEqual([]);
@@ -1243,25 +1827,34 @@
      disposeInputs();
 --- a/packages/client-runtime/src/state/threadShell.ts
 +++ b/packages/client-runtime/src/state/threadShell.ts
-@@ -187,6 +187,7 @@
-  */
- function pendingSubagentRequestsByThread(
-   threads: ReadonlyArray<OrchestrationV2ThreadShell>,
-+  includeSideChats: boolean,
-   delegated: ReadonlyArray<{
+@@ -245,6 +245,7 @@
      readonly parentThreadId: ThreadId;
      readonly request: RolledUpRequest;
-@@ -212,6 +213,7 @@
+   }> = [],
++  includeSideChats = true,
+ ): ReadonlyMap<ThreadId, RolledUpRequest> {
+   const requests = new Map<ThreadId, RolledUpRequest>();
+   let byId: ReadonlyMap<ThreadId, OrchestrationV2ThreadShell> | undefined;
+@@ -267,6 +268,7 @@
    for (const child of threads) {
      const parentId = child.lineage.parentThreadId;
      if (child.lineage.sideChat === true) {
 +      if (!includeSideChats) continue;
        const request = sideChatRequest(child);
-       if (parentId !== null && request !== null && requests.get(parentId) !== "approval") {
-         requests.set(parentId, request);
-@@ -447,83 +449,92 @@
-     }).pipe(Atom.withLabel(`environment-side-chats-by-parent:${environmentId}`)),
-   );
+       if (parentId !== null && request !== null) {
+         requests.set(parentId, stronger(requests.get(parentId), request));
+@@ -605,7 +607,7 @@
+     }
+     // A reconnect flips the phase of every environment at once. Idle rows keep their
+     // identity, or each flip rebuilds every list holding them once per row.
+-    if (connectionPhase === undefined || !threadFollowsConnection(value)) return value;
++    if (connectionPhase === undefined || (!thread.lineage.sideChat && !threadFollowsConnection(value))) return value;
+     const phasedKey = `${key}:${connectionPhase}`;
+     let phased = byEnvironment.get(phasedKey);
+     if (phased === undefined) {
+@@ -750,113 +752,121 @@
+     }).pipe(Atom.withLabel(`environment-side-chats-by-parent:${environmentId}`));
+   });
 
 -  // What an environment's own subagents ask. Kept apart from the tasks other
 -  // environments run for it, so two environments delegating to each other
@@ -1275,13 +1868,38 @@
 -      return next;
 -    }).pipe(Atom.withLabel(`environment-local-subagent-requests:${environmentId}`));
 -  });
--
++  // A side chat gets its own alert; sidebar requests also roll up to the parent.
++  const makeRequestAtoms = (includeSideChats: boolean) => {
++    // What an environment's own subagents ask. Kept apart from the tasks other
++    // environments run for it, so two environments delegating to each other
++    // never read each other's totals.
++    const localSubagentRequestsAtom = Atom.family((environmentId: EnvironmentId) => {
++      let previous: ReadonlyMap<ThreadId, RolledUpRequest> = EMPTY_SUBAGENT_REQUESTS;
++      return Atom.make((get) => {
++        const next = pendingSubagentRequestsByThread(
++          get(environmentThreadsAtom(environmentId)), [], includeSideChats,
++        );
++        if (sameRequests(previous, next)) return previous;
++        previous = next;
++        return next;
++      }).pipe(Atom.withLabel(`environment-local-subagent-requests:${environmentId}`));
++    });
+
 -  // Flags for environments whose threads delegated tasks, counting what each task
 -  // or anything it delegated on asks. Each pass settles one more hop of a chain;
 -  // flags only grow, so environments delegating to each other settle too.
+-  const EMPTY_DELEGATED_REQUESTS: ReadonlyMap<
+-    EnvironmentId,
+-    ReadonlyMap<ThreadId, RolledUpRequest>
+-  > = new Map();
+-  let previousDelegatedRequests = EMPTY_DELEGATED_REQUESTS;
 -  const delegatedSubagentRequestsAtom = Atom.make((get) => {
 -    const tasksByDelegator = new Map<
--      EnvironmentId,
++    // Flags for environments whose threads delegated tasks, counting what each task
++    // or anything it delegated on asks. Each pass settles one more hop of a chain;
++    // flags only grow, so environments delegating to each other settle too.
++    const EMPTY_DELEGATED_REQUESTS: ReadonlyMap<
+       EnvironmentId,
 -      Array<{
 -        readonly runsIn: EnvironmentId;
 -        readonly thread: OrchestrationV2ThreadShell;
@@ -1298,67 +1916,24 @@
 -        else tasks.push(task);
 -      }
 -    }
+-    if (tasksByDelegator.size === 0) {
+-      previousDelegatedRequests = EMPTY_DELEGATED_REQUESTS;
+-      return previousDelegatedRequests;
+-    }
 -    let flags = new Map<EnvironmentId, ReadonlyMap<ThreadId, RolledUpRequest>>();
 -    const requestsOf = (environmentId: EnvironmentId) =>
 -      flags.get(environmentId) ?? get(localSubagentRequestsAtom(environmentId));
--    for (let changed = tasksByDelegator.size > 0; changed;) {
+-    for (let changed = true; changed;) {
 -      changed = false;
 -      const next = new Map(flags);
 -      for (const [environmentId, tasks] of tasksByDelegator) {
 -        const delegated = tasks.flatMap(({ runsIn, thread, parentThreadId }) => {
--          const own = rolledUpRequest(thread, subagentRequest(thread));
--          const nested = requestsOf(runsIn).get(thread.id);
--          const request = own === "approval" ? own : (nested ?? own);
--          return request === null ? [] : [{ parentThreadId, request }];
--        });
--        if (delegated.length === 0) continue;
--        const requests = pendingSubagentRequestsByThread(
-+  // Desktop alerts observe each side chat directly, while sidebar flags include their requests.
-+  const makeRequestAtoms = (includeSideChats: boolean) => {
-+    // What an environment's own subagents ask. Kept apart from the tasks other
-+    // environments run for it, so two environments delegating to each other
-+    // never read each other's totals.
-+    const localSubagentRequestsAtom = Atom.family((environmentId: EnvironmentId) => {
-+      let previous: ReadonlyMap<ThreadId, RolledUpRequest> = EMPTY_SUBAGENT_REQUESTS;
-+      return Atom.make((get) => {
-+        const next = pendingSubagentRequestsByThread(
-           get(environmentThreadsAtom(environmentId)),
--          delegated,
-+          includeSideChats,
-         );
--        if (sameRequests(requestsOf(environmentId), requests)) continue;
--        next.set(environmentId, requests);
--        changed = true;
--      }
--      flags = next;
--    }
--    return flags;
--  }).pipe(Atom.withLabel("environment-delegated-subagent-requests"));
--
--  const pendingSubagentRequestsAtom = Atom.family((environmentId: EnvironmentId) => {
--    let previous: ReadonlyMap<ThreadId, PendingSubagentRequest> = EMPTY_SUBAGENT_REQUESTS;
--    return Atom.make((get) => {
--      const rolledUp =
--        get(delegatedSubagentRequestsAtom).get(environmentId) ??
--        get(localSubagentRequestsAtom(environmentId));
--      const next = new Map<ThreadId, PendingSubagentRequest>();
--      for (const [threadId, request] of rolledUp) {
--        next.set(threadId, request === "user_only_input" ? "user_input" : request);
--      }
--      if (sameRequests(previous, next)) return previous;
--      previous = next;
--      return next;
--    }).pipe(Atom.withLabel(`environment-pending-subagent-requests:${environmentId}`));
--  });
-+        if (sameRequests(previous, next)) return previous;
-+        previous = next;
-+        return next;
-+      }).pipe(Atom.withLabel(`environment-local-subagent-requests:${environmentId}`));
-+    });
-+
-+    // Flags for environments whose threads delegated tasks, counting what each task
-+    // or anything it delegated on asks. Each pass settles one more hop of a chain;
-+    // flags only grow, so environments delegating to each other settle too.
+-          const request = stronger(
+-            requestsOf(runsIn).get(thread.id),
+-            rolledUpRequest(thread, subagentRequest(thread)),
++      ReadonlyMap<ThreadId, RolledUpRequest>
++    > = new Map();
++    let previousDelegatedRequests = EMPTY_DELEGATED_REQUESTS;
 +    const delegatedSubagentRequestsAtom = Atom.make((get) => {
 +      const tasksByDelegator = new Map<
 +        EnvironmentId,
@@ -1378,31 +1953,99 @@
 +          else tasks.push(task);
 +        }
 +      }
++      if (tasksByDelegator.size === 0) {
++        previousDelegatedRequests = EMPTY_DELEGATED_REQUESTS;
++        return previousDelegatedRequests;
++      }
 +      let flags = new Map<EnvironmentId, ReadonlyMap<ThreadId, RolledUpRequest>>();
 +      const requestsOf = (environmentId: EnvironmentId) =>
 +        flags.get(environmentId) ?? get(localSubagentRequestsAtom(environmentId));
-+      for (let changed = tasksByDelegator.size > 0; changed;) {
++      for (let changed = true; changed;) {
 +        changed = false;
 +        const next = new Map(flags);
 +        for (const [environmentId, tasks] of tasksByDelegator) {
 +          const delegated = tasks.flatMap(({ runsIn, thread, parentThreadId }) => {
-+            const own = rolledUpRequest(thread, subagentRequest(thread));
-+            const nested = requestsOf(runsIn).get(thread.id);
-+            const request = own === "approval" ? own : (nested ?? own);
++            const request = stronger(
++              requestsOf(runsIn).get(thread.id),
++              rolledUpRequest(thread, subagentRequest(thread)),
++            );
 +            return request === null ? [] : [{ parentThreadId, request }];
 +          });
 +          if (delegated.length === 0) continue;
 +          const requests = pendingSubagentRequestsByThread(
 +            get(environmentThreadsAtom(environmentId)),
-+            includeSideChats,
 +            delegated,
-+          );
++            includeSideChats,
+           );
+-          return request === null ? [] : [{ parentThreadId, request }];
+-        });
+-        if (delegated.length === 0) continue;
+-        const requests = pendingSubagentRequestsByThread(
+-          get(environmentThreadsAtom(environmentId)),
+-          delegated,
+-        );
+-        if (sameRequests(requestsOf(environmentId), requests)) continue;
+-        next.set(environmentId, requests);
+-        changed = true;
+-      }
+-      flags = next;
+-    }
+-    if (flags.size === 0) {
+-      previousDelegatedRequests = EMPTY_DELEGATED_REQUESTS;
+-      return previousDelegatedRequests;
+-    }
+-    if (flags.size === previousDelegatedRequests.size) {
+-      let unchanged = true;
+-      for (const [envId, reqs] of flags) {
+-        const prior = previousDelegatedRequests.get(envId);
+-        if (prior === undefined || !sameRequests(prior, reqs)) {
+-          unchanged = false;
+-          break;
 +          if (sameRequests(requestsOf(environmentId), requests)) continue;
 +          next.set(environmentId, requests);
 +          changed = true;
-+        }
+         }
 +        flags = next;
-+      }
+       }
+-      if (unchanged) return previousDelegatedRequests;
+-    }
+-    previousDelegatedRequests = flags;
+-    return flags;
+-  }).pipe(Atom.withLabel("environment-delegated-subagent-requests"));
+-
+-  const pendingSubagentRequestsAtom = Atom.family((environmentId: EnvironmentId) => {
+-    let previous: ReadonlyMap<ThreadId, PendingSubagentRequest> = EMPTY_SUBAGENT_REQUESTS;
+-    return Atom.make((get) => {
+-      const rolledUp =
+-        get(delegatedSubagentRequestsAtom).get(environmentId) ??
+-        get(localSubagentRequestsAtom(environmentId));
+-      if (rolledUp.size === 0) {
+-        previous = EMPTY_SUBAGENT_REQUESTS;
+-        return previous;
++      if (flags.size === 0) {
++        previousDelegatedRequests = EMPTY_DELEGATED_REQUESTS;
++        return previousDelegatedRequests;
+       }
+-      const next = new Map<ThreadId, PendingSubagentRequest>();
+-      for (const [threadId, request] of rolledUp) {
+-        next.set(threadId, request === "user_only_input" ? "user_input" : request);
++      if (flags.size === previousDelegatedRequests.size) {
++        let unchanged = true;
++        for (const [envId, reqs] of flags) {
++          const prior = previousDelegatedRequests.get(envId);
++          if (prior === undefined || !sameRequests(prior, reqs)) {
++            unchanged = false;
++            break;
++          }
++        }
++        if (unchanged) return previousDelegatedRequests;
+       }
+-      if (sameRequests(previous, next)) return previous;
+-      previous = next;
+-      return next;
+-    }).pipe(Atom.withLabel(`environment-pending-subagent-requests:${environmentId}`));
+-  });
++      previousDelegatedRequests = flags;
 +      return flags;
 +    }).pipe(Atom.withLabel("environment-delegated-subagent-requests"));
 +
@@ -1412,6 +2055,10 @@
 +        const rolledUp =
 +          get(delegatedSubagentRequestsAtom).get(environmentId) ??
 +          get(localSubagentRequestsAtom(environmentId));
++        if (rolledUp.size === 0) {
++          previous = EMPTY_SUBAGENT_REQUESTS;
++          return previous;
++        }
 +        const next = new Map<ThreadId, PendingSubagentRequest>();
 +        for (const [threadId, request] of rolledUp) {
 +          next.set(threadId, request === "user_only_input" ? "user_input" : request);
@@ -1426,8 +2073,8 @@
 +  const notificationSubagentRequestsAtom = makeRequestAtoms(false);
 
    const environmentThreadRefsAtom = Atom.family((environmentId: EnvironmentId) => {
-     let previous: ReadonlyArray<ScopedThreadRef> = [];
-@@ -706,8 +717,7 @@
+     let previousThreads: ReadonlyArray<OrchestrationV2ThreadShell> | undefined;
+@@ -1091,8 +1101,7 @@
      }).pipe(Atom.withLabel(`environment-child-thread-inputs:${key}`));
    });
 
@@ -1437,7 +2084,7 @@
    const sideChatsAtomFamily = Atom.family((key: string) => {
      const ref = parseThreadKey(key);
      let previous = EMPTY_THREAD_SHELLS;
-@@ -732,6 +742,10 @@
+@@ -1117,6 +1126,10 @@
            (thread, index) =>
              thread.id === next[index]?.id &&
              thread.title === next[index]?.title &&
@@ -1447,389 +2094,18 @@
 +            thread.latestRun?.completedAt === next[index]?.latestRun?.completedAt &&
              thread.hasPendingApprovals === next[index]?.hasPendingApprovals &&
              thread.hasPendingUserInput === next[index]?.hasPendingUserInput &&
-             thread.pendingSubagentRequest === next[index]?.pendingSubagentRequest,
-@@ -958,6 +972,7 @@
-     navigationThreadShellsAtom,
+             thread.pendingGuestMessageCount === next[index]?.pendingGuestMessageCount &&
+@@ -1510,6 +1523,7 @@
+     listedThreadGroupsAtom,
      delegatedUnderParentAtom,
      pendingSubagentRequestsAtom,
 +    notificationSubagentRequestsAtom,
      threadShellsForProjectRefsAtom: (refs: ReadonlyArray<ScopedProjectRef>) =>
        threadShellsForProjectRefsAtomFamily(projectRefCollectionKey(refs)),
      threadShellAtom: (ref: ScopedThreadRef) => threadShellAtomFamily(threadKey(ref)),
---- a/packages/contracts/src/clientRpcPermissions.ts
-+++ b/packages/contracts/src/clientRpcPermissions.ts
-@@ -27,6 +27,9 @@
-   [WS_METHODS.previewClose]: AuthPreviewOperateScope,
-   // Stopping a server signals its processes, as closing a terminal does.
-   [WS_METHODS.previewStopLocalServer]: AuthTerminalOperateScope,
-+  [WS_METHODS.progressExchange]: AuthSettingsWriteScope,
-+  [WS_METHODS.subscribeDraft]: AuthSettingsWriteScope,
-+  [WS_METHODS.writeDraft]: AuthSettingsWriteScope,
-   [WS_METHODS.serverRunStorageCleanup]: AuthSettingsWriteScope,
-   // Restarts the server, as an update does.
-   [WS_METHODS.serverReclaimDatabaseSpace]: AuthEnvironmentMaintainScope,
---- a/packages/contracts/src/environment.ts
-+++ b/packages/contracts/src/environment.ts
-@@ -226,6 +226,9 @@
-    */
-   shellThreadFamilies: Schema.optionalKey(Schema.Boolean),
-   shellOlderSettled: Schema.optionalKey(Schema.Boolean),
-+  progressExchange: Schema.optionalKey(Schema.Boolean),
-+  sharedDrafts: Schema.optionalKey(Schema.Boolean),
-+  mobileCompletion: Schema.optionalKey(Schema.Boolean),
-   htmlPreviewTheme: Schema.optionalKey(Schema.Boolean),
-   /** Publishes a pull request refresh when linked-thread answers change; older servers need polling. */
-   linkedThreadRefreshes: Schema.optionalKey(Schema.Boolean),
---- a/packages/contracts/src/orchestrationV2.ts
-+++ b/packages/contracts/src/orchestrationV2.ts
-@@ -618,6 +618,7 @@ export const OrchestrationV2AppThread = Schema.Struct({
-   tags: Schema.optional(StoredThreadTags),
-   /** MCP servers and skills this thread switches on or off. Absent: tools follow settings. */
-   toolOverrides: Schema.optional(ThreadToolOverrides),
-+  acknowledgedRunId: Schema.optional(RunId),
-   lastVisitedAt: Schema.NullOr(Schema.DateTimeUtc).pipe(
-     Schema.withDecodingDefault(Effect.succeed(null)),
-   ),
-@@ -659,6 +660,7 @@ export type OrchestrationV2AppThread = typeof OrchestrationV2AppThread.Type;
- export const OrchestrationV2ThreadVisit = Schema.Struct({
-   lastVisitedAt: OrchestrationV2AppThread.fields.lastVisitedAt,
-   opens: OrchestrationV2AppThread.fields.opens,
-+  acknowledgedRunId: OrchestrationV2AppThread.fields.acknowledgedRunId,
- });
- export type OrchestrationV2ThreadVisit = typeof OrchestrationV2ThreadVisit.Type;
- 
-@@ -670,6 +672,7 @@ export function applyOrchestrationV2ThreadVisit<Thread extends OrchestrationV2Ap
-     ...thread,
-     lastVisitedAt: visit.lastVisitedAt,
-     ...(visit.opens === undefined ? {} : { opens: visit.opens }),
-+    ...(visit.acknowledgedRunId ? { acknowledgedRunId: visit.acknowledgedRunId } : {}),
-   };
- }
- 
-@@ -1955,6 +1958,11 @@ export type OrchestrationV2ModelSwitch = typeof OrchestrationV2ModelSwitch.Type;
- 
- const AssistantMessagePhase = Schema.Literals(["commentary", "partial_answer", "final_answer"]);
- 
-+const CommandProgressStats = Schema.Struct({
-+  tests: Schema.optionalKey(Schema.String),
-+  commit: Schema.optionalKey(Schema.String),
-+});
-+
- const OrchestrationV2TurnItemBaseFields = {
-   /** Wire-only cursor for collapsed work; persisted items keep their complete history. */
-   deferredWork: Schema.optionalKey(
-@@ -2190,6 +2198,7 @@ export const OrchestrationV2TurnItem = Schema.Union([
-     /** Set on the wire when output was withheld; fetch it with getTurnItem. */
-     outputOmitted: Schema.optional(Schema.Boolean),
-     outputIndicatesFailure: Schema.optional(Schema.Boolean),
-+    progressStats: Schema.optionalKey(CommandProgressStats),
-     exitCode: Schema.optional(Schema.Int),
-     /** Set when the command is a monitor, so background work lists it as a monitor. */
-     monitor: Schema.optional(Schema.Boolean),
-@@ -2640,6 +2649,10 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
-   workflowRun: Schema.optional(OrchestrationV2WorkflowOrigin),
-   handoff: Schema.optional(OrchestrationV2ThreadHandoff),
-   latestRunId: Schema.NullOr(RunId),
-+  nativeProgress: Schema.optionalKey(Schema.Struct({
-+    status: OrchestrationV2ExecutionNode.fields.status,
-+    completedAt: Schema.NullOr(IsoDateTime),
-+  })),
-   latestRunRequestedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
-   latestRunStartedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
-   latestRunCompletedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
-@@ -2647,6 +2660,8 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
-   /** The latest run answers a background-work progress wake, like a Monitor line, not a terminal one. Absent from older servers. */
-   latestRunBackgroundWake: Schema.optional(Schema.Boolean),
-   activeRunId: Schema.NullOr(RunId),
-+  /** Last meaningful progress on the active run, in Unix milliseconds. */
-+  progressSince: Schema.optionalKey(Schema.NullOr(Schema.Number)),
-   activityRunStartedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
-   activityRunStatus: Schema.optional(
-     Schema.NullOr(Schema.Literals(["preparing", "starting", "running", "waiting"])),
-@@ -2891,6 +2906,7 @@ export type OrchestrationV2AppThreadJson = typeof OrchestrationV2AppThreadJson.T
- export const OrchestrationV2ThreadVisitJson = Schema.Struct({
-   lastVisitedAt: OrchestrationV2AppThreadJson.fields.lastVisitedAt,
-   opens: OrchestrationV2AppThreadJson.fields.opens,
-+  acknowledgedRunId: OrchestrationV2AppThreadJson.fields.acknowledgedRunId,
- });
- 
- export const OrchestrationV2RunJson = OrchestrationV2Run.mapFields((fields) => ({
-@@ -3106,6 +3122,7 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
-     /** Set on the wire when output was withheld; fetch it with getTurnItem. */
-     outputOmitted: Schema.optional(Schema.Boolean),
-     outputIndicatesFailure: Schema.optional(Schema.Boolean),
-+    progressStats: Schema.optionalKey(CommandProgressStats),
-     exitCode: Schema.optional(Schema.Int),
-     /** Set when the command is a monitor, so background work lists it as a monitor. */
-     monitor: Schema.optional(Schema.Boolean),
-@@ -3698,6 +3715,8 @@ export const OrchestrationV2Command = Schema.Union([
-     commandId: CommandId,
-     threadId: ThreadId,
-     visitedAt: IsoDateTime,
-+    // Only an explicit user action acknowledges a completed run.
-+    acknowledgedRunId: Schema.optional(RunId),
-     // The user opened the thread, as opposed to new activity on an open one.
-     // Older servers ignore both fields and only move the read watermark.
-     opened: Schema.optional(Schema.Boolean),
---- a/packages/contracts/src/rpc.ts
-+++ b/packages/contracts/src/rpc.ts
-@@ -52,6 +52,8 @@
- import {
-   EnvironmentId,
-   IsoDateTime,
-+  MessageId,
-+  RunId,
-   NonNegativeInt,
-   ProjectId,
-   ThreadId,
-@@ -637,6 +639,10 @@
-   peerLinksPairClient: "peerLinks.pairClient",
-   peerLinksPairLink: "peerLinks.pairLink",
-   serverGetSettings: "server.getSettings",
-+  progressExchange: "server.progressExchange",
-+  subscribeDraft: "server.subscribeDraft",
-+  writeDraft: "server.writeDraft",
-+  progressPreview: "server.progressPreview",
-   serverUpdateSettings: "server.updateSettings",
-   serverDiscoverSourceControl: "server.discoverSourceControl",
-   serverCheckSecretSource: "server.checkSecretSource",
-@@ -1118,6 +1124,76 @@
-   error: Schema.Union([PeerLinkRequestError, EnvironmentAuthorizationError]),
- });
- 
-+const ProgressLocation = Schema.Struct({
-+  path: Schema.String.check(Schema.isMaxLength(1024)),
-+  line: Schema.optionalKey(NonNegativeInt),
-+  runId: Schema.optionalKey(RunId),
-+  turn: Schema.optionalKey(NonNegativeInt),
-+});
-+export type ProgressLocation = typeof ProgressLocation.Type;
-+const ProgressText = Schema.String.check(Schema.isMaxLength(32768));
-+const DraftEditId = TrimmedNonEmptyString.check(Schema.isMaxLength(128));
-+const SharedDraft = Schema.Struct({
-+  version: NonNegativeInt,
-+  text: ProgressText,
-+  editId: Schema.NullOr(DraftEditId),
-+});
-+export type SharedDraft = typeof SharedDraft.Type;
-+const DraftWrite = Schema.Struct({
-+  threadId: ThreadId,
-+  version: NonNegativeInt,
-+  text: ProgressText,
-+  editId: DraftEditId,
-+  // A delivery can race the final debounced edit from the sending composer.
-+  afterEdit: Schema.optionalKey(DraftEditId),
-+});
-+export type DraftWrite = typeof DraftWrite.Type;
-+const WsSubscribeDraftRpc = Rpc.make(WS_METHODS.subscribeDraft, {
-+  payload: Schema.Struct({ threadId: ThreadId }),
-+  success: Schema.NullOr(SharedDraft),
-+  error: EnvironmentAuthorizationError,
-+  stream: true,
-+});
-+const WsWriteDraftRpc = Rpc.make(WS_METHODS.writeDraft, {
-+  payload: DraftWrite,
-+  success: Schema.NullOr(SharedDraft),
-+  error: EnvironmentAuthorizationError,
-+});
-+const ProgressTransfer = Schema.Union([
-+  Schema.TaggedStruct("draft", { text: ProgressText }),
-+  Schema.TaggedStruct("quote", { text: ProgressText }),
-+  Schema.TaggedStruct("location", { location: ProgressLocation }),
-+]);
-+export type ProgressTransfer = typeof ProgressTransfer.Type;
-+const ProgressRequest = Schema.Struct({
-+  threadId: ThreadId,
-+  device: Schema.Literals(["desktop", "mobile"]),
-+  action: Schema.Union([
-+    Schema.TaggedStruct("view", { messageId: Schema.NullOr(MessageId) }),
-+    Schema.TaggedStruct("send", { transfer: ProgressTransfer, automatic: Schema.Boolean }),
-+    Schema.TaggedStruct("dismiss", { id: TrimmedNonEmptyString }),
-+    Schema.TaggedStruct("clearAuto", {}),
-+    Schema.TaggedStruct("read", {}),
-+  ]),
-+});
-+export type ProgressRequest = typeof ProgressRequest.Type;
-+const ProgressResponse = Schema.Struct({
-+  messageId: Schema.NullOr(MessageId),
-+  incoming: Schema.Array(Schema.Struct({ id: TrimmedNonEmptyString, transfer: ProgressTransfer, at: NonNegativeInt })),
-+  accepted: Schema.Boolean,
-+});
-+export type ProgressResponse = typeof ProgressResponse.Type;
-+const WsProgressExchangeRpc = Rpc.make(WS_METHODS.progressExchange, {
-+  payload: ProgressRequest,
-+  success: ProgressResponse,
-+  error: EnvironmentAuthorizationError,
-+});
-+const WsProgressPreviewRpc = Rpc.make(WS_METHODS.progressPreview, {
-+  payload: Schema.Struct({ threadId: ThreadId, runId: Schema.NullOr(RunId) }),
-+  success: Schema.Struct({ text: Schema.String, messageId: Schema.NullOr(MessageId) }),
-+  error: EnvironmentAuthorizationError,
-+});
-+
- // No in-tree caller; installed Swift TestFlight builds still request it.
- const WsServerGetSettingsRpc = Rpc.make(WS_METHODS.serverGetSettings, {
-   payload: Schema.Struct({}),
-@@ -2658,6 +2734,10 @@
-   WsServerRunStorageCleanupRpc,
-   WsServerGetStorageCleanupReportRpc,
-   WsServerGetDatabaseStorageRpc,
-+  WsProgressExchangeRpc,
-+  WsSubscribeDraftRpc,
-+  WsWriteDraftRpc,
-+  WsProgressPreviewRpc,
-   WsServerGetSettingsRpc,
-   WsServerReclaimDatabaseSpaceRpc,
-   WsServerUpdateSettingsRpc,
---- a/packages/contracts/src/settings.ts
-+++ b/packages/contracts/src/settings.ts
-@@ -3,6 +3,8 @@
-   AuthOrchestrationOperateScope,
-   AuthAccessWriteScope,
-   AuthSettingsWriteScope,
-+  AuthOrchestrationReadScope,
-+  AuthFilesystemReadScope,
-   AuthProvidersManageScope,
-   type AuthEnvironmentScope,
- } from "./auth.ts";
-@@ -1433,7 +1435,25 @@
-   openrouter: CloudSpeechCredential,
- });
- 
-+export const ProgressPreferences = Schema.Struct({
-+  idleMinutes: Schema.Literals([0, 2, 5, 10, 15, 30]),
-+  delaySeconds: Schema.Literals([5, 15, 30, 60]),
-+  quietNights: Schema.Boolean,
-+  utcOffsetMinutes: Schema.Int.check(Schema.isBetween({ minimum: -840, maximum: 840 })),
-+  groupSideChats: Schema.Boolean,
-+  mobileCompletion: Schema.optionalKey(Schema.Literals(["optimized", "always", "off"])),
-+});
-+export type ProgressPreferences = typeof ProgressPreferences.Type;
-+export const defaultProgressPreferences: ProgressPreferences = { idleMinutes: 5, delaySeconds: 5, quietNights: false, utcOffsetMinutes: 0, groupSideChats: true, mobileCompletion: "optimized" };
-+
-+export function quietCompletion(settings: ProgressPreferences, now: number) {
-+  const hour = Math.floor((now + settings.utcOffsetMinutes * 60_000) / 3600_000) % 24;
-+  return settings.quietNights && (hour >= 22 || hour < 8);
-+}
-+
- export const ServerSettings = Schema.Struct({
-+  autoSyncDraft: Schema.optionalKey(Schema.Boolean),
-+  progressPreferences: Schema.optionalKey(ProgressPreferences),
-   // Null means unmigrated; empty is authoritative and must not resurrect cleared preferences.
-   favorites: Schema.NullOr(ModelFavorites).pipe(Schema.withDecodingDefault(Effect.succeed(null))),
-   providerModelPreferences: Schema.NullOr(ProviderModelPreferences).pipe(
-@@ -1894,6 +1914,8 @@
- });
- 
- export const ServerSettingsPatch = Schema.Struct({
-+  autoSyncDraft: Schema.optionalKey(Schema.Boolean),
-+  progressPreferences: Schema.optionalKey(ProgressPreferences),
-   setModelFavorites: Schema.optionalKey(
-     Schema.Array(Schema.Struct({ ...ModelFavorite.fields, favorite: Schema.Boolean })),
-   ),
-@@ -2155,7 +2177,8 @@
-     ...(changesProviders ? [AuthProvidersManageScope] : []),
-     ...(changesAccess ? [AuthAccessWriteScope] : []),
-     // Saving a script is choosing a command for the host to run, wherever the patch carries it.
--    ...(carriesProjectScripts(patch) ? [AuthOrchestrationOperateScope] : []),
-+    ...(carriesProjectScripts(patch) || patch.autoSyncDraft !== undefined ? [AuthOrchestrationOperateScope] : []),
-+    ...(patch.autoSyncDraft !== undefined ? [AuthOrchestrationReadScope, AuthFilesystemReadScope] : []),
-   ];
- }
- 
---- a/packages/shared/src/toolOutput.ts
-+++ b/packages/shared/src/toolOutput.ts
-@@ -1,4 +1,5 @@
- import {
-+  type OrchestrationV2TurnItem,
-   isProviderSendTurnSupportedImageMimeType,
-   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
- } from "@t3tools/contracts";
-@@ -356,6 +357,42 @@
-   );
- }
- 
-+function testSummary(tail: string) {
-+  // Count only explicit runner summaries. Exit code alone cannot prove a test count.
-+  const rust = /test result: (?:ok|FAILED)\. (\d{1,9}) passed; (\d{1,9}) failed/.exec(tail);
-+  if (rust) return rust[1] + " passed, " + rust[2] + " failed";
-+  const python = /Ran (\d{1,9}) tests? in [^\n]+\s+OK\s*$/.exec(tail);
-+  if (python) return python[1] + " passed";
-+  const summary = tail
-+    .split("\n")
-+    .reverse()
-+    .find((line) => /^\s*(?:Tests\s+|=+ )(?:\d{1,9} (?:passed|failed|skipped))/.test(line));
-+  return summary
-+    ?.match(/\d{1,9} (?:passed|failed|skipped|todo)/g)
-+    ?.slice(0, 4)
-+    .join(", ");
-+}
-+
-+// Keep only recognized counts and commit ids in events and history, never raw log lines.
-+export function commandProgress(
-+  command: Extract<OrchestrationV2TurnItem, { type: "command_execution" }>,
-+) {
-+  if (command.status === "running") return undefined;
-+  if (command.outputOmitted || !command.output) return command.progressStats;
-+  const test = /\b(test|tests|vitest|jest|pytest|unittest|ctest|nextest)\b/.test(command.input);
-+  // Some providers mark a command completed without reporting its exit code.
-+  const commit =
-+    command.status === "completed" &&
-+    (command.exitCode === 0 || command.exitCode === undefined) &&
-+    /\bgit\s+commit\b/.test(command.input);
-+  if (!test && !commit) return undefined;
-+  const tail = command.output.slice(-8192).replace(/\x1b\[[\d;]*m/g, "");
-+  const tests = test ? testSummary(tail) : undefined;
-+  const sha = commit ? /^\[[^\n\]]+ ([a-f\d]{7,40})\] /m.exec(tail)?.[1] : undefined;
-+  if (!tests && !sha) return undefined;
-+  return { ...(tests ? { tests } : {}), ...(sha ? { commit: sha } : {}) };
-+}
-+
- /** Whether a command failed. A reported exit code outranks text in its output. */
- export function commandIndicatesFailure(command: {
-   readonly exitCode?: number | undefined;
---- a/packages/client-runtime/src/work-log/turnActivity.ts
-+++ b/packages/client-runtime/src/work-log/turnActivity.ts
-@@ -407,10 +407,15 @@
-   const item = source(work);
-   if (!item?.startedAt || !item.completedAt) return null;
-   const ms = DateTime.toEpochMillis(item.completedAt) - DateTime.toEpochMillis(item.startedAt);
--  if (ms <= 0) return null;
--  if (ms < 1000) return ms + " ms";
-+  return ms > 0 ? formatActivityDuration(ms) : null;
-+}
-+
-+export function formatActivityDuration(ms: number) {
-+  if (!Number.isFinite(ms) || ms <= 0) return "0 s";
-+  if (ms < 1000) return Math.round(ms) + " ms";
-   if (ms < 60000) return Number((ms / 1000).toFixed(1)) + " s";
--  return Math.floor(ms / 60000) + "m " + Math.floor((ms % 60000) / 1000) + "s";
-+  const hours = Math.floor(ms / 3600000);
-+  return (hours ? hours + "h " : "") + (Math.floor(ms / 60000) % 60) + "m " + Math.floor((ms % 60000) / 1000) + "s";
- }
- 
- // Only shorten known, single commands. Preserve shell expressions and full inspector input.
---- a/packages/client-runtime/src/operations/commands.ts
-+++ b/packages/client-runtime/src/operations/commands.ts
-@@ -144,6 +144,7 @@
- }
- 
- export interface VisitThreadInput extends ThreadCommandInput {
-+  readonly acknowledgedRunId?: RunId;
-   readonly visitedAt: string;
-   /** Counts toward search frecency; `searchQuery` is the palette query that picked it. */
-   readonly opened?: boolean;
-@@ -734,6 +735,7 @@
-     commandId: yield* allocateCommandId(input),
-     threadId: input.threadId,
-     visitedAt: input.visitedAt,
-+    ...(input.acknowledgedRunId ? { acknowledgedRunId: input.acknowledgedRunId } : {}),
-     ...(input.opened ? { opened: true } : {}),
-     ...(input.searchQuery ? { searchQuery: input.searchQuery } : {}),
-   });
 --- a/packages/client-runtime/src/state/threads-sync.test.ts
 +++ b/packages/client-runtime/src/state/threads-sync.test.ts
-@@ -1233,6 +1233,82 @@
+@@ -891,6 +891,82 @@
        turnItems: [item],
        visibleTurnItems: [localRow(item, 0)],
      });
@@ -1912,91 +2188,446 @@
      const historyPage = (
        request: Parameters<typeof HttpClientResponse.fromWeb>[0],
        items: ReadonlyArray<ReturnType<typeof localRow>>,
---- a/packages/client-runtime/src/state/threads.ts
-+++ b/packages/client-runtime/src/state/threads.ts
-@@ -150,6 +150,12 @@
-   return { snapshotSequence, projection };
+--- a/packages/contracts/src/clientRpcPermissions.ts
++++ b/packages/contracts/src/clientRpcPermissions.ts
+@@ -30,6 +30,11 @@
+   [WS_METHODS.previewClose]: AuthPreviewOperateScope,
+   // Stopping a server signals its processes, as closing a terminal does.
+   [WS_METHODS.previewStopLocalServer]: AuthTerminalOperateScope,
++  [WS_METHODS.subscribeDashboard]: AuthSettingsWriteScope,
++  [WS_METHODS.changeDashboard]: AuthSettingsWriteScope,
++  [WS_METHODS.progressExchange]: AuthSettingsWriteScope,
++  [WS_METHODS.subscribeDraft]: AuthSettingsWriteScope,
++  [WS_METHODS.writeDraft]: AuthSettingsWriteScope,
+   [WS_METHODS.serverRunStorageCleanup]: AuthSettingsWriteScope,
+   // Restarts the server, as an update does.
+   [WS_METHODS.serverReclaimDatabaseSpace]: AuthEnvironmentMaintainScope,
+--- a/packages/contracts/src/environment.ts
++++ b/packages/contracts/src/environment.ts
+@@ -270,6 +270,13 @@
+    */
+   shellThreadFamilies: Schema.optionalKey(Schema.Boolean),
+   shellOlderSettled: Schema.optionalKey(Schema.Boolean),
++  projectDashboard: Schema.optionalKey(Schema.Boolean),
++  progressExchange: Schema.optionalKey(Schema.Boolean),
++  sharedDrafts: Schema.optionalKey(Schema.Boolean),
++  draftAttachments: Schema.optionalKey(Schema.Boolean),
++  handoffAttachments: Schema.optionalKey(Schema.Boolean),
++  threadAlerts: Schema.optionalKey(Schema.Boolean),
++  mobileCompletion: Schema.optionalKey(Schema.Boolean),
+   /** Answers `server.getWrappedHistory`. */
+   wrappedHistory: Schema.optionalKey(Schema.Boolean),
+   htmlPreviewTheme: Schema.optionalKey(Schema.Boolean),
+--- a/packages/contracts/src/orchestrationV2.ts
++++ b/packages/contracts/src/orchestrationV2.ts
+@@ -689,6 +689,7 @@
+   group: Schema.optional(Schema.NullOr(ThreadGroup)),
+   /** MCP servers and skills this thread switches on or off. Absent: tools follow settings. */
+   toolOverrides: Schema.optional(ThreadToolOverrides),
++  acknowledgedRunId: Schema.optional(RunId),
+   /** When the last result before the latest quiet scheduled runs came in. Read only while `latestRunQuiet`. */
+   lastResultAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
+   lastVisitedAt: Schema.NullOr(Schema.DateTimeUtc).pipe(
+@@ -732,6 +733,7 @@
+ export const OrchestrationV2ThreadVisit = Schema.Struct({
+   lastVisitedAt: OrchestrationV2AppThread.fields.lastVisitedAt,
+   opens: OrchestrationV2AppThread.fields.opens,
++  acknowledgedRunId: OrchestrationV2AppThread.fields.acknowledgedRunId,
+ });
+ export type OrchestrationV2ThreadVisit = typeof OrchestrationV2ThreadVisit.Type;
+
+@@ -743,6 +745,7 @@
+     ...thread,
+     lastVisitedAt: visit.lastVisitedAt,
+     ...(visit.opens === undefined ? {} : { opens: visit.opens }),
++    ...(visit.acknowledgedRunId ? { acknowledgedRunId: visit.acknowledgedRunId } : {}),
+   };
  }
 
-+function hasActiveRun(thread: OrchestrationV2ThreadProjection): boolean {
-+  return thread.runs.some(
-+    (run) => run.status === "preparing" || run.status === "starting" || run.status === "running",
-+  );
+@@ -2264,6 +2267,11 @@
+
+ const AssistantMessagePhase = Schema.Literals(["commentary", "partial_answer", "final_answer"]);
+
++const CommandProgressStats = Schema.Struct({
++  tests: Schema.optionalKey(Schema.String),
++  commit: Schema.optionalKey(Schema.String),
++});
++
+ /**
+  * `toolNonExecutionKind` of a tool that Stop caught while it still waited for approval, so it
+  * never ran. Claude's own kinds do not say that: it also reports "user-rejected" for a tool
+@@ -2535,6 +2543,7 @@
+     Schema.Struct({
+       ...base,
+       type: Schema.Literal("command_execution"),
++      progressStats: Schema.optionalKey(CommandProgressStats),
+       input: Schema.String,
+       /** The provider returned a preview. Null when the saved path is unavailable. */
+       savedOutputPath: Schema.optional(Schema.NullOr(Schema.String)),
+@@ -3016,6 +3025,10 @@
+   handoff: Schema.optional(OrchestrationV2ThreadHandoff),
+   movedFrom: Schema.optional(OrchestrationV2MovedFrom),
+   latestRunId: Schema.NullOr(RunId),
++  nativeProgress: Schema.optionalKey(Schema.Struct({
++    status: OrchestrationV2ExecutionNode.fields.status,
++    completedAt: Schema.NullOr(IsoDateTime),
++  })),
+   latestRunRequestedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
+   latestRunStartedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
+   latestRunCompletedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
+@@ -3027,6 +3040,8 @@
+   /** The latest run ended on tool calls the provider blocked itself. Absent from older servers. */
+   latestRunPermissionDenied: Schema.optional(Schema.Boolean),
+   activeRunId: Schema.NullOr(RunId),
++  /** Last meaningful progress on the active run, in Unix milliseconds. */
++  progressSince: Schema.optionalKey(Schema.NullOr(Schema.Number)),
+   activityRunStartedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
+   activityRunStatus: Schema.optional(
+     Schema.NullOr(Schema.Literals(["preparing", "starting", "running", "waiting"])),
+@@ -3129,6 +3144,7 @@
+   handoff: OrchestrationV2ThreadShell.fields.handoff,
+   movedFrom: OrchestrationV2ThreadShell.fields.movedFrom,
+   latestRunId: Schema.optionalKey(OrchestrationV2ThreadShell.fields.latestRunId),
++  nativeProgress: OrchestrationV2ThreadShell.fields.nativeProgress,
+   latestRunRequestedAt: OrchestrationV2ThreadShell.fields.latestRunRequestedAt,
+   latestRunStartedAt: OrchestrationV2ThreadShell.fields.latestRunStartedAt,
+   latestRunCompletedAt: OrchestrationV2ThreadShell.fields.latestRunCompletedAt,
+@@ -3137,6 +3153,7 @@
+   latestRunQuiet: OrchestrationV2ThreadShell.fields.latestRunQuiet,
+   latestRunPermissionDenied: OrchestrationV2ThreadShell.fields.latestRunPermissionDenied,
+   activeRunId: Schema.optionalKey(OrchestrationV2ThreadShell.fields.activeRunId),
++  progressSince: OrchestrationV2ThreadShell.fields.progressSince,
+   activityRunStartedAt: OrchestrationV2ThreadShell.fields.activityRunStartedAt,
+   activityRunStatus: OrchestrationV2ThreadShell.fields.activityRunStatus,
+   blockedOnThreadWait: OrchestrationV2ThreadShell.fields.blockedOnThreadWait,
+@@ -3441,6 +3458,7 @@
+ export const OrchestrationV2ThreadVisitJson = Schema.Struct({
+   lastVisitedAt: OrchestrationV2AppThreadJson.fields.lastVisitedAt,
+   opens: OrchestrationV2AppThreadJson.fields.opens,
++  acknowledgedRunId: OrchestrationV2AppThreadJson.fields.acknowledgedRunId,
+ });
+
+ export const OrchestrationV2RunJson = OrchestrationV2Run.mapFields((fields) => ({
+@@ -4033,6 +4051,8 @@
+     commandId: CommandId,
+     threadId: ThreadId,
+     visitedAt: IsoDateTime,
++    // Only an explicit user action acknowledges a completed run.
++    acknowledgedRunId: Schema.optional(RunId),
+     // The user opened the thread, as opposed to new activity on an open one.
+     // Older servers ignore both fields and only move the read watermark.
+     opened: Schema.optional(Schema.Boolean),
+--- a/packages/contracts/src/orchestrationV2ShellWire.test.ts
++++ b/packages/contracts/src/orchestrationV2ShellWire.test.ts
+@@ -239,6 +239,8 @@
+
+   it("round-trips shell stream items and keeps thread.patched sparse without array defaults", () => {
+     const thread = makeFullThreadShell("thread:stream-1", {
++      nativeProgress: { status: "running", completedAt: null },
++      progressSince: 123456789,
+       itemCount: 4,
+       visibleItemCount: 4,
+       updatedAt: t1,
+@@ -310,6 +312,10 @@
+       expect("providerInstanceHistory" in decodedPatched.patch).toBe(false);
+     }
+
++    expect(decodePatch({ progressSince: null })).toEqual({ progressSince: null });
++    expect(decodePatch({ nativeProgress: thread.nativeProgress })).toEqual({
++      nativeProgress: thread.nativeProgress,
++    });
+     const decodedDirectPatch = decodePatch({ title: "Renamed" });
+     expect(decodedDirectPatch).toEqual({ title: "Renamed" });
+     expect("pendingBackgroundTasks" in decodedDirectPatch).toBe(false);
+--- a/packages/contracts/src/orchestrationV2ShellWire.ts
++++ b/packages/contracts/src/orchestrationV2ShellWire.ts
+@@ -77,6 +77,7 @@
+   handoff: "keep",
+   movedFrom: "keep",
+   latestRunId: "null",
++  nativeProgress: "keep",
+   latestRunRequestedAt: "null",
+   latestRunStartedAt: "null",
+   latestRunCompletedAt: "null",
+@@ -85,6 +86,7 @@
+   latestRunQuiet: { default: false },
+   latestRunPermissionDenied: { default: false },
+   activeRunId: "null",
++  progressSince: "keep",
+   activityRunStartedAt: "null",
+   activityRunStatus: "null",
+   blockedOnThreadWait: { default: false },
+--- a/packages/contracts/src/rpc.ts
++++ b/packages/contracts/src/rpc.ts
+@@ -55,6 +55,8 @@
+ import {
+   EnvironmentId,
+   IsoDateTime,
++  MessageId,
++  RunId,
+   NonNegativeInt,
+   ProjectId,
+   ThreadId,
+@@ -683,6 +685,12 @@
+   peerLinksPairClient: "peerLinks.pairClient",
+   peerLinksPairLink: "peerLinks.pairLink",
+   serverGetSettings: "server.getSettings",
++  subscribeDashboard: "server.subscribeDashboard",
++  changeDashboard: "server.changeDashboard",
++  progressExchange: "server.progressExchange",
++  subscribeDraft: "server.subscribeDraft",
++  writeDraft: "server.writeDraft",
++  progressPreview: "server.progressPreview",
+   serverUpdateSettings: "server.updateSettings",
+   serverDiscoverSourceControl: "server.discoverSourceControl",
+   serverCheckSecretSource: "server.checkSecretSource",
+@@ -1194,6 +1202,104 @@
+   error: Schema.Union([PeerLinkRequestError, EnvironmentAuthorizationError]),
+ });
+
++const ProgressLocation = Schema.Struct({
++  path: Schema.String.check(Schema.isMaxLength(1024)),
++  line: Schema.optionalKey(NonNegativeInt),
++  runId: Schema.optionalKey(RunId),
++  turn: Schema.optionalKey(NonNegativeInt),
++});
++export type ProgressLocation = typeof ProgressLocation.Type;
++const ProgressText = Schema.String.check(Schema.isMaxLength(32768));
++const DraftEditId = TrimmedNonEmptyString.check(Schema.isMaxLength(128));
++// No inline bytes, local paths or snapshot metadata cross the draft channel.
++export const DraftAttachment = Schema.Union([
++  ChatImageAttachment.mapFields(({ source: _, ...fields }) => fields),
++  ChatFileAttachment,
++]);
++export type DraftAttachment = typeof DraftAttachment.Type;
++export const DraftAttachments = Schema.Array(DraftAttachment).check(
++  Schema.isMaxLength(PROVIDER_SEND_TURN_MAX_ATTACHMENTS),
++);
++const SharedDraft = Schema.Struct({
++  attachments: Schema.optionalKey(DraftAttachments),
++  version: NonNegativeInt,
++  text: ProgressText,
++  editId: Schema.NullOr(DraftEditId),
++});
++export type SharedDraft = typeof SharedDraft.Type;
++const DraftWrite = Schema.Struct({
++  // An explicit empty list distinguishes removal from a legacy text-only write.
++  attachments: Schema.optionalKey(DraftAttachments),
++  threadId: ThreadId,
++  version: NonNegativeInt,
++  text: ProgressText,
++  editId: DraftEditId,
++  // A delivery can race the final debounced edit from the sending composer.
++  afterEdit: Schema.optionalKey(DraftEditId),
++});
++export type DraftWrite = typeof DraftWrite.Type;
++const WsSubscribeDashboardRpc = Rpc.make(WS_METHODS.subscribeDashboard, {
++  payload: Schema.Struct({ projectId: ProjectId }),
++  success: Schema.NullOr(Dashboard),
++  error: EnvironmentAuthorizationError,
++  stream: true,
++});
++const WsChangeDashboardRpc = Rpc.make(WS_METHODS.changeDashboard, {
++  payload: DashboardChange,
++  success: DashboardResult,
++  error: EnvironmentAuthorizationError,
++});
++const WsSubscribeDraftRpc = Rpc.make(WS_METHODS.subscribeDraft, {
++  payload: Schema.Struct({ threadId: ThreadId, includeAttachments: Schema.optionalKey(Schema.Boolean) }),
++  success: Schema.NullOr(SharedDraft),
++  error: EnvironmentAuthorizationError,
++  stream: true,
++});
++const WsWriteDraftRpc = Rpc.make(WS_METHODS.writeDraft, {
++  payload: DraftWrite,
++  success: Schema.NullOr(SharedDraft),
++  error: EnvironmentAuthorizationError,
++});
++const ProgressTransfer = Schema.Union([
++  Schema.TaggedStruct("draft", { text: ProgressText, attachments: Schema.optionalKey(DraftAttachments) }),
++  Schema.TaggedStruct("quote", { text: ProgressText }),
++  Schema.TaggedStruct("location", { location: ProgressLocation }),
++]);
++export type ProgressTransfer = typeof ProgressTransfer.Type;
++const ProgressRequest = Schema.Struct({
++  includeAttachments: Schema.optionalKey(Schema.Boolean),
++  threadId: ThreadId,
++  device: Schema.Literals(["desktop", "mobile"]),
++  action: Schema.Union([
++    Schema.TaggedStruct("view", { messageId: Schema.NullOr(MessageId) }),
++    Schema.TaggedStruct("send", { transfer: ProgressTransfer, automatic: Schema.Boolean }),
++    Schema.TaggedStruct("dismiss", { id: TrimmedNonEmptyString }),
++    Schema.TaggedStruct("clearAuto", {}),
++    Schema.TaggedStruct("read", { receivedId: Schema.optionalKey(TrimmedNonEmptyString) }),
++  ]),
++});
++export type ProgressRequest = typeof ProgressRequest.Type;
++const ProgressResponse = Schema.Struct({
++  messageId: Schema.NullOr(MessageId),
++  incoming: Schema.Array(Schema.Struct({
++    id: TrimmedNonEmptyString, transfer: ProgressTransfer, at: NonNegativeInt,
++    received: Schema.optionalKey(Schema.Boolean),
++  })),
++  full: Schema.optionalKey(Schema.Boolean),
++  accepted: Schema.Boolean,
++});
++export type ProgressResponse = typeof ProgressResponse.Type;
++const WsProgressExchangeRpc = Rpc.make(WS_METHODS.progressExchange, {
++  payload: ProgressRequest,
++  success: ProgressResponse,
++  error: EnvironmentAuthorizationError,
++});
++const WsProgressPreviewRpc = Rpc.make(WS_METHODS.progressPreview, {
++  payload: Schema.Struct({ threadId: ThreadId, runId: Schema.NullOr(RunId) }),
++  success: Schema.Struct({ text: Schema.String, messageId: Schema.NullOr(MessageId) }),
++  error: EnvironmentAuthorizationError,
++});
++
+ // No in-tree caller; installed Swift TestFlight builds still request it.
+ const WsServerGetSettingsRpc = Rpc.make(WS_METHODS.serverGetSettings, {
+   payload: Schema.Struct({}),
+@@ -2867,6 +2973,12 @@
+   WsServerRunStorageCleanupRpc,
+   WsServerGetStorageCleanupReportRpc,
+   WsServerGetDatabaseStorageRpc,
++  WsSubscribeDashboardRpc,
++  WsChangeDashboardRpc,
++  WsProgressExchangeRpc,
++  WsSubscribeDraftRpc,
++  WsWriteDraftRpc,
++  WsProgressPreviewRpc,
+   WsServerGetSettingsRpc,
+   WsServerReclaimDatabaseSpaceRpc,
+   WsServerUpdateSettingsRpc,
+--- a/packages/contracts/src/settings.ts
++++ b/packages/contracts/src/settings.ts
+@@ -4,6 +4,8 @@
+   AuthOrchestrationOperateScope,
+   AuthAccessWriteScope,
+   AuthSettingsWriteScope,
++  AuthOrchestrationReadScope,
++  AuthFilesystemReadScope,
+   AuthProvidersManageScope,
+   type AuthEnvironmentScope,
+ } from "./auth.ts";
+@@ -1533,6 +1535,23 @@
+   elevenlabs: CloudSpeechCredential,
+ });
+
++export const ProgressPreferences = Schema.Struct({
++  attentionOnlyThreads: Schema.optionalKey(Schema.Array(ThreadId)),
++  idleMinutes: Schema.Literals([0, 2, 5, 10, 15, 30]),
++  delaySeconds: Schema.Literals([5, 15, 30, 60]),
++  quietNights: Schema.Boolean,
++  utcOffsetMinutes: Schema.Int.check(Schema.isBetween({ minimum: -840, maximum: 840 })),
++  groupSideChats: Schema.Boolean,
++  mobileCompletion: Schema.optionalKey(Schema.Literals(["optimized", "always", "off"])),
++});
++export type ProgressPreferences = typeof ProgressPreferences.Type;
++export const defaultProgressPreferences: ProgressPreferences = { idleMinutes: 5, delaySeconds: 5, quietNights: false, utcOffsetMinutes: 0, groupSideChats: true, mobileCompletion: "optimized" };
++
++export function quietCompletion(settings: ProgressPreferences, now: number) {
++  const hour = Math.floor((now + settings.utcOffsetMinutes * 60_000) / 3600_000) % 24;
++  return settings.quietNights && (hour >= 22 || hour < 8);
 +}
 +
- function shouldPersistThread(
-   thread: OrchestrationV2ThreadProjection,
-   history: ThreadHistoryMeta,
-@@ -159,9 +165,7 @@
-   if (history.expanded) {
-     return false;
-   }
--  return !thread.runs.some(
--    (run) => run.status === "preparing" || run.status === "starting" || run.status === "running",
--  );
-+  return !hasActiveRun(thread);
+ export const CodexMcpToolApproval = Schema.Struct({
+   projectId: ProjectId,
+   instanceId: ProviderInstanceId,
+@@ -1546,6 +1565,8 @@
  }
 
- // Only still-active local copies take the server's item: events applied meanwhile win,
-@@ -220,8 +224,10 @@
-   return {
-     ...value,
-     data: Option.map(value.data, restoreCachedProjectionVisibility),
-+    // Retained running data cannot confirm that a command is still idle.
-     status:
--      value.status === "deleted" || (value.status === "live" && Option.isSome(value.data))
-+      value.status === "deleted" ||
-+      (value.status === "live" && Option.isSome(value.data) && !hasActiveRun(value.data.value))
-         ? value.status
-         : statusWithoutLiveData(value.data),
-     error: Option.none(),
-@@ -1214,7 +1220,12 @@
-         }
+ export const ServerSettings = Schema.Struct({
++  autoSyncDraft: Schema.optionalKey(Schema.Boolean),
++  progressPreferences: Schema.optionalKey(ProgressPreferences),
+   // Null means unmigrated; empty is authoritative and must not resurrect cleared preferences.
+   favorites: Schema.NullOr(ModelFavorites).pipe(Schema.withDecodingDefault(Effect.succeed(null))),
+   providerModelPreferences: Schema.NullOr(ProviderModelPreferences).pipe(
+@@ -2339,6 +2360,8 @@
+ });
 
-         const sequence = yield* SubscriptionRef.get(lastSequence);
--        const canResume = Option.isSome(current.data) && !(yield* Ref.get(forceSnapshot));
-+        // A side chat can finish while only its parent is subscribed. Reload
-+        // the latest window so a stale cursor cannot strand its final message.
-+        const canResume =
-+          Option.isSome(current.data) &&
-+          !(current.data.value.thread.lineage.sideChat && hasActiveRun(current.data.value)) &&
-+          !(yield* Ref.get(forceSnapshot));
-         yield* Ref.set(resuming, canResume);
-         const acceptBoundedSnapshot = yield* Ref.get(acceptsBoundedSocketSnapshots);
+ export const ServerSettingsPatch = Schema.Struct({
++  autoSyncDraft: Schema.optionalKey(Schema.Boolean),
++  progressPreferences: Schema.optionalKey(ProgressPreferences),
+   rememberCodexMcpToolApproval: Schema.optionalKey(CodexMcpToolApproval),
+   revokeCodexMcpToolApprovals: Schema.optionalKey(Schema.Array(CodexMcpToolApproval)),
+   setModelFavorites: Schema.optionalKey(
+@@ -2647,7 +2670,8 @@
+     ...(changesProviders ? [AuthProvidersManageScope] : []),
+     ...(changesAccess ? [AuthAccessWriteScope] : []),
+     // Saving a script is choosing a command for the host to run, wherever the patch carries it.
+-    ...(carriesProjectScripts(patch) ? [AuthOrchestrationOperateScope] : []),
++    ...(carriesProjectScripts(patch) || patch.autoSyncDraft !== undefined ? [AuthOrchestrationOperateScope] : []),
++    ...(patch.autoSyncDraft !== undefined ? [AuthOrchestrationReadScope, AuthFilesystemReadScope] : []),
+   ];
+ }
 
 --- a/packages/shared/package.json
 +++ b/packages/shared/package.json
-@@ -167,6 +167,10 @@
-       "types": "./src/notebookOutput.ts",
-       "import": "./src/notebookOutput.ts"
-     },
-+    "./turnProgress": {
-+      "types": "./src/turnProgress.ts",
-+      "import": "./src/turnProgress.ts"
-+    },
-     "./toolOutput": {
-       "types": "./src/toolOutput.ts",
-       "import": "./src/toolOutput.ts"
-@@ -243,6 +247,10 @@
-       "types": "./src/dpopCommon.ts",
-       "import": "./src/dpopCommon.ts"
-     },
-+    "./draftText": {
-+      "types": "./src/draftText.ts",
-+      "import": "./src/draftText.ts"
-+    },
-     "./telemetryId": {
-       "types": "./src/telemetryId.ts",
-       "import": "./src/telemetryId.ts"
+@@ -3,6 +3,7 @@
+   "private": true,
+   "type": "module",
+   "exports": {
++    "./turnProgress": "./src/turnProgress.ts",
+     "./directoryEntries": "./src/directoryEntries.ts",
+     "./read-aloud": "./src/readAloud.ts",
+     "./formatBytes": "./src/formatBytes.ts",
+--- a/packages/shared/src/toolOutput.ts
++++ b/packages/shared/src/toolOutput.ts
+@@ -1,3 +1,4 @@
++import type { OrchestrationV2TurnItem } from "@t3tools/contracts/orchestrationV2";
+ import {
+   isProviderSendTurnSupportedImageMimeType,
+   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
+@@ -400,6 +401,42 @@
+   );
+ }
+
++function testSummary(tail: string) {
++  // Count only explicit runner summaries. Exit code alone cannot prove a test count.
++  const rust = /test result: (?:ok|FAILED)\. (\d{1,9}) passed; (\d{1,9}) failed/.exec(tail);
++  if (rust) return rust[1] + " passed, " + rust[2] + " failed";
++  const python = /Ran (\d{1,9}) tests? in [^\n]+\s+OK\s*$/.exec(tail);
++  if (python) return python[1] + " passed";
++  const summary = tail
++    .split("\n")
++    .reverse()
++    .find((line) => /^\s*(?:Tests\s+|=+ )(?:\d{1,9} (?:passed|failed|skipped))/.test(line));
++  return summary
++    ?.match(/\d{1,9} (?:passed|failed|skipped|todo)/g)
++    ?.slice(0, 4)
++    .join(", ");
++}
++
++// Keep only recognized counts and commit ids in events and history, never raw log lines.
++export function commandProgress(
++  command: Extract<OrchestrationV2TurnItem, { type: "command_execution" }>,
++) {
++  if (command.status === "running") return undefined;
++  if (command.outputOmitted || !command.output) return command.progressStats;
++  const test = /\b(test|tests|vitest|jest|pytest|unittest|ctest|nextest)\b/.test(command.input);
++  // Some providers mark a command completed without reporting its exit code.
++  const commit =
++    command.status === "completed" &&
++    (command.exitCode === 0 || command.exitCode === undefined) &&
++    /\bgit\s+commit\b/.test(command.input);
++  if (!test && !commit) return undefined;
++  const tail = command.output.slice(-8192).replace(/\x1b\[[\d;]*m/g, "");
++  const tests = test ? testSummary(tail) : undefined;
++  const sha = commit ? /^\[[^\n\]]+ ([a-f\d]{7,40})\] /m.exec(tail)?.[1] : undefined;
++  if (!tests && !sha) return undefined;
++  return { ...(tests ? { tests } : {}), ...(sha ? { commit: sha } : {}) };
++}
++
+ /** Whether a command failed. A reported exit code outranks text in its output. */
+ export function commandIndicatesFailure(command: {
+   readonly exitCode?: number | undefined;
 --- /dev/null
 +++ b/packages/shared/src/turnProgress.ts
-@@ -0,0 +1,63 @@
-+import {
-+  type OrchestrationV2TurnItem,
-+  type ProgressPreferences,
-+  type RunId,
-+  quietCompletion,
-+} from "@t3tools/contracts";
+@@ -0,0 +1,60 @@
++import { type OrchestrationV2TurnItem } from "@t3tools/contracts/orchestrationV2";
++import { type ProgressPreferences, quietCompletion } from "@t3tools/contracts/settings";
++import { type RunId } from "@t3tools/contracts/baseSchemas";
 +
 +// Shared by the targeted SQL read and the live projection. Shell visits, titles,
 +// provider heartbeats and the Working clock are deliberately absent.
@@ -2054,268 +2685,3 @@
 +  // A quiet-hours alert should not be replayed the next morning.
 +  return quietCompletion(prefs, due) ? null : due;
 +}
---- /dev/null
-+++ b/packages/client-runtime/src/draftSync.ts
-@@ -0,0 +1,234 @@
-+// @effect-diagnostics globalTimers:off - The composer owns its debounce and cancels it synchronously on navigation.
-+import type { DraftWrite, SharedDraft, ThreadId } from "@t3tools/contracts";
-+import { draftDigest, plainDraft } from "@t3tools/shared/draftText";
-+import * as Schema from "effect/Schema";
-+
-+// The base travels in the same local persistence transaction as the composer.
-+export const DraftStamp = Schema.Struct({
-+  version: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
-+  digest: Schema.String,
-+  pending: Schema.optionalKey(Schema.String),
-+  delivered: Schema.optionalKey(Schema.String),
-+});
-+export type DraftStamp = typeof DraftStamp.Type;
-+export type DraftLocal = { text: string; stamp: DraftStamp | undefined };
-+export type DraftSource = {
-+  read: () => DraftLocal | null;
-+  save: (stamp: DraftStamp, text?: string) => void;
-+  subscribe: (change: () => void) => () => void;
-+  newId: () => string;
-+};
-+export type DraftStatus =
-+  | { state: "offline" | "syncing" | "synced" | "paused" | "limit" }
-+  | { state: "conflict"; local: string; remote: SharedDraft };
-+export type DraftChoice = "local" | "remote" | "both";
-+export type DraftWriter = (input: DraftWrite) => Promise<SharedDraft | null>;
-+
-+export function draftBase(remote: SharedDraft): DraftStamp {
-+  return { version: remote.version, digest: draftDigest(remote.text) };
-+}
-+
-+function clearing(threadId: ThreadId, base: DraftStamp, editId: string): DraftWrite {
-+  return {
-+    threadId,
-+    version: base.version,
-+    text: "",
-+    editId,
-+    ...(base.pending ? { afterEdit: base.pending } : {}),
-+  };
-+}
-+
-+// Called only after startTurn acknowledges the message. The composer may already
-+// contain the next prompt, or its screen may have unmounted. Never reset its text.
-+export async function deliveredDraft(
-+  threadId: ThreadId,
-+  editId: string,
-+  sent: DraftStamp,
-+  current: () => DraftStamp | undefined,
-+  save: (stamp: DraftStamp) => void,
-+  write: DraftWriter,
-+) {
-+  const live = current();
-+  if (!live || live.version !== sent.version || live.delivered) return;
-+  save({ ...sent, delivered: editId });
-+  const reply = await write(clearing(threadId, sent, editId)).catch(() => null);
-+  if (reply?.editId === editId && current()?.delivered === editId) save(draftBase(reply));
-+}
-+
-+export function createDraftSync(
-+  threadId: ThreadId,
-+  source: DraftSource,
-+  write: DraftWriter,
-+  show: (status: DraftStatus) => void,
-+) {
-+  let remote: SharedDraft | null = null;
-+  let status: DraftStatus = { state: "syncing" };
-+  let active = false;
-+  let writing = false;
-+  let updating = false;
-+  let failed = false;
-+  let timer: ReturnType<typeof setTimeout> | undefined;
-+  let unsubscribe: (() => void) | undefined;
-+  let observed: DraftLocal | null = null;
-+
-+  function display(next: DraftStatus) {
-+    if (status.state === next.state && next.state !== "conflict") return;
-+    status = next;
-+    show(next);
-+  }
-+  function save(stamp: DraftStamp, text?: string) {
-+    updating = true;
-+    try {
-+      source.save(stamp, text);
-+      observed = source.read();
-+    } finally {
-+      updating = false;
-+    }
-+  }
-+  function accept(next: SharedDraft) {
-+    if (!remote || next.version >= remote.version) remote = next;
-+  }
-+  function send(input: DraftWrite) {
-+    writing = true;
-+    display({ state: "syncing" });
-+    void write(input)
-+      .catch(() => null)
-+      .then((reply) => {
-+        writing = false;
-+        if (!active) return;
-+        if (reply) accept(reply);
-+        failed = !reply;
-+        reconcile();
-+      });
-+  }
-+  function reconcile(flush = false) {
-+    if (!active || updating) return;
-+    clearTimeout(timer);
-+    const local = source.read();
-+    observed = local;
-+    if (!local) return display({ state: "paused" });
-+    if (local.text.length > 32768) return display({ state: "limit" });
-+    if (!plainDraft(local.text)) return display({ state: "paused" });
-+    if (!remote || writing) return display({ state: "syncing" });
-+    const { text, stamp } = local;
-+    // The send path commits an acknowledged clear directly to the local store.
-+    // Its stream notification may still be in transit when the next edit arrives.
-+    if (stamp && remote.version < stamp.version && stamp.digest === draftDigest("")) {
-+      remote = { version: stamp.version, text: "", editId: null };
-+    }
-+    const head = remote;
-+    if (failed) {
-+      timer = setTimeout(() => {
-+        failed = false;
-+        reconcile();
-+      }, 2000);
-+      return display({ state: "offline" });
-+    }
-+    if (stamp && head.version < stamp.version) return display({ state: "syncing" });
-+    if (stamp?.delivered) {
-+      // Retry a lost delivery acknowledgement only against its original base or its own in-flight edit.
-+      if (
-+        stamp.version === head.version ||
-+        (stamp.version + 1 === head.version && stamp.pending === head.editId)
-+      ) {
-+        const input = clearing(threadId, stamp, stamp.delivered);
-+        if (flush) send(input);
-+        else timer = setTimeout(() => reconcile(true), 500);
-+        return display({ state: "syncing" });
-+      }
-+      if (head.editId === stamp.delivered || !text) {
-+        save(draftBase(head), text || head.text);
-+        return reconcile();
-+      }
-+    }
-+    if (text === head.text) {
-+      if (
-+        !stamp ||
-+        stamp.version !== head.version ||
-+        stamp.pending ||
-+        stamp.delivered ||
-+        stamp.digest !== draftDigest(text)
-+      ) {
-+        save(draftBase(head));
-+      }
-+      return display({ state: "synced" });
-+    }
-+    const own =
-+      stamp?.pending && stamp.pending === head.editId && stamp.version + 1 === head.version;
-+    if (
-+      (!stamp && !text) ||
-+      (stamp &&
-+        !own &&
-+        !stamp.delivered &&
-+        draftDigest(text) === stamp.digest &&
-+        head.version > stamp.version)
-+    ) {
-+      save(draftBase(head), head.text);
-+      return display({ state: "synced" });
-+    }
-+    if (
-+      !own &&
-+      (!stamp
-+        ? head.version !== 0
-+        : stamp.version !== head.version || stamp.digest !== draftDigest(head.text))
-+    ) {
-+      return display({ state: "conflict", local: text, remote: head });
-+    }
-+    if (!stamp || own) save(draftBase(head));
-+    display({ state: "syncing" });
-+    if (!flush) {
-+      timer = setTimeout(() => reconcile(true), 350);
-+      return;
-+    }
-+    const editId = source.newId();
-+    save({ ...draftBase(head), pending: editId });
-+    send({ version: head.version, threadId, text, editId });
-+  }
-+  function changed() {
-+    if (updating) return;
-+    const next = source.read();
-+    if (observed?.text !== next?.text || observed?.stamp !== next?.stamp) reconcile();
-+  }
-+  return {
-+    start() {
-+      active = true;
-+      unsubscribe = source.subscribe(changed);
-+      reconcile();
-+      return () => {
-+        // Commit the last edit on navigation, before the composer callback is detached.
-+        if (active && !failed && !writing && status.state === "syncing") reconcile(true);
-+        active = false;
-+        clearTimeout(timer);
-+        unsubscribe?.();
-+      };
-+    },
-+    refresh: changed,
-+    receive(next: SharedDraft) {
-+      if (!active || (remote && next.version <= remote.version)) return;
-+      accept(next);
-+      failed = false;
-+      reconcile();
-+    },
-+    resolve(choice: DraftChoice, conflict: DraftStatus) {
-+      const live = source.read();
-+      if (
-+        !active ||
-+        !live ||
-+        conflict.state !== "conflict" ||
-+        conflict !== status ||
-+        live.text !== conflict.local ||
-+        remote !== conflict.remote
-+      )
-+        return;
-+      const text =
-+        choice === "local"
-+          ? live.text
-+          : choice === "remote"
-+            ? remote.text
-+            : [live.text, remote.text].filter(Boolean).join("\n\n");
-+      if (text.length > 32768) return;
-+      save(draftBase(remote), text);
-+      reconcile(true);
-+    },
-+  };
-+}
---- /dev/null
-+++ b/packages/shared/src/draftText.ts
-@@ -0,0 +1,15 @@
-+import { sha256 } from "@noble/hashes/sha2";
-+import * as Hex from "effect/encoding/Hex";
-+import { collectComposerInlineTokens } from "./composerInlineTokens.ts";
-+
-+export function plainDraft(text: string): boolean {
-+  return (
-+    !/(?:^\s*\/|\uFFFC|t3-context:|file:\/\/)/iu.test(text) &&
-+    collectComposerInlineTokens(text + " ").length === 0
-+  );
-+}
-+
-+// Persist only a fingerprint alongside the existing local composer.
-+export function draftDigest(text: string): string {
-+  return Hex.encode(sha256(new TextEncoder().encode(text)));
-+}
---- a/packages/client-runtime/src/rpc/client.ts
-+++ b/packages/client-runtime/src/rpc/client.ts
-@@ -80,6 +80,7 @@
-   | typeof WS_METHODS.subscribeHtmlPreviewTheme
-   | typeof WS_METHODS.subscribeDiscoveredLocalServers
-   | typeof WS_METHODS.subscribeDeviceState
-+  | typeof WS_METHODS.subscribeDraft
-   | typeof WS_METHODS.subscribeResourceTelemetry
-   | typeof WS_METHODS.pullRequestsSubscribeRefreshes
-   | typeof WS_METHODS.pullRequestsSubscribeLinkedThreadRefreshes

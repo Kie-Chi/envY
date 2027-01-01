@@ -1,16 +1,14 @@
-diff --git a/apps/server/src/cli/auth.ts b/apps/server/src/cli/auth.ts
 --- a/apps/server/src/cli/auth.ts
 +++ b/apps/server/src/cli/auth.ts
-@@ -10,7 +10,7 @@
- import * as Option from "effect/Option";
+@@ -11,6 +11,7 @@
  import * as References from "effect/References";
  import * as Schema from "effect/Schema";
--import { Argument, Command, Flag, GlobalFlag } from "effect/cli";
-+import { Argument, CliError, Command, Flag, GlobalFlag } from "effect/cli";
- 
- import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
- 
-@@ -106,30 +106,43 @@
+ import * as Argument from "effect/cli/Argument";
++import * as CliError from "effect/cli/CliError";
+ import * as Command from "effect/cli/Command";
+ import * as Flag from "effect/cli/Flag";
+ import * as GlobalFlag from "effect/cli/GlobalFlag";
+@@ -109,30 +110,43 @@
    ttl: ttlFlag,
    label: labelFlag,
    baseUrl: baseUrlFlag,
@@ -74,30 +72,33 @@ diff --git a/apps/server/src/cli/auth.ts b/apps/server/src/cli/auth.ts
 +    }),
    ),
  );
- 
-diff --git a/apps/server/src/cli/pair.test.ts b/apps/server/src/cli/pair.test.ts
+
 --- a/apps/server/src/cli/pair.test.ts
 +++ b/apps/server/src/cli/pair.test.ts
-@@ -37,6 +37,7 @@
+@@ -19,6 +19,7 @@
+ import * as Layer from "effect/Layer";
+ import * as Sink from "effect/Sink";
+ import * as Stream from "effect/Stream";
++import * as CliError from "effect/cli/CliError";
+ import * as FetchHttpClient from "effect/http/FetchHttpClient";
+ import * as ChildProcess from "effect/process/ChildProcess";
+ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+@@ -38,6 +39,7 @@
    persistServerRuntimeState,
    type PersistedServerRuntimeState,
  } from "../serverRuntimeState.ts";
 +import { renderTerminalQrCode } from "../startupAccess.ts";
  import { resolveHostCliCommand } from "./invocation.ts";
- import {
-   DevServerNotProxiableError,
-@@ -929,8 +930,69 @@
-       }
-       assert.equal(scopeError.option, "scope");
-       assert.equal(scopeError.value, "admin");
-+    }),
-+  );
-+});
-+
+ import { ServePortOccupiedError } from "./pair.ts";
+
+@@ -875,6 +877,67 @@
+   );
+ });
+
 +describe("auth pairing create --qr", () => {
 +  it.effect("keeps the default text output free of QR codes", () =>
 +    Effect.gen(function* () {
-+      const baseDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-auth-text-"));
++      const baseDir = yield* makeFixtureDir("t3-auth-text-");
 +      const origin = "https://pair.example.test";
 +      const output = yield* captureStdout(
 +        runCli(["auth", "pairing", "create", "--base-dir", baseDir, "--base-url", origin]),
@@ -109,7 +110,7 @@ diff --git a/apps/server/src/cli/pair.test.ts b/apps/server/src/cli/pair.test.ts
 +
 +  it.effect("renders the printed pairing URL for exactly one credential", () =>
 +    Effect.gen(function* () {
-+      const baseDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-auth-qr-"));
++      const baseDir = yield* makeFixtureDir("t3-auth-qr-");
 +      const origin = "https://pair.example.test:8443";
 +      const output = yield* captureStdout(
 +        runCli(["auth", "pairing", "create", "--base-dir", baseDir, "--base-url", origin, "--qr"]),
@@ -124,8 +125,8 @@ diff --git a/apps/server/src/cli/pair.test.ts b/apps/server/src/cli/pair.test.ts
 +        runCli(["auth", "pairing", "list", "--base-dir", baseDir, "--json"]),
 +      );
 +      assert.lengthOf(JSON.parse(listed), 1);
-     }),
-   );
++    }),
++  );
 +
 +  it.effect.each([
 +    { args: [], message: "--qr requires --base-url." },
@@ -135,7 +136,7 @@ diff --git a/apps/server/src/cli/pair.test.ts b/apps/server/src/cli/pair.test.ts
 +    },
 +  ])("rejects invalid flags before issuing a token: $message", ({ args, message }) =>
 +    Effect.gen(function* () {
-+      const baseDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-auth-qr-"));
++      const baseDir = yield* makeFixtureDir("t3-auth-qr-");
 +      const error = yield* runCli([
 +        "auth",
 +        "pairing",
@@ -153,38 +154,72 @@ diff --git a/apps/server/src/cli/pair.test.ts b/apps/server/src/cli/pair.test.ts
 +      assert.deepEqual(JSON.parse(listed), []);
 +    }),
 +  );
- });
- 
++});
++
  describe("auth pairing create --base-url", () => {
-@@ -999,6 +1061,7 @@
-       ["auth", "session", "issue", "--token-only"],
-       ["auth", "session", "list", "--json"],
-       ["auth", "pairing", "list", "--json"],
-+      ["auth", "pairing", "create", "--base-url", "https://pair.example.test", "--qr"],
-     ].map((command) => ({ command, label: command.join(" ") })),
-   )("prints only the result for $label after removing an abandoned upload", ({ command }) =>
+   it.effect.each(["http://192.168.1.5:3773"])("prints a pair URL for %s", (baseUrl) =>
      Effect.gen(function* () {
-@@ -1025,6 +1088,9 @@
-       const output = String(lines[0]);
-       if (command.includes("--json")) {
-         assert.deepEqual(JSON.parse(output), []);
+@@ -900,3 +963,50 @@
+     }),
+   );
+ });
++
++describe("scripted auth output", () => {
++  it.effect.each(
++    [
++      ["auth", "session", "issue", "--token-only"],
++      ["auth", "session", "list", "--json"],
++      ["auth", "pairing", "list", "--json"],
++      ["auth", "pairing", "create", "--base-url", "https://pair.example.test", "--qr"],
++    ].map((command) => ({ command, label: command.join(" ") })),
++  )("prints only the result for $label after removing an abandoned upload", ({ command }) =>
++    Effect.gen(function* () {
++      const baseDir = yield* makeFixtureDir("t3-cli-quiet-test-");
++      const attachmentsDir = NodePath.join(baseDir, "userdata", "attachments");
++      NodeFS.mkdirSync(attachmentsDir, { recursive: true });
++      // An abandoned upload makes config resolution log that it removed it.
++      const abandoned = NodePath.join(attachmentsDir, "abandoned.part");
++      NodeFS.writeFileSync(abandoned, "");
++      const jan2020Seconds = 1_577_836_800;
++      NodeFS.utimesSync(abandoned, jan2020Seconds, jan2020Seconds);
++      const pending = NodePath.join(attachmentsDir, "pending-00000000-0000-4000-8000-000000000002.png");
++      NodeFS.writeFileSync(pending, "pixels");
++      NodeFS.utimesSync(pending, jan2020Seconds, jan2020Seconds);
++      // The sweep reads Clock, so a week past the upload's mtime makes it expired.
++      yield* TestClock.setTime((jan2020Seconds + 7 * 24 * 60 * 60) * 1000);
++
++      const lines = yield* provideCliTestLayers(
++        Effect.gen(function* () {
++          yield* runCli([...command, "--base-dir", baseDir]);
++          return yield* TestConsole.logLines;
++        }),
++      );
++
++      assert.isFalse(NodeFS.existsSync(abandoned));
++      assert.isTrue(NodeFS.existsSync(pending));
++      assert.lengthOf(lines, 1);
++      const output = String(lines[0]);
++      if (command.includes("--json")) {
++        assert.deepEqual(JSON.parse(output), []);
 +      } else if (command.includes("--qr")) {
 +        assert.match(output, /^[ █▀▄]+\n/);
 +        assert.include(output, "Pair URL: https://pair.example.test/pair#token=");
-       } else {
-         assert.match(output.trim(), /^[\w-]+\.[\w-]+/);
-       }
-diff --git a/apps/server/src/cliAuthFormat.ts b/apps/server/src/cliAuthFormat.ts
++      } else {
++        assert.match(output.trim(), /^[\w-]+\.[\w-]+/);
++      }
++    }),
++  );
++});
 --- a/apps/server/src/cliAuthFormat.ts
 +++ b/apps/server/src/cliAuthFormat.ts
 @@ -8,6 +8,7 @@
  import * as DateTime from "effect/DateTime";
- 
+
  import type { IssuedBearerSession, IssuedPairingLink } from "./auth/EnvironmentAuth.ts";
 +import { renderTerminalQrCode } from "./startupAccess.ts";
- 
+
  const newline = "\n";
- 
+
 @@ -35,6 +36,7 @@
    options?: {
      readonly json?: boolean;
@@ -194,7 +229,7 @@ diff --git a/apps/server/src/cliAuthFormat.ts b/apps/server/src/cliAuthFormat.ts
  ): string {
    const pairUrl =
 @@ -64,6 +66,7 @@
- 
+
    return (
      [
 +      ...(options?.qr && pairUrl ? [renderTerminalQrCode(pairUrl), ""] : []),
